@@ -5,14 +5,25 @@ import UIKit
 @MainActor
 private final class PlaybackDiagnosticHistoryModel: ObservableObject {
     @Published private(set) var snapshot: PlaybackDiagnosticTimelineStore.Snapshot?
+    @Published private(set) var playbackSnapshot: PlaybackDiagnosticSessionSnapshot?
+    @Published private(set) var httpErrorCount = 0
+    @Published private(set) var logCount = 0
     @Published private(set) var exportURL: URL?
     @Published private(set) var qrImage: UIImage?
     @Published private(set) var message = ""
     private let server = PlaybackDiagnosticExportServer()
     private var requestID = UUID()
 
+    var hasExportableDiagnostics: Bool {
+        if let snapshot, !snapshot.timeline.sessions.isEmpty { return true }
+        return playbackSnapshot != nil || httpErrorCount > 0 || logCount > 0
+    }
+
     func refresh(preservingMessage: Bool = false) {
         let request = requestID
+        playbackSnapshot = PlaybackDiagnosticsSnapshotStore.shared.latestPlayback()
+        httpErrorCount = PlaybackDiagnosticsSnapshotStore.shared.httpErrors().count
+        logCount = PlaybackDiagnosticLogStore.shared.snapshot().count
         PlaybackDiagnosticTimelineStore.shared.snapshot { [weak self] snapshot in
             Task { @MainActor in
                 guard let self, self.requestID == request else { return }
@@ -31,7 +42,10 @@ private final class PlaybackDiagnosticHistoryModel: ObservableObject {
         let request = requestID
         message = "Preparing local download…"
         PlaybackDiagnosticTimelineStore.shared.snapshot { [weak self] snapshot in
-            guard let data = snapshot.timeline.encoded() else {
+            let report = PlaybackDiagnosticsSnapshotStore.shared.makeExportReport(
+                timeline: snapshot.timeline.sessions.isEmpty ? nil : snapshot.timeline
+            )
+            guard let data = report.encoded() else {
                 Task { @MainActor in
                     guard let self, self.requestID == request else { return }
                     self.message = "The diagnostic report could not be prepared."
@@ -76,6 +90,8 @@ private final class PlaybackDiagnosticHistoryModel: ObservableObject {
     func clearHistory() {
         stopExport()
         let request = requestID
+        PlaybackDiagnosticsSnapshotStore.shared.clear()
+        PlaybackDiagnosticLogStore.shared.clear()
         PlaybackDiagnosticTimelineStore.shared.removeAll { [weak self] succeeded in
             Task { @MainActor in
                 guard let self, self.requestID == request else { return }
@@ -95,18 +111,32 @@ struct PlaybackDiagnosticHistoryView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
-                Text("Playback Diagnostic History").font(.largeTitle.bold())
-                Text("Recent playback actions saved on this Apple TV. A previous session without a recorded ending is not proof of a crash. Recent events may be missing after a sudden exit.")
+                Text(L10n.string("diagnostic_history_title", fallback: "Playback Diagnostic History")).font(.largeTitle.bold())
+                Text(L10n.string("diagnostic_history_subtitle", fallback: "Recent playback actions saved on this Apple TV. A previous session without a recorded ending is not proof of a crash. Recent events may be missing after a sudden exit."))
                     .font(.system(size: 23)).foregroundStyle(.secondary)
                 HStack(spacing: 24) {
-                    Button("Refresh") { model.refresh() }
-                    Button("Export History") { model.exportHistory() }
-                        .disabled(model.snapshot?.timeline.sessions.isEmpty != false)
-                    Button("Delete History", role: .destructive) { confirmDelete = true }
-                    Button("Done") { dismiss() }
+                    Button(L10n.string("calendar_refresh", fallback: "Refresh")) { model.refresh() }
+                    Button(L10n.string("diagnostic_history_export", fallback: "Export Diagnostics")) { model.exportHistory() }
+                        .disabled(!model.hasExportableDiagnostics)
+                    Button(L10n.string("diagnostic_history_delete", fallback: "Delete History"), role: .destructive) { confirmDelete = true }
+                    Button(L10n.string("tvos_common_done", fallback: "Done")) { dismiss() }
                 }
                 .buttonStyle(.bordered)
                 .tint(accentColor)
+
+                if let playback = model.playbackSnapshot {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.string("diagnostic_latest_playback", fallback: "Latest playback snapshot (credentials redacted)"))
+                            .font(.title3.bold())
+                        Text(verbatim: "Engine: \(playback.engine)\(playback.route.map { " · route=\($0)" } ?? "") · live=\(playback.isLive ? "true" : "false")\(playback.transportPreference.map { " · transport=\($0)" } ?? "")")
+                            .font(.system(size: 20, design: .monospaced))
+                        Text(verbatim: "Codec: \(playback.videoCodec ?? "unknown")\(playback.audioCodec.map { " / \($0)" } ?? "") · \(playback.resolution ?? "--") · buffer=\(playback.bufferedAheadSeconds.map { String(format: "%.1fs", $0) } ?? "--") · httpErrors=\(model.httpErrorCount)")
+                            .font(.system(size: 20, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(24).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+                }
 
                 if !model.message.isEmpty {
                     Text(model.message).font(.system(size: 23))
@@ -121,20 +151,20 @@ struct PlaybackDiagnosticHistoryView: View {
                         }
                         VStack(alignment: .leading, spacing: 16) {
                             Text(url.absoluteString).font(.system(size: 21, design: .monospaced))
-                            Text("The link downloads a JSON report. No automatic upload is performed. Close this screen or choose Stop Download to end access.")
+                            Text(L10n.string("diagnostic_history_download_notice", fallback: "The link downloads a JSON report. No automatic upload is performed. Close this screen or choose Stop Download to end access."))
                                 .font(.system(size: 22)).foregroundStyle(.secondary)
-                            Button("Stop Download") { model.stopExport() }
+                            Button(L10n.string("diagnostic_history_stop_download", fallback: "Stop Download")) { model.stopExport() }
                         }
                     }
                 }
 
                 if let snapshot = model.snapshot {
                     if snapshot.timeline.sessions.isEmpty {
-                        Text("No saved events. Enable Persistent Playback History in Advanced Settings, then use the player.")
+                        Text(L10n.string("diagnostic_history_empty", fallback: "No saved events. Enable Persistent Playback History in Advanced Settings, then use the player."))
                     }
                     ForEach(Array(snapshot.timeline.sessions.reversed())) { session in
                         VStack(alignment: .leading, spacing: 10) {
-                            Text(session.id == PlaybackTimelineRecorder.sessionID ? "This app session" : "Previous app session")
+                            Text(session.id == PlaybackTimelineRecorder.sessionID ? L10n.string("diagnostic_session_current", fallback: "This app session") : L10n.string("diagnostic_session_previous", fallback: "Previous app session"))
                                 .font(.title2.bold())
                             Text("Nuvio \(session.appVersion) (\(session.build)) · \(session.osVersion)")
                                 .font(.system(size: 20)).foregroundStyle(.secondary)
@@ -152,7 +182,7 @@ struct PlaybackDiagnosticHistoryView: View {
                         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
                     }
                     if snapshot.timeline.droppedPendingEvents > 0 {
-                        Text("Some events were dropped because the diagnostic queue was full.").foregroundStyle(.secondary)
+                        Text(L10n.string("diagnostic_history_dropped_events", fallback: "Some events were dropped because the diagnostic queue was full.")).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -163,9 +193,9 @@ struct PlaybackDiagnosticHistoryView: View {
         .onDisappear { model.stopExport() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in model.stopExport() }
         .onExitCommand { dismiss() }
-        .confirmationDialog("Delete diagnostic history from this Apple TV?", isPresented: $confirmDelete) {
-            Button("Delete History", role: .destructive) { model.clearHistory() }
-            Button("Cancel", role: .cancel) {}
+        .confirmationDialog(L10n.string("diagnostic_history_delete_confirm", fallback: "Delete diagnostic history from this Apple TV?"), isPresented: $confirmDelete) {
+            Button(L10n.string("diagnostic_history_delete", fallback: "Delete History"), role: .destructive) { model.clearHistory() }
+            Button(L10n.string("action_cancel", fallback: "Cancel"), role: .cancel) {}
         }
     }
 }

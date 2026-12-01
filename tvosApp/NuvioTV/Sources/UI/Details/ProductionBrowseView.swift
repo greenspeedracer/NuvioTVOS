@@ -85,6 +85,8 @@ private struct CompanyBrowseContent: View {
 
     @FocusState private var placeholderFocused: Bool
     @State private var scrollOffset: CGFloat = 0
+    /// tvOS doesn't scroll the page: Core Animation moves it to the rail focus is in.
+    @State private var railTops = TVScrollTops()
     @AppStorage(SettingsKey.amoled) private var amoled = false
     @AppStorage(SettingsKey.bodyColor) private var bodyColor = SettingsBackground.charcoal.rawValue
 
@@ -113,7 +115,7 @@ private struct CompanyBrowseContent: View {
     }
 
     private var scrollShadowProgress: CGFloat {
-        min(max(scrollOffset / 120, 0), 1)
+        min(max(scrollOffset / CompanyBrowseScrollTracker.shadowDistance, 0), 1)
     }
 
     var body: some View {
@@ -154,11 +156,29 @@ private struct CompanyBrowseContent: View {
                             .frame(maxWidth: .infinity, minHeight: 260)
                     } else {
                         ForEach(rails) { rail in
-                            NetworkBrowseRail(rail: rail, onSelect: onSelect)
+                            NetworkBrowseRail(
+                                rail: rail,
+                                movesByCA: true,
+                                onFocusRail: {
+                                    railTops.move(to: rail.id, margin: TVBrowsePageMove.margin, toTop: rail.id == rails.first?.id)
+                                },
+                                onSelect: onSelect
+                            )
+                            .equatable()
+                            .modifier(TVScrollTopReader(key: rail.id, tops: railTops, space: "company-browse-content"))
                         }
                     }
                 }
                 .padding(.bottom, 70)
+                .background {
+                    TVScrollViewFinder(box: railTops.scrollBox)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                    TVScrollLock(locked: true)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
+                .coordinateSpace(name: "company-browse-content")
             }
             .focusSection()
             .coordinateSpace(name: "company-browse-scroll")
@@ -283,6 +303,12 @@ private struct CompanyBrowseContent: View {
     }
 }
 
+/// How far below the top of the screen a browse page's rail starts once the page moved to it
+/// (the first rail: the page at its top, with its heading).
+private enum TVBrowsePageMove {
+    static let margin: CGFloat = 60
+}
+
 private struct CompanyBrowseScrollOffsetKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
 
@@ -294,16 +320,28 @@ private struct CompanyBrowseScrollOffsetKey: PreferenceKey {
 private struct CompanyBrowseScrollTracker: ViewModifier {
     @Binding var offset: CGFloat
 
+    /// The shadow is full past this far down; scrolling further changes nothing on screen.
+    static let shadowDistance: CGFloat = 120
+
+    /// The offset the page keeps: within the shadow's range, in steps of 4 points. Every point
+    /// of scrolling used to redraw the whole page, all its rails and cards with it, on every
+    /// frame of every scroll.
+    static func kept(_ offset: CGFloat) -> CGFloat {
+        let clamped = min(max(0, offset), shadowDistance)
+        return (clamped / 4).rounded() * 4
+    }
+
     func body(content: Content) -> some View {
         if #available(tvOS 18.0, *) {
             content.onScrollGeometryChange(for: CGFloat.self) { geometry in
-                geometry.contentOffset.y
+                Self.kept(geometry.contentOffset.y)
             } action: { _, newOffset in
-                offset = max(0, newOffset)
+                if offset != newOffset { offset = newOffset }
             }
         } else {
             content.onPreferenceChange(CompanyBrowseScrollOffsetKey.self) { minY in
-                offset = max(0, -minY)
+                let kept = Self.kept(-minY)
+                if offset != kept { offset = kept }
             }
         }
     }
@@ -333,10 +371,30 @@ private struct CompanyBrowseScrollTransitionShadow: View {
     }
 }
 
-struct NetworkBrowseRail: View {
+struct NetworkBrowseRail: View, Equatable {
     let rail: TmdbNetworkBrowseRail
     var externalFocus: FocusState<String?>.Binding? = nil
+    /// Names under the posters even with poster labels off (an AniList voice actor's roles).
+    var alwaysShowLabels = false
+    /// tvOS doesn't scroll the rail: Core Animation moves the focused card under the title.
+    var movesByCA = false
+    /// Focus came to one of the rail's cards.
+    var onFocusRail: (() -> Void)? = nil
     let onSelect: (RelatedTitle) -> Void
+
+    @State private var focusedIndex = 0
+    @AppStorage(SettingsKey.smoothFocus) private var smoothFocus = true
+    @Environment(\.cardAppearance) private var cardAppearance
+    private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
+
+    /// What the rail shows; `onSelect` is left out (closures can't be compared), so the page
+    /// redrawing (loading, its scroll shadow) no longer rebuilds every card of every rail.
+    static func == (lhs: NetworkBrowseRail, rhs: NetworkBrowseRail) -> Bool {
+        lhs.rail == rhs.rail
+            && (lhs.externalFocus == nil) == (rhs.externalFocus == nil)
+            && lhs.alwaysShowLabels == rhs.alwaysShowLabels
+            && lhs.movesByCA == rhs.movesByCA
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -345,22 +403,53 @@ struct NetworkBrowseRail: View {
                 .foregroundColor(.white.opacity(0.92))
                 .padding(.horizontal, 80)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: TmdbBrowseGridMetrics.posterGap) {
-                    ForEach(rail.items) { title in
-                        ProductionBrowseCard(
-                            title: title,
-                            externalFocus: externalFocus,
-                            onSelect: {
-                                onSelect(title)
-                            }
-                        )
+            if movesByCA {
+                TVCAStrip(
+                    index: focusedIndex,
+                    step: TmdbBrowseGridMetrics.scaledWidth(cardSizeScale) + TmdbBrowseGridMetrics.posterGap,
+                    animated: smoothFocus
+                ) {
+                    // Lazy, as below.
+                    LazyHStack(alignment: .top, spacing: TmdbBrowseGridMetrics.posterGap) {
+                        ForEach(Array(rail.items.enumerated()), id: \.element.id) { index, title in
+                            ProductionBrowseCard(
+                                title: title,
+                                alwaysShowLabels: alwaysShowLabels,
+                                externalFocus: externalFocus,
+                                onFocus: {
+                                    if focusedIndex != index { focusedIndex = index }
+                                    onFocusRail?()
+                                },
+                                onSelect: {
+                                    onSelect(title)
+                                }
+                            )
+                        }
                     }
+                    .padding(.horizontal, 80)
+                    .padding(.vertical, 12)
                 }
-                .padding(.horizontal, 80)
-                .padding(.vertical, 12)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    // Lazy: an actor's rail can hold well over a hundred titles, and all their cards
+                    // were built at once as the page opened (more than a second on an Apple TV 4K).
+                    LazyHStack(alignment: .top, spacing: TmdbBrowseGridMetrics.posterGap) {
+                        ForEach(rail.items) { title in
+                            ProductionBrowseCard(
+                                title: title,
+                                alwaysShowLabels: alwaysShowLabels,
+                                externalFocus: externalFocus,
+                                onSelect: {
+                                    onSelect(title)
+                                }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 80)
+                    .padding(.vertical, 12)
+                }
+                .scrollClipDisabledIfAvailable()
             }
-            .scrollClipDisabledIfAvailable()
         }
     }
 }
@@ -372,16 +461,23 @@ struct PersonBrowseView: View {
     let onBack: () -> Void
 
     @State private var detail: ScenePersonDetail? = nil
+    /// Made once from `detail`: as a computed property it was made again (every title mapped)
+    /// several times on every redraw.
+    @State private var rails: [TmdbNetworkBrowseRail] = []
+    /// An AniList title's voice actor or character, from AniList instead of TMDB.
+    @State private var aniListPage: AniListPeople.Page? = nil
     @State private var isLoading = true
     @State private var scrollOffset: CGFloat = 0
+    /// tvOS doesn't scroll the page: Core Animation moves it to the rail focus is in.
+    @State private var railTops = TVScrollTops()
     @FocusState private var focusedCardID: String?
     @FocusState private var placeholderFocused: Bool
     @AppStorage(SettingsKey.amoled) private var amoled = false
     @AppStorage(SettingsKey.bodyColor) private var bodyColor = SettingsBackground.charcoal.rawValue
 
-    private var displayName: String { detail?.name ?? person.name }
+    private var displayName: String { detail?.name ?? AniListPeople.name(for: person) ?? person.name }
 
-    private var rails: [TmdbNetworkBrowseRail] {
+    private static func makeRails(from detail: ScenePersonDetail?) -> [TmdbNetworkBrowseRail] {
         guard let detail else { return [] }
         var list: [TmdbNetworkBrowseRail] = []
         if !detail.movies.isEmpty {
@@ -406,13 +502,14 @@ struct PersonBrowseView: View {
     }
 
     private var backdropURL: URL? {
+        if let aniListBackdrop = aniListPage?.backdropURL { return aniListBackdrop }
         let movieBackdrop = detail?.movies.compactMap(\.backdropURL).first
         let seriesBackdrop = detail?.series.compactMap(\.backdropURL).first
         return movieBackdrop ?? seriesBackdrop
     }
 
     private var scrollShadowProgress: CGFloat {
-        min(max(scrollOffset / 120, 0), 1)
+        min(max(scrollOffset / CompanyBrowseScrollTracker.shadowDistance, 0), 1)
     }
 
     var body: some View {
@@ -448,11 +545,32 @@ struct PersonBrowseView: View {
                             .frame(maxWidth: .infinity, minHeight: 260)
                     } else {
                         ForEach(rails) { rail in
-                            NetworkBrowseRail(rail: rail, externalFocus: $focusedCardID, onSelect: onSelect)
+                            NetworkBrowseRail(
+                                rail: rail,
+                                externalFocus: $focusedCardID,
+                                // Whom the voice actor plays in each title.
+                                alwaysShowLabels: person.hasAniListPage,
+                                movesByCA: true,
+                                onFocusRail: {
+                                    railTops.move(to: rail.id, margin: TVBrowsePageMove.margin, toTop: rail.id == rails.first?.id)
+                                },
+                                onSelect: onSelect
+                            )
+                            .equatable()
+                            .modifier(TVScrollTopReader(key: rail.id, tops: railTops, space: "person-browse-content"))
                         }
                     }
                 }
                 .padding(.bottom, 70)
+                .background {
+                    TVScrollViewFinder(box: railTops.scrollBox)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                    TVScrollLock(locked: true)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
+                .coordinateSpace(name: "person-browse-content")
             }
             .focusSection()
             .coordinateSpace(name: "person-browse-scroll")
@@ -474,8 +592,17 @@ struct PersonBrowseView: View {
         .onExitCommand(perform: onBack)
         .task(id: person.id) {
             isLoading = true
-            let provider = TmdbSceneCastProvider()
-            detail = await provider.fetchPersonDetail(for: person)
+            if person.hasAniListPage {
+                let page = await AniListPeople.page(for: person)
+                aniListPage = page
+                detail = page?.detail
+                rails = page?.rails ?? []
+            } else {
+                let provider = TmdbSceneCastProvider()
+                let loaded = await provider.fetchPersonDetail(for: person)
+                detail = loaded
+                rails = Self.makeRails(from: loaded)
+            }
             isLoading = false
             if focusedCardID == nil, let firstID = rails.first?.items.first?.id {
                 focusedCardID = firstID
@@ -492,16 +619,22 @@ struct PersonBrowseView: View {
 
             if let backdropURL {
                 ZStack {
-                    AsyncImage(url: backdropURL) { phase in
-                        if case .success(let image) = phase {
-                            image
-                                .resizable()
-                                .scaledToFill()
+                    // An overlay of a fixed frame, so the picture never sets the page's width:
+                    // AniList's banner (about 4.75 : 1) filled to this height is wider than the
+                    // screen and pushed the whole page sideways.
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: 520)
+                        .overlay {
+                            AsyncImage(url: backdropURL) { phase in
+                                if case .success(let image) = phase {
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                }
+                            }
                         }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: 520)
-                    .clipped()
-                    .blur(radius: 8, opaque: true)
+                        .clipped()
+                        .blur(radius: 8, opaque: true)
 
                     GeometryReader { proxy in
                         LinearGradient(
@@ -552,6 +685,7 @@ struct PersonBrowseView: View {
                     .lineLimit(2)
 
                 let metaParts = [
+                    aniListPage?.nativeName,
                     detail?.birthInfo,
                     detail?.placeOfBirth
                 ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -581,7 +715,7 @@ struct PersonBrowseView: View {
                     .fill(Color.white.opacity(0.08))
                     .frame(width: 200, height: 280)
 
-                let profileURL = detail?.profileURL ?? person.profileURL.flatMap(URL.init)
+                let profileURL = detail?.profileURL ?? AniListPeople.portrait(for: person) ?? person.profileURL.flatMap(URL.init)
                 if let profileURL {
                     AsyncImage(url: profileURL) { phase in
                         switch phase {
@@ -613,10 +747,9 @@ struct PersonBrowseView: View {
     }
 
     private var categoryLabel: String {
-        if let role = person.role, !role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return role
-        }
-        return "Cast & Crew"
+        AniListPeople.category(for: person)
+            ?? person.displayRole
+            ?? L10n.string("details_cast_and_crew", fallback: "Cast & Crew")
     }
 
     private var personFallback: some View {
@@ -639,7 +772,7 @@ struct PersonBrowseView: View {
     }
 }
 
-enum TmdbBrowseGridMetrics {
+enum TmdbBrowseGridMetrics: ScalablePosterMetrics {
     static let posterWidth: CGFloat = 210
     static let posterHeight: CGFloat = 315
     static let posterGap: CGFloat = 28
@@ -657,6 +790,7 @@ struct ProductionBrowseCard: View {
     let title: RelatedTitle
     let alwaysShowLabels: Bool
     var externalFocus: FocusState<String?>.Binding?
+    var onFocus: (() -> Void)?
     let onSelect: () -> Void
 
     @FocusState private var isFocused: Bool
@@ -665,6 +799,8 @@ struct ProductionBrowseCard: View {
     @AppStorage(SettingsKey.focusHighlighter) private var focusHighlighter = false
     @AppStorage(SettingsKey.cardCornerRadius) private var cardCornerRadiusSetting = AppCardStyle.defaultCornerRadiusRaw
     @AppStorage(SettingsKey.liquidGlassCards) private var liquidGlassCards = true
+    @Environment(\.cardAppearance) private var cardAppearance
+    private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
 
     private var cardCornerRadius: CGFloat {
         AppCardStyle.cornerRadius(for: cardCornerRadiusSetting, fallback: 16)
@@ -678,11 +814,13 @@ struct ProductionBrowseCard: View {
         title: RelatedTitle,
         alwaysShowLabels: Bool = false,
         externalFocus: FocusState<String?>.Binding? = nil,
+        onFocus: (() -> Void)? = nil,
         onSelect: @escaping () -> Void
     ) {
         self.title = title
         self.alwaysShowLabels = alwaysShowLabels
         self.externalFocus = externalFocus
+        self.onFocus = onFocus
         self.onSelect = onSelect
     }
 
@@ -709,7 +847,7 @@ struct ProductionBrowseCard: View {
                                     .scaledToFill()
                             }
                         }
-                        .frame(width: TmdbBrowseGridMetrics.posterWidth, height: TmdbBrowseGridMetrics.posterHeight)
+                        .frame(width: TmdbBrowseGridMetrics.scaledWidth(cardSizeScale), height: TmdbBrowseGridMetrics.scaledHeight(cardSizeScale))
                         .clipped()
                     } else {
                         Image(systemName: "film")
@@ -717,13 +855,14 @@ struct ProductionBrowseCard: View {
                             .foregroundColor(.white.opacity(0.4))
                     }
                 }
-                .frame(width: TmdbBrowseGridMetrics.posterWidth, height: TmdbBrowseGridMetrics.posterHeight)
+                .frame(width: TmdbBrowseGridMetrics.scaledWidth(cardSizeScale), height: TmdbBrowseGridMetrics.scaledHeight(cardSizeScale))
                 .clipShape(shape)
                 .modifier(
                     LiquidGlassCardModifier(
                         cornerRadius: cardCornerRadius,
                         isFocused: isFocused,
-                        isEnabled: liquidGlassCards
+                        isEnabled: liquidGlassCards,
+                        coveredByArtwork: true
                     )
                 )
                 .overlay(
@@ -733,22 +872,20 @@ struct ProductionBrowseCard: View {
                     )
                 )
                 .shadow(
-                    color: .black.opacity(isFocused ? 0.5 : 0.2),
-                    radius: isFocused ? 16 : 6
+                    color: .black.opacity(isFocused ? 0.5 : 0),
+                    radius: isFocused ? 16 : 0
                 )
 
                 if posterLabels || alwaysShowLabels {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(title.name)
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundColor(isFocused ? .white : .white.opacity(0.78))
-                            .lineLimit(1)
+                        MarqueeText(title.name, size: 20, weight: .semibold,
+                                    color: isFocused ? .white : .white.opacity(0.78), isActive: isFocused)
                         Text(subtitle)
                             .font(.system(size: 16, weight: .medium))
                             .foregroundColor(.white.opacity(0.45))
                             .lineLimit(1)
                     }
-                    .frame(width: TmdbBrowseGridMetrics.posterWidth, alignment: .leading)
+                    .frame(width: TmdbBrowseGridMetrics.scaledWidth(cardSizeScale), alignment: .leading)
                 }
             }
         }
@@ -760,11 +897,22 @@ struct ProductionBrowseCard: View {
             onOpenDetails: onSelect
         )
         .scaleEffect(isFocused ? 1.06 : 1)
-        .animation(smoothFocus ? .spring(response: 0.28, dampingFraction: 0.75) : nil, value: isFocused)
+        .animation(
+            smoothFocus
+                ? (AppleTVCapability.current.supportsLiquidGlass
+                    ? .spring(response: 0.28, dampingFraction: 0.75)
+                    : .easeOut(duration: 0.14))
+                : nil,
+            value: isFocused
+        )
         .zIndex(isFocused ? 1 : 0)
+        .onChange(of: isFocused) { _, focused in
+            if focused { onFocus?() }
+        }
     }
 
     private var subtitle: String {
+        if let caption = title.caption { return caption }
         var parts = [title.type == "series" ? "Series" : "Movie"]
         if let year = title.year { parts.append(year) }
         if let rating = title.rating, rating > 0 {

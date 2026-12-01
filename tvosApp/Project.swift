@@ -49,8 +49,8 @@ let signingXCConfig: Path = .relativeToManifest("Configurations/Signing.xcconfig
 // MARK: - Shared values
 
 let bundleID = "com.pyksel.nuviotvos"
-let marketingVersion = "3.5.0"
-let projectVersion = "81"
+let marketingVersion = "3.5.5"
+let projectVersion = "86"
 // LibTrueHD 3.0.0 requires tvOS 18; APAC rendering itself is gated to tvOS 26+.
 let tvOSDeployment = "18.0"
 
@@ -68,11 +68,14 @@ let projectBaseSettings: SettingsDictionary = [
     "CLANG_ENABLE_MODULES": "YES",
     "CLANG_ENABLE_OBJC_ARC": "YES",
     "GCC_C_LANGUAGE_STANDARD": "gnu99",
-    // Inert on a tvOS-only project, but the original set it project-wide and
-    // without it the extension floats up to the current SDK version.
-    "IPHONEOS_DEPLOYMENT_TARGET": "15.1",
+    // Inert on a tvOS-only project, but kept aligned with the tvOS target so
+    // Xcode's recommended deployment-target check stays satisfied.
+    "IPHONEOS_DEPLOYMENT_TARGET": .string(tvOSDeployment),
     "GCC_NO_COMMON_BLOCKS": "YES",
     "ENABLE_STRICT_OBJC_MSGSEND": "YES",
+    // Thin Aether Simulator Frameworks reads Vendor/FFmpegBuild/Sources without
+    // declared script input/output file lists.
+    "ENABLE_USER_SCRIPT_SANDBOXING": "NO",
     "LD_RUNPATH_SEARCH_PATHS": ["/usr/lib/swift", "$(inherited)"],
     "LIBRARY_SEARCH_PATHS": "$(inherited)",
     "SDKROOT": "appletvos",
@@ -95,8 +98,8 @@ let debugSettings: SettingsDictionary = [
     // Keep Swift's global `DEBUG` undefined, as in the hand-maintained
     // project: enabling it turns on 21 existing blocks across 7 files and
     // currently fails to build at TVCatalogRow.swift:259. The dedicated
-    // watchdog condition enables only this diagnostic code in Debug.
-    "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "$(inherited) NUVIO_MPV_MEMORY_WATCHDOG",
+    // watchdog conditions enable only their diagnostic code in Debug.
+    "SWIFT_ACTIVE_COMPILATION_CONDITIONS": "$(inherited) NUVIO_MPV_MEMORY_WATCHDOG NUVIO_SIDEBAR_WATCHDOG",
 ]
 
 let releaseSettings: SettingsDictionary = [
@@ -134,7 +137,11 @@ let appTarget: Target = .target(
     // NuvioTV/AppDelegate.swift is deliberately NOT globbed. It carries
     // @UIApplicationMain while NuvioTVApp.swift carries @main; compiling both
     // is a duplicate-entry-point error. The pbxproj excluded it the same way.
-    sources: ["NuvioTV/Sources/**/*.swift"],
+    sources: [
+        "NuvioTV/Sources/**/*.swift",
+        // node-yencode's yEnc decoder (NEON), for UsenetYEnc: NuvioTV/YEnc/README.md.
+        .glob("NuvioTV/YEnc/*.cc", compilerFlags: "-Wno-unused-function"),
+    ],
     resources: [
         "NuvioTV/Images.xcassets",
         "NuvioTV/Resources/AppLanguageCatalog.json",
@@ -142,10 +149,14 @@ let appTarget: Target = .target(
         "NuvioTV/Resources/AudioLicenses/*.txt",
         "NuvioTV/Fonts/inter_variable.ttf",
         "NuvioTV/SplashScreen.storyboard",
+        "NuvioTV/NuvioLaunchBanner.png",
         "NuvioTV/Resources/SceneModels/SFace.mlpackage",
         "NuvioTV/Resources/SceneModels/YuNet.mlpackage",
         "NuvioTV/Resources/SceneModels/SFace-LICENSE.txt",
         "NuvioTV/Resources/SceneModels/YuNet-LICENSE.txt",
+        // AIOStreams in Nuvio (AIOStreamsHost): the installer and starter, as a
+        // folder. AIOStreams itself is downloaded from its official image.
+        .folderReference(path: "NuvioTV/AIOInstaller"),
     ],
     entitlements: .file(path: "NuvioTV/NuvioTV.entitlements"),
     scripts: [
@@ -169,15 +180,23 @@ let appTarget: Target = .target(
         .package(product: "MPVKit"),
         .package(product: "SwiftAssRenderer"),
         .package(product: "Realtime"),
+        .package(product: "SwiftSoup"),
+        // Node.js 24 for tvOS (nodejs-mobile), for AIOStreams: Vendor/NodeMobile.
+        .package(product: "NodeMobile"),
     ],
     settings: .settings(
         base: [
             "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
-            "ENABLE_BITCODE": "NO",
+            // Settings > Look > Appearance > App Icon: the six Nuvio icons, used
+            // while Nuvio Branding is on (`NuvioAppIcon`).
+            "ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES": "NuvioIconOriginal NuvioIconArcticBlue NuvioIconEmerald NuvioIconRoseGold NuvioIconCopper NuvioIconGraphite",
             "FRAMEWORK_SEARCH_PATHS": ["$(inherited)", "$(SRCROOT)/../Vendor/LibTorrent"],
             "HEADER_SEARCH_PATHS": ["$(inherited)", "$(SRCROOT)/../Vendor/LibTorrent"],
             "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks"],
-            "OTHER_LDFLAGS": ["$(inherited)", "-ObjC", "-lc++", "-framework", "SystemConfiguration"],
+            "OTHER_LDFLAGS": ["$(inherited)", "-ObjC", "-lc++", "-lz", "-framework", "SystemConfiguration"],
+            // The yEnc decoder in NuvioTV/YEnc is ARM64 only (its x86 SIMD files are not
+            // vendored); an x86_64 simulator build decodes in Swift (UsenetYEnc).
+            "EXCLUDED_SOURCE_FILE_NAMES[arch=x86_64]": "NuvioYEnc.cc platform.cc decoder.cc decoder_neon64.cc",
             "SWIFT_OBJC_BRIDGING_HEADER": "NuvioTV/NuvioTV-Bridging-Header.h",
             "VERSIONING_SYSTEM": "apple-generic",
         ],
@@ -294,8 +313,11 @@ let project = Project(
         .local(path: "../Vendor/AetherEngine"),
         .local(path: "../Vendor/LibTorrent"),
         .local(path: "../MPVKit"),
+        .local(path: "../Vendor/NodeMobile"),
         .package(url: "https://github.com/mihai8804858/swift-ass-renderer.git", from: "1.3.1"),
         .package(url: "https://github.com/supabase/supabase-swift.git", .exact("2.55.4")),
+        // HTML parsing for plugins' cheerio (jsoup on Android; SwiftSoup is its port).
+        .package(url: "https://github.com/scinfu/SwiftSoup.git", .exact("2.14.3")),
     ],
     settings: .settings(
         base: projectBaseSettings,

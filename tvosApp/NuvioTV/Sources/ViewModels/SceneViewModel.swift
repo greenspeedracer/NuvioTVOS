@@ -17,6 +17,7 @@ final class SceneViewModel: ObservableObject {
     @Published var infoOverview: String = ""
     @Published var infoRuntime: String? = nil
     @Published var nextEpisode: NuvioVideo? = nil
+    @Published var isNextEpisodePlayable: Bool = false
     @Published var playbackInfo: ScenePlaybackInfo? = nil
     
     @Published var castCandidates: [SceneCastCandidate] = []
@@ -56,9 +57,11 @@ final class SceneViewModel: ObservableObject {
         overview: String?,
         runtime: String?,
         nextEpisode: NuvioVideo?,
+        isNextEpisodePlayable: Bool? = nil,
         playbackInfo: ScenePlaybackInfo? = nil,
         hasChapters: Bool = false,
-        hasAutoSync: Bool = false
+        hasAutoSync: Bool = false,
+        includeSceneTab: Bool = true
     ) {
         self.infoTitle = title
         self.infoYear = year.map(String.init)
@@ -69,12 +72,20 @@ final class SceneViewModel: ObservableObject {
             self.infoRuntime = nil
         }
         self.nextEpisode = nextEpisode
+        self.isNextEpisodePlayable = isNextEpisodePlayable ?? nextEpisode.map { EpisodeReleasePolicy.hasAired($0.released) } ?? false
         if let playbackInfo {
             self.playbackInfo = playbackInfo
         }
         
         // The file's chapters are a tab of their own (ordered with the others in InSight Sections).
-        var tabs: [SceneTab] = hasChapters ? [.chapters, .scene, .info] : [.scene, .info]
+        var tabs: [SceneTab] = []
+        if hasChapters {
+            tabs.append(.chapters)
+        }
+        if includeSceneTab {
+            tabs.append(.scene)
+        }
+        tabs.append(.info)
         // AutoSubSync, for add-on subtitles on a file it can read.
         if hasAutoSync {
             tabs.append(.autoSync)
@@ -92,8 +103,12 @@ final class SceneViewModel: ObservableObject {
     func open() {
         guard !isVisible else { return }
         isVisible = true
-        selectedTab = .scene
-        coordinator.openPanel()
+        if availableTabs.contains(.scene) {
+            selectedTab = .scene
+            coordinator.openPanel()
+        } else {
+            selectedTab = availableTabs.first ?? .info
+        }
     }
     
     func close() {

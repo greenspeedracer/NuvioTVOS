@@ -11,7 +11,7 @@ import SwiftUI
 /// Reuses `PosterGridCard`, `GlassChip`, `GlassCapsule`,
 /// `GlassChipBackground`, `PosterCardButtonStyle`, `DiscoverSection`,
 /// `SearchContentType` and `ContentReleasePolicy` from `SearchView.swift`.
-private enum NetflixSearchMetrics {
+private enum NetflixSearchMetrics: ScalablePosterMetrics {
     /// Sits on top of tvOS's own ~80pt overscan safe area, so this only needs
     /// to be big enough that a focused key/card's scale-up doesn't visually
     /// touch the safe-area boundary.
@@ -74,6 +74,27 @@ struct NetflixSearchView: View {
     let isActive: Bool
     let onContentClick: (String, String) -> Void
     var onLongPress: ((NuvioMeta) -> Void)? = nil
+    @Environment(\.cardAppearance) private var cardAppearance
+    private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
+
+    /// Grid-mode columns that fit the fixed grid width at the current card size, so larger
+    /// cards reflow into fewer columns instead of overflowing the keyboard-adjacent column.
+    private var effectiveGridColumnCount: Int {
+        reflowedColumnCount(standardCount: NetflixSearchMetrics.gridColumnCount)
+    }
+
+    private var effectiveLinearColumnCount: Int {
+        reflowedColumnCount(standardCount: NetflixSearchMetrics.linearColumnCount)
+    }
+
+    private func reflowedColumnCount(standardCount: Int) -> Int {
+        min(standardCount, AppCardStyle.columnsFitting(
+            standardCount: standardCount,
+            baseWidth: NetflixSearchMetrics.posterWidth,
+            gap: NetflixSearchMetrics.posterGap,
+            scale: cardSizeScale
+        ))
+    }
 
     /// Separate list and poster focus IDs preserve overlay restoration in linear mode.
     @FocusState private var focusedItemID: String?
@@ -114,6 +135,7 @@ struct NetflixSearchView: View {
     @AppStorage(SettingsKey.hideUnreleased) private var hideUnreleased = false
 
     @AppStorage("nuvio.keyboard.detectedLayout") private var detectedKeyboardMode: TVOSKeyboardLayoutMode = .linear
+    @AppStorage(SettingsKey.useTopNavigation) private var useTopNavigation = false
 
     init(
         viewModel: NetflixSearchViewModel,
@@ -336,7 +358,9 @@ struct NetflixSearchView: View {
                 .autocorrectionDisabled()
                 #if os(tvOS)
                 .toolbar(.hidden, for: .navigationBar)
-                .toolbar(.hidden, for: .tabBar)
+                // Hiding the tab bar suits the sidebar layout; the native top bar is the only
+                // way back to the other tabs, so it stays under the system's control there.
+                .toolbar(useTopNavigation ? .automatic : .hidden, for: .tabBar)
                 #endif
         }
     }
@@ -548,8 +572,8 @@ struct NetflixSearchView: View {
         }
 
         let columns = detectedKeyboardMode == .grid
-            ? NetflixSearchMetrics.gridColumnCount
-            : NetflixSearchMetrics.linearColumnCount
+            ? effectiveGridColumnCount
+            : effectiveLinearColumnCount
         let column = sourceIndex % columns
         let destination: NetflixSearchLeftPressDestination
         if column == 0 {
@@ -595,7 +619,7 @@ struct NetflixSearchView: View {
               focusedTypeFilterID == nil,
               visibleResultIDs == snapshot.resultIDs,
               snapshot.layoutMode == detectedKeyboardMode,
-              snapshot.columns == (detectedKeyboardMode == .grid ? NetflixSearchMetrics.gridColumnCount : NetflixSearchMetrics.linearColumnCount) else { return }
+              snapshot.columns == (detectedKeyboardMode == .grid ? effectiveGridColumnCount : effectiveLinearColumnCount) else { return }
 
         overlayRestoreGeneration &+= 1
         resultFocusGeneration &+= 1
@@ -922,10 +946,8 @@ struct NetflixSearchView: View {
                             viewModel.commitCurrentSearch()
                             onContentClick(item.id, item.type)
                         } label: {
-                            Text(item.name)
-                                .font(.system(size: 24, weight: isFocused ? .bold : .regular))
-                                .foregroundColor(isFocused ? .black : .white.opacity(0.85))
-                                .lineLimit(1)
+                            MarqueeText(item.name, size: 24, weight: isFocused ? .bold : .regular,
+                                        color: isFocused ? .black : .white.opacity(0.85), isActive: isFocused)
                                 .padding(.horizontal, 20)
                                 .frame(height: 54)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -953,6 +975,7 @@ struct NetflixSearchView: View {
                 }
                 .padding(.top, 6)
                 .padding(.bottom, 40)
+                .background(TVTopBarScrollAnchor(isActive: focusedItemID?.hasPrefix("list:") == true))
             }
             .background {
                 GeometryReader { geometry in
@@ -984,11 +1007,11 @@ struct NetflixSearchView: View {
                 LazyVGrid(columns: gridColumns, alignment: .leading, spacing: NetflixSearchMetrics.posterGap) {
                     ForEach(Array(visibleResults.enumerated()), id: \.element.id) { index, item in
                         let focusID = "grid:\(item.id)"
-                        let colCount = detectedKeyboardMode == .grid ? NetflixSearchMetrics.gridColumnCount : gridColumns.count
+                        let colCount = detectedKeyboardMode == .grid ? effectiveGridColumnCount : gridColumns.count
                         PosterGridCard(
                             meta: item,
-                            width: NetflixSearchMetrics.posterWidth,
-                            height: NetflixSearchMetrics.posterHeight,
+                            width: NetflixSearchMetrics.scaledWidth(cardSizeScale),
+                            height: NetflixSearchMetrics.scaledHeight(cardSizeScale),
                             externalFocus: $focusedItemID,
                             focusValue: focusID,
                             retainFocusAppearance: overlayRestoreItemID == focusID,
@@ -1028,6 +1051,7 @@ struct NetflixSearchView: View {
                 .padding(.top, 12)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 40)
+                .background(TVTopBarScrollAnchor(isActive: focusedItemID?.hasPrefix("list:") != true))
             }
             .background {
                 GeometryReader { geometry in
@@ -1071,11 +1095,11 @@ struct NetflixSearchView: View {
     /// Keep posters within the content column beside either keyboard layout.
     private var gridColumns: [GridItem] {
         let count = detectedKeyboardMode == .grid
-            ? NetflixSearchMetrics.gridColumnCount
-            : NetflixSearchMetrics.linearColumnCount
+            ? effectiveGridColumnCount
+            : effectiveLinearColumnCount
         return Array(
             repeating: GridItem(
-                .fixed(NetflixSearchMetrics.posterWidth),
+                .fixed(NetflixSearchMetrics.scaledWidth(cardSizeScale)),
                 spacing: NetflixSearchMetrics.posterGap,
                 alignment: .top
             ),

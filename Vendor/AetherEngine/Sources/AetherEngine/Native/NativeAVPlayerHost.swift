@@ -4,7 +4,7 @@ import AVKit
 import Combine
 import CoreImage
 import CoreImage.CIFilterBuiltins
-#if os(tvOS) || os(iOS)
+#if os(iOS) || os(tvOS) || os(visionOS)
 import MediaPlayer
 #endif
 #if os(iOS) || os(tvOS) || os(visionOS)
@@ -54,9 +54,13 @@ final class NativeAVPlayerHost {
     var iFramePlaylistWithheld: (@Sendable () -> Bool)?
     /// AE#561: what the session can still offer when AVPlayer refuses the media, answered by the
     /// engine because the host owns none of it. Set at mount, read only while classifying a failure.
-    var softwarePathAvailability: (@Sendable () -> SoftwarePathEscalation.Availability?)?
+    var softwarePathAvailability: (@MainActor () -> SoftwarePathEscalation.Availability?)?
     /// #50: latched on first .playing; discriminates startup failures (never played) from mid-playback transients. .failed and timeControlStatus KVOs are unsynchronized, so instantaneous status is unreliable. Reset with the item on a reused host.
     private var hasEverPlayed = false
+    /// True when the active item was mounted via an in-place recovery swap (`inPlaceSwap: true`),
+    /// where no cold-startup watchdogs are armed; ensures `failedToPlayToEndTime` before the first
+    /// frame still escalates to item-death revive instead of being silently dropped.
+    private var isInPlaceSwapItem = false
     @Published private(set) var didReachEnd: Bool = false
 
     /// #315: `AVPlayerLayer.isReadyForDisplay` for the item this host holds, which is the only
@@ -205,6 +209,20 @@ final class NativeAVPlayerHost {
     /// decoder instead. The engine's subscriber rebuilds the session on the software path at the
     /// carried position. Reset on each load.
     @Published private(set) var pendingSoftwarePathEscalation: SoftwarePathEscalation.Request?
+    /// A 3D session's startup failure, handed to the engine to rebuild the session in 2D instead of
+    /// surfacing it. Reset on each load.
+    @Published private(set) var pendingStereoRefusal: String?
+    /// Set per mount by the engine (`armStereoRefusalFallback`): this item presents a 3D source in
+    /// stereo, and a refusal of it at startup earns one 2D rebuild.
+    private(set) var stereoRefusalFallbackArmed = false
+
+    /// Arms the 2D fallback for this mount and drops a refusal the previous mount left behind. The
+    /// engine subscribes right after, and `@Published` hands a new subscriber the current value: the
+    /// 2D rebuild's own mount read its predecessor's refusal that way and rebuilt a second time.
+    func armStereoRefusalFallback(_ armed: Bool) {
+        stereoRefusalFallbackArmed = armed
+        pendingStereoRefusal = nil
+    }
 
     /// AetherEngine#168: dynamic range read back from the item's parsed video-track CMFormatDescription,
     /// so the probe-free `nativeRemoteHLS` bypass can report the real format instead of the `.sdr` default.
@@ -343,6 +361,25 @@ final class NativeAVPlayerHost {
             }
         }
     }
+    /// AE#1080: whether the host app wants this player's audio to outlive a trip to the background.
+    /// Under the default `.automatic` policy iOS pauses any item that carries video once the app
+    /// leaves the foreground, PiP aside, so the engine's keepalive kept a session nobody could hear.
+    /// The policy grants no background time by itself: the app still needs the `audio` background
+    /// mode and a playback audio session.
+    var backgroundAudioAllowed = false {
+        didSet {
+            #if os(iOS)
+            avPlayer.audiovisualBackgroundPlaybackPolicy = Self.backgroundPlaybackPolicy(
+                allowed: backgroundAudioAllowed)
+            #endif
+        }
+    }
+
+    nonisolated static func backgroundPlaybackPolicy(allowed: Bool)
+        -> AVPlayerAudiovisualBackgroundPlaybackPolicy {
+        allowed ? .continuesIfPossible : .automatic
+    }
+
     private var statusObservation: NSKeyValueObservation?
     /// One-shot guard; route capability check runs after first .playing, not readyToPlay -- early sampling false-positived the downmix warning on stereo-idle sinks (issue #24).
     private var didSampleSettledRoute = false
@@ -394,7 +431,7 @@ final class NativeAVPlayerHost {
 
     // MARK: - Init
 
-    #if os(tvOS) || os(iOS)
+    #if os(iOS) || os(tvOS) || os(visionOS)
     /// Now-Playing session bound to THIS player (same rationale as
     /// AudioAVPlayerHost): the shared MPRemoteCommandCenter /
     /// MPNowPlayingInfoCenter aren't reliably bound to a bare AVPlayer, a
@@ -438,7 +475,7 @@ final class NativeAVPlayerHost {
         self.playerLayer = AVPlayerLayer(player: player)
         self.playerLayer.videoGravity = .resizeAspect
         self.ownsNowPlayingSession = ownsNowPlayingSession
-        #if os(tvOS) || os(iOS)
+        #if os(iOS) || os(tvOS) || os(visionOS)
         if ownsNowPlayingSession {
             let session = MPNowPlayingSession(players: [player])
             session.automaticallyPublishesNowPlayingInfo = true
@@ -453,7 +490,7 @@ final class NativeAVPlayerHost {
     /// another engine path) took over in the meantime is never claimed back. No-op when no session
     /// is owned.
     func becomeActiveNowPlaying() {
-        #if os(tvOS) || os(iOS)
+        #if os(iOS) || os(tvOS) || os(visionOS)
         nowPlayingSession?.becomeActiveIfPossible(completion: { _ in })
         #endif
     }
@@ -463,7 +500,7 @@ final class NativeAVPlayerHost {
     /// elapsed/rate/duration. Empty clears.
     func setNowPlayingInfo(_ info: [String: Any]) {
         pendingNowPlayingInfo = info
-        #if os(tvOS) || os(iOS)
+        #if os(iOS) || os(tvOS) || os(visionOS)
         // Only when this host owns the session. Writing item.nowPlayingInfo under an AVKit host
         // would feed AVKit's own Now-Playing publication a second, host-authored identity.
         guard ownsNowPlayingSession else { return }
@@ -483,9 +520,25 @@ final class NativeAVPlayerHost {
     /// loopback path's default asset untouched. AVFoundation applies AVURLAssetHTTPHeaderFieldsKey
     /// to playlist and segment requests, which is what header-enforcing remote-HLS origins
     /// (IPTV / Stremio per-stream Referer / User-Agent / Authorization) need (#119).
-    nonisolated static func assetCreationOptions(httpHeaders: [String: String]) -> [String: Any]? {
-        httpHeaders.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": httpHeaders]
+    ///
+    /// `declaresHLSPlaylist` adds `AVURLAssetOverrideMIMETypeKey` (AE#154 follow-up). AVFoundation
+    /// decides what a URL is from its path extension and the response's `Content-Type`, never from the
+    /// body. Measured on macOS 27 against a local origin: a playlist whose final URL has no `.m3u8` and
+    /// which is served as `video/mp4` or `application/octet-stream` fails in 0.2 to 0.3 s with -11829 /
+    /// -11828 (OSStatus -12848 / -12847); with the override the same cases play in 0.7 to 0.9 s. A
+    /// valid MP4 opened with the override still plays, so a wrong declaration is not fatal, but it is
+    /// set only where the engine has read the body.
+    nonisolated static func assetCreationOptions(
+        httpHeaders: [String: String], declaresHLSPlaylist: Bool = false
+    ) -> [String: Any]? {
+        var options: [String: Any] = [:]
+        if !httpHeaders.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaders }
+        if declaresHLSPlaylist { options[AVURLAssetOverrideMIMETypeKey] = hlsPlaylistMIMEType }
+        return options.isEmpty ? nil : options
     }
+
+    /// RFC 8216's type for an HLS playlist, the one AVFoundation recognizes.
+    nonisolated static let hlsPlaylistMIMEType = "application/vnd.apple.mpegurl"
 
     /// Everything a load establishes about the SESSION rather than about the item it opens (#440 round 5).
     ///
@@ -525,6 +578,10 @@ final class NativeAVPlayerHost {
         /// Sent with every asset and segment request. The bypass path carries the origin's auth here, so
         /// a swap that dropped them would re-open the same URL unauthenticated.
         var httpHeaders: [String: String] = [:]
+        /// The engine read the body behind this URL and it is an HLS playlist (AE#154 reroute): the asset
+        /// declares the HLS MIME type instead of letting the URL's extension and `Content-Type` decide.
+        /// Session-wide for the same reason as the headers: a swap re-opens the same URL.
+        var declaresHLSPlaylistMIMEType: Bool = false
         /// #168 / #293: arm the carriage probe and the ingest reroute for a remote origin.
         var armIngestFallback: Bool = false
         /// #334: the ceiling on silence for a path with no other readiness watchdog.
@@ -546,6 +603,11 @@ final class NativeAVPlayerHost {
         var allowsVideoFrameCapture: Bool = true
         /// Pixel format requested for thumbnail reads; tvOS DV sessions request x420.
         var videoFrameCapturePixelFormat: OSType = kCVPixelFormatType_32BGRA
+        /// Size the persistent thumbnail output asks AVFoundation for, in pixels. nil vends the
+        /// source's own size. The output converts every decoded frame to its pixel format for as
+        /// long as it is attached, so at source size a 4K session writes about 33 MB of BGRA per
+        /// frame to serve a still a few hundred pixels wide. See `NativeVideoOutputPolicy.persistentCaptureSize`.
+        var videoFrameCaptureSize: CGSize?
     }
 
     /// AE#446 round 5: a fresh item is about to attach, invoked before anything can fetch a playlist
@@ -576,12 +638,14 @@ final class NativeAVPlayerHost {
     /// keeps transport intent, clocks and the old item alive until replaceCurrentItem hands
     /// AVPlayer the fresh one.
     func load(url: URL, startPosition: Double?, perFrameHDR: Bool = true, skipInitialSeek: Bool = false,
-              inPlaceSwap: Bool = false, diagnosticContext: SourceNetworkDiagnostics.Context? = nil,
+              inPlaceSwap: Bool = false, preservesLiveRejoinBudget: Bool = false,
+              diagnosticContext: SourceNetworkDiagnostics.Context? = nil,
               contract: SessionLoadContract) {
         let outgoingDiagnostics = inPlaceSwap ? itemDiagnostics : nil
-        unloadCurrentItem(inPlaceSwap: inPlaceSwap)
+        unloadCurrentItem(inPlaceSwap: inPlaceSwap, preservesLiveRejoinBudget: preservesLiveRejoinBudget)
+        isInPlaceSwapItem = inPlaceSwap
 
-        if inPlaceSwap {
+        if inPlaceSwap || preservesLiveRejoinBudget {
             liveHLSStarvationPolicy.resetObservation()
         } else {
             sessionOriginalURL = url
@@ -602,6 +666,7 @@ final class NativeAVPlayerHost {
         }
         let forwardBufferDuration = contract.forwardBufferDuration
         let httpHeaders = contract.httpHeaders
+        let declaresHLSPlaylist = contract.declaresHLSPlaylistMIMEType
         let armIngestFallback = contract.armIngestFallback
         self.surfaceEndFailures = contract.surfaceEndFailures
         self.ingestFallbackArmed = armIngestFallback
@@ -630,7 +695,7 @@ final class NativeAVPlayerHost {
         let loadStart = DispatchTime.now()
         loadStartTime = loadStart
 
-        EngineLog.emit("[NativeAVPlayerHost] #\(sid) load url=\(url.absoluteString) startPos=\(startPosition.map { String(format: "%.2fs", $0) } ?? "nil") headers=\(httpHeaders.isEmpty ? "none" : "\(httpHeaders.count)")", category: .engine)
+        EngineLog.emit("[NativeAVPlayerHost] #\(sid) load url=\(url.absoluteString) startPos=\(startPosition.map { String(format: "%.2fs", $0) } ?? "nil") headers=\(httpHeaders.isEmpty ? "none" : "\(httpHeaders.count)")\(declaresHLSPlaylist ? " mime=hls(body)" : "")", category: .engine)
 
         // First frame on screen, published as `isVideoReadyForDisplay` and stamped for the
         // audio-leads-black-video gap (see `layerReadyObservation`).
@@ -645,9 +710,9 @@ final class NativeAVPlayerHost {
             category: .engine
         )
         layerReadyObservation = playerLayer.observe(
-            \.isReadyForDisplay, options: [.new]
-        ) { [weak self] layer, change in
-            let ready = change.newValue ?? layer.isReadyForDisplay
+            \.isReadyForDisplay, options: []
+        ) { [weak self] layer, _ in
+            let ready = layer.isReadyForDisplay
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - loadStart.uptimeNanoseconds) / 1_000_000_000
             EngineLog.emit(
                 "[NativeAVPlayerHost] #\(sid) layer.isReadyForDisplay=\(ready) t+\(String(format: "%.2f", elapsed))s",
@@ -664,7 +729,8 @@ final class NativeAVPlayerHost {
             }
         }
 
-        let asset = AVURLAsset(url: url, options: Self.assetCreationOptions(httpHeaders: httpHeaders))
+        let asset = AVURLAsset(url: url, options: Self.assetCreationOptions(
+            httpHeaders: httpHeaders, declaresHLSPlaylist: declaresHLSPlaylist))
         let item = AVPlayerItem(asset: asset)
         AudioRatePolicy.apply(to: item)
         // 4s default matches loopback HLS segment cadence; raising it for live makes AVPlayer race to the edge and stall at the transcode warm-up gap.
@@ -675,7 +741,7 @@ final class NativeAVPlayerHost {
             item.automaticallyPreservesTimeOffsetFromLive = true
             // The origin's HOLD-BACK is only known once its playlist is read, and a shallower cushion
             // would otherwise move the playhead closer than it (AE#189's stall-danger zone).
-            liveOffsetFloorObservation = item.observe(\.recommendedTimeOffsetFromLive, options: [.initial, .new]) {
+            liveOffsetFloorObservation = item.observe(\.recommendedTimeOffsetFromLive, options: [.initial]) {
                 [weak self] item, _ in
                 let recommended = item.recommendedTimeOffsetFromLive.seconds
                 Task { @MainActor in
@@ -696,7 +762,7 @@ final class NativeAVPlayerHost {
             item.externalMetadata = pendingExternalMetadata
         }
         #endif
-        #if os(tvOS) || os(iOS)
+        #if os(iOS) || os(tvOS) || os(visionOS)
         // Replay staged Now-Playing identity onto the fresh item (gate
         // reloads / media fallback / in-place swaps keep the system card).
         // Owned sessions only: see setNowPlayingInfo.
@@ -717,6 +783,11 @@ final class NativeAVPlayerHost {
             if contract.videoFrameCapturePixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange {
                 pixelBufferAttributes[kCVPixelBufferIOSurfacePropertiesKey as String] = [String: String]()
             }
+            // The output scales to exactly this size, so the caller passes one in the source's aspect.
+            if let size = contract.videoFrameCaptureSize, size.width >= 2, size.height >= 2 {
+                pixelBufferAttributes[kCVPixelBufferWidthKey as String] = Int(size.width)
+                pixelBufferAttributes[kCVPixelBufferHeightKey as String] = Int(size.height)
+            }
             let output = AVPlayerItemVideoOutput(pixelBufferAttributes: pixelBufferAttributes)
             item.add(output)
             self.videoOutput = output
@@ -735,6 +806,7 @@ final class NativeAVPlayerHost {
         failure = nil
         pendingDisplayRejection = nil
         pendingSoftwarePathEscalation = nil
+        pendingStereoRefusal = nil
         lastSuppressedStartupFailure = nil
         isReady = false
         seekableEnd = 0
@@ -753,7 +825,7 @@ final class NativeAVPlayerHost {
         // #134: mirror seekableTimeRanges instead of reading it per call. The callback runs on
         // the item's queue where the re-read is a harmless off-main XPC; live playlist refreshes
         // keep it current, including while paused.
-        seekableObservation = item.observe(\.seekableTimeRanges, options: [.initial, .new]) { [weak self] item, _ in
+        seekableObservation = item.observe(\.seekableTimeRanges, options: [.initial]) { [weak self] item, _ in
             let end = Self.seekableEnd(from: item.seekableTimeRanges)
             let start = Self.seekableStart(from: item.seekableTimeRanges)
             Task { @MainActor in
@@ -768,8 +840,8 @@ final class NativeAVPlayerHost {
         }
 
         // Observe on the item's queue; do not poll a potentially wedged media server on main.
-        loadedVideoObservation = item.observe(\.loadedTimeRanges, options: [.initial, .new]) { [weak self] item, change in
-            let ranges = (change.newValue ?? item.loadedTimeRanges).map { value in
+        loadedVideoObservation = item.observe(\.loadedTimeRanges, options: [.initial]) { [weak self] item, _ in
+            let ranges = item.loadedTimeRanges.map { value in
                 let r = value.timeRangeValue
                 return (r.start.seconds, (r.start + r.duration).seconds)
             }
@@ -780,7 +852,7 @@ final class NativeAVPlayerHost {
         }
 
         // KVO fires on AVPlayerItem's queue; Task round-trips to MainActor.
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        statusObservation = item.observe(\.status, options: []) { [weak self] item, _ in
             let statusStr: String
             switch item.status {
             case .unknown:     statusStr = "unknown"
@@ -858,7 +930,7 @@ final class NativeAVPlayerHost {
             }
         }
 
-        rateObservation = avPlayer.observe(\.rate, options: [.new]) { [weak self] player, _ in
+        rateObservation = avPlayer.observe(\.rate, options: []) { [weak self] player, _ in
             let rate = player.rate
             EngineLog.emit("[NativeAVPlayerHost] #\(sid) rate=\(rate)", category: .engine)
             Task { @MainActor in
@@ -871,7 +943,7 @@ final class NativeAVPlayerHost {
         // AE#440: the reason moves inside a single `waitingToPlayAtSpecifiedRate` stretch, so this is a
         // separate edge from the one below. It carries no diagnostics and no state: the lever logs its
         // own outcome, and everything else here keys on the status.
-        waitingReasonObservation = avPlayer.observe(\.reasonForWaitingToPlay, options: [.new]) { [weak self] player, _ in
+        waitingReasonObservation = avPlayer.observe(\.reasonForWaitingToPlay, options: []) { [weak self] player, _ in
             let reason = player.reasonForWaitingToPlay?.rawValue
             Task { @MainActor in
                 guard let self, self.sessionID == sid else { return }
@@ -879,7 +951,7 @@ final class NativeAVPlayerHost {
                 if let reason { self.startLiveJoinImmediatelyIfHolding(waitingReason: reason) }
             }
         }
-        timeControlObservation = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+        timeControlObservation = avPlayer.observe(\.timeControlStatus, options: []) { [weak self] player, _ in
             let status = player.timeControlStatus
             let rate = player.rate
             let statusStr: String
@@ -979,10 +1051,16 @@ final class NativeAVPlayerHost {
                     // token expiry, persistent segment 404) surfaces .error so the host can retune / show it.
                     self.handleItemFailed(desc, item: current)
                 } else if Self.shouldCountEndFailureForRevive(
-                    surfaceEndFailures: false, hasEverPlayed: self.hasEverPlayed) {
+                    surfaceEndFailures: false, hasEverPlayed: self.hasEverPlayed,
+                    hasPresentedFrame: current.presentationSize != .zero,
+                    isInPlaceSwap: self.isInPlaceSwapItem) {
                     // #93 round 3: loopback path. Count the death for the engine's revive
-                    // escalation; a startup death (never played) stays with the startup watchdogs.
+                    // escalation; a startup death before the first frame stays with the startup watchdogs.
                     self.endFailureCount += 1
+                } else {
+                    EngineLog.emit(
+                        "[NativeAVPlayerHost] #\(sid) failedToPlayToEndTime before the first frame; "
+                        + "left to the startup watchdogs", category: .engine)
                 }
             }
         }
@@ -1031,12 +1109,14 @@ final class NativeAVPlayerHost {
         // explicit rate write (setRateCalled) only: end of item, a dying source and system pauses leave it alone.
         // Only once the current item is ready to play: a rate write before that is treated as the swap's, not the
         // viewer's, because clearing the latch there would park the session at readyToPlay+paused (issue #15).
+        // Read here, not in the Sendable closure: the SDK marks the key main actor-isolated.
+        let reasonKey = AVPlayer.rateDidChangeReasonKey
         let rateObs = NotificationCenter.default.addObserver(
             forName: AVPlayer.rateDidChangeNotification,
             object: avPlayer,
             queue: .main
         ) { [weak self] notification in
-            let reason = (notification.userInfo?[AVPlayer.rateDidChangeReasonKey] as? String)
+            let reason = (notification.userInfo?[reasonKey] as? String)
                 .map(AVPlayer.RateDidChangeReason.init(rawValue:))
             // Delivered on .main (queue: .main above), so assert MainActor to reach @MainActor state.
             MainActor.assumeIsolated {
@@ -1235,12 +1315,17 @@ final class NativeAVPlayerHost {
         guard playerItem === item, sessionContract.isLive, surfaceEndFailures,
               hasEverPlayed, playIntent, !seekInFlight, !mountSeekPending,
               !didReachEnd, failure == nil, let originalURL = sessionOriginalURL else { return false }
+        let shouldResume = playIntent
         EngineLog.emit(
             "[NativeAVPlayerHost] #\(sessionID) rejoining native remote HLS "
             + "attempt=\(liveHLSStarvationPolicy.rejoinCount)/\(NativeLiveHLSStarvationPolicy.maximumRejoins) "
             + "reason=\(reason)", category: .engine)
-        swapItem(url: originalURL, startPosition: nil, skipInitialSeek: true)
-        if playIntent { play() }
+        // Detach the dead live item before reconnecting to the original portal URL so
+        // single-connection IPTV providers do not see overlapping live sessions.
+        load(url: originalURL, startPosition: nil, skipInitialSeek: true,
+             inPlaceSwap: false, preservesLiveRejoinBudget: true,
+             diagnosticContext: sourceDiagnosticContext, contract: sessionContract)
+        if shouldResume { play() }
         return true
     }
 
@@ -1269,10 +1354,16 @@ final class NativeAVPlayerHost {
     /// revive escalation? The lean remote-live path (`surfaceEndFailures`) keeps its own
     /// deferred-failure contract; a startup death before the first frame stays with the
     /// startup watchdogs.
+    ///
+    /// AE#1043: "past startup" is the first frame, not the first `.playing`. The startup readiness
+    /// gate declares the item ready on a non-zero presentation size, so a death between that frame
+    /// and the first `.playing` (an HDMI re-handshake while the host waits for the display switch)
+    /// was owned by neither side and parked the session forever.
     nonisolated static func shouldCountEndFailureForRevive(
-        surfaceEndFailures: Bool, hasEverPlayed: Bool
+        surfaceEndFailures: Bool, hasEverPlayed: Bool, hasPresentedFrame: Bool,
+        isInPlaceSwap: Bool = false
     ) -> Bool {
-        !surfaceEndFailures && hasEverPlayed
+        !surfaceEndFailures && (hasEverPlayed || hasPresentedFrame || isInPlaceSwap)
     }
 
     /// Pure decision for the rate-change mirror: an explicit rate write (`setRateCalled`, e.g. AVKit's
@@ -1362,6 +1453,19 @@ final class NativeAVPlayerHost {
                 pendingDisplayRejection = DisplayRejection(code: code,
                                                            message: desc,
                                                            domain: (item.error as NSError?)?.domain)
+                return
+            }
+            // A 3D session the system refuses at startup still has its 2D form. Measured with Dolby
+            // Vision Profile 20 over HLS: the macOS 27 and visionOS 27 simulator AVPlayers fail the stereo
+            // master with -12927 while the same init and segments play as a local file. Asked before the
+            // software path, which cannot present stereo either.
+            if stereoRefusalFallbackArmed {
+                stereoRefusalFallbackArmed = false
+                EngineLog.emit(
+                    "[NativeAVPlayerHost] #\(sessionID) startup .failed on a 3D session "
+                    + "(code=\(code.map(String.init) ?? "?")); handing it to the engine to rebuild in 2D: \(desc)",
+                    category: .engine)
+                pendingStereoRefusal = desc
                 return
             }
             // AE#561: a startup failure on the media itself (a segment Apple's parser refuses) is
@@ -2132,7 +2236,9 @@ final class NativeAVPlayerHost {
     /// swap opens: `replaceCurrentItem` blanks this layer until the next item's first frame, however
     /// long the old item was kept. An output belongs to one item and is only attached for the read.
     /// nil when no frame arrives inside `timeout`, which the caller treats as "nothing to hold".
-    func captureDisplayedFrame(timeout: Duration = .milliseconds(500)) async -> CVPixelBuffer? {
+    func captureDisplayedFrame(
+        timeout: Duration = AetherEngine.heldPictureFrameWait(seconds: AetherEngine.defaultHeldPictureFrameWaitSeconds)
+    ) async -> CVPixelBuffer? {
         guard !Task.isCancelled, sessionContract.allowsNativeVideoOutput,
               let item = playerItem else { return nil }
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
@@ -2142,6 +2248,27 @@ final class NativeAVPlayerHost {
         defer { item.remove(output) }
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
+        // AE#1113: an item that played to its end vends nothing to a new output (measured on a Mac:
+        // 40 reads over 400 ms, none). A zero-tolerance seek 1 ms back makes it render its last frame
+        // again, in 17 ms; a seek to where it stands is a no-op and renders nothing. Not awaited, so a
+        // seek that has to refetch the tail cannot outrun `timeout`; the loop below reads whatever it
+        // renders in time. The item goes back to its end afterwards, so a later play() does not run
+        // that millisecond and end a second time.
+        var endPosition: CMTime?
+        if didReachEnd, avPlayer.rate == 0 {
+            let end = item.currentTime()
+            let back = CMTimeSubtract(end, CMTime(value: 1, timescale: 1000))
+            if back.isNumeric, back > .zero {
+                endPosition = end
+                avPlayer.seek(to: back, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+            }
+        }
+        defer {
+            // A new seek replaces one still pending, so this also ends a nudge the deadline cut short.
+            if let endPosition, playerItem === item {
+                avPlayer.seek(to: endPosition, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+            }
+        }
         repeat {
             guard !Task.isCancelled, playerItem === item else { return nil }
             // A playing item vends at the host clock, a paused one only at the time it holds.
@@ -2705,7 +2832,7 @@ final class NativeAVPlayerHost {
         return true
     }
 
-    private func unloadCurrentItem(inPlaceSwap: Bool = false) {
+    private func unloadCurrentItem(inPlaceSwap: Bool = false, preservesLiveRejoinBudget: Bool = false) {
         videoFrameTask?.cancel(); videoFrameTask = nil
         liveHLSStarvationTask?.cancel(); liveHLSStarvationTask = nil
         if let output = diagnosticVideoOutput { playerItem?.remove(output) }
@@ -2719,7 +2846,9 @@ final class NativeAVPlayerHost {
         sessionID = 0
         if !inPlaceSwap {
             resetDiagnosticCounters()
-            sessionOriginalURL = nil
+            if !preservesLiveRejoinBudget {
+                sessionOriginalURL = nil
+            }
         }
         if let to = timeObserver {
             avPlayer.removeTimeObserver(to)
@@ -2785,6 +2914,7 @@ final class NativeAVPlayerHost {
         readinessDeadlineSeconds = nil
         // Re-arm #50 hasEverPlayed: reused host must not inherit prior session's established state.
         hasEverPlayed = false
+        isInPlaceSwapItem = false
         // #93 recovery reload: same content, same position, playback must continue. Skip the
         // pause + nil-item gap below (PiP content-source invalidation + transport bounce); the
         // old item keeps playing until replaceCurrentItem swaps in the fresh one, and playIntent
@@ -3018,7 +3148,7 @@ final class NativeAVPlayerHost {
             switch evidence {
             case .settled(let verdict):
                 self.publishCarriageProbeVerdict(verdict, sid: sid, from: "playlist")
-            case .needsSegmentHead(let segmentURL):
+            case .needsSegmentHead(let segmentURL, let segmentKey):
                 EngineLog.emit(
                     "[NativeAVPlayerHost] #\(sid) carriage probe: the playlists cannot settle this one, "
                     + "so the segment head waits for readyToPlay rather than compete with the mount (#296)",
@@ -3041,10 +3171,11 @@ final class NativeAVPlayerHost {
                 }
                 let verdict = await SourceNetworkDiagnostics.$context.withValue(diagnosticContext) {
                     await HLSCarriageProbe.classifyDeferredSegmentHead(
-                        url: segmentURL, httpHeaders: httpHeaders, credentialOrigin: url)
+                        url: segmentURL, key: segmentKey, httpHeaders: httpHeaders, credentialOrigin: url)
                 }
                 guard !Task.isCancelled, self.sessionID == sid else { return }
-                self.publishCarriageProbeVerdict(verdict, sid: sid, from: "segment PMT")
+                self.publishCarriageProbeVerdict(
+                    verdict, sid: sid, from: segmentKey == nil ? "segment PMT" : "decrypted segment PMT (#1089)")
             }
         }
     }

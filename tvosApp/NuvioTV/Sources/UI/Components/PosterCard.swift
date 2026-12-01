@@ -8,6 +8,7 @@
 import CryptoKit
 import ImageIO
 import SwiftUI
+import Observation
 #if os(tvOS)
 import AVFoundation
 import AVKit
@@ -113,6 +114,21 @@ enum AppCardStyle {
         CardSizeOption.from(rawValue: rawValue).scale
     }
 
+    /// A base dimension scaled by the card-size multiplier, rounded to whole points. The single
+    /// definition every grid/card metric uses instead of its own `round(base * scale)` helper.
+    static func scaled(_ base: CGFloat, by scale: CGFloat) -> CGFloat {
+        round(base * scale)
+    }
+
+    /// How many columns of scaled cards fit the width `standardCount` standard cards occupy, so
+    /// larger cards reflow into fewer columns (and smaller into more) without overflowing.
+    static func columnsFitting(standardCount: Int, baseWidth: CGFloat, gap: CGFloat, scale: CGFloat) -> Int {
+        let bound = baseWidth * CGFloat(standardCount) + gap * CGFloat(standardCount - 1)
+        let step = scaled(baseWidth, by: scale) + gap
+        guard step > 0 else { return 1 }
+        return max(1, Int((bound + gap) / step))
+    }
+
     static func posterWidth(base: CGFloat = 210, for sizeRawValue: String?) -> CGFloat {
         round(base * cardSizeScale(for: sizeRawValue))
     }
@@ -190,8 +206,16 @@ struct PosterCard: View {
     /// for a genuinely fresh drop) and the progress bar is hidden, since there's
     /// no real playback position yet.
     var continueIsUpNext: Bool = false
+    /// Set only when this Up Next item is the one eligible successor in the
+    /// watched series guide; Calendar cards never receive this evidence.
+    var continueEpisodeSpoilerRevealable: Bool = false
     var continueUpNextBadgeText: String? = nil
     var collectionOrigin: CollectionOriginPresentation? = nil
+    /// Continue Watching: AniList's mark on an AniList title (as in Search) when no collection
+    /// mark is shown.
+    var showsAniListOrigin: Bool = false
+    /// The mark of the service a row comes from (AniList, MyAnimeList).
+    var sourceBadge: CollectionOriginPresentation? = nil
     var showsWatchedBadge: Bool = true
     var shouldRequestInitialFocus: Bool = false
     var onInitialFocusRequested: (() -> Void)? = nil
@@ -215,6 +239,10 @@ struct PosterCard: View {
     var layoutMode: String = "Modern"
     var showPosterLabels: Bool = false
     var smoothFocusAnimations: Bool = true
+    /// Whether growing into the backdrop animates, when it differs from
+    /// `smoothFocusAnimations`: Home's rows animate it even with Fast Horizontal
+    /// Navigation, which stops the focus-move animations.
+    var expandsWithAnimation: Bool? = nil
     var focusHighlighterEnabled: Bool = false
     /// Keeps the last-selected card visually outlined while an overlay owns
     /// tvOS focus. The parent supplies this for exactly one saved card.
@@ -226,22 +254,48 @@ struct PosterCard: View {
     /// Optional upward-focus fallback for Home's lazy vertical rows. The
     /// handler deliberately stays off the default path for other directions.
     var onMove: ((MoveCommandDirection) -> Void)? = nil
+    /// An off-screen row being built a few cards at a time (see `TVCatalogRow.stagesCardBuild`):
+    /// until its turn, the card is empty space of its own size.
+    var buildsLater: Bool = false
     var isWatched: Bool? = nil
     let onClick: () -> Void
 
-    private let landscapeTransitionDuration: TimeInterval = 0.3
-    @AppStorage(SettingsKey.customPosterURLPattern) private var customPosterURLPattern = ""
-    @AppStorage(SettingsKey.customPosterEnabledScreens) private var customPosterEnabledScreens = "all"
+    @Environment(\.cardAppearance) private var cardAppearance
+    private var customPosterURLPattern: String { cardAppearance.customPosterURLPattern }
+    private var customPosterEnabledScreens: String { cardAppearance.customPosterEnabledScreens }
+    private var cardCornerRadiusSetting: String { cardAppearance.cardCornerRadius }
+    private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
+    private var liquidGlassCards: Bool { cardAppearance.liquidGlassCards }
+    private var focusedPosterBackdropEnabled: Bool { cardAppearance.focusedPosterBackdropEnabled }
+    private var continueWatchingBlurNextUp: Bool { cardAppearance.continueWatchingBlurNextUp }
+    private var blurUnwatchedEpisodes: Bool { cardAppearance.blurUnwatchedEpisodes }
+    private var hideUnwatchedEpisodeTitles: Bool { cardAppearance.hideUnwatchedEpisodeTitles }
+
+    private var showsContinueWatchingLabels: Bool {
+        (CardLabelVisibility(rawValue: cardAppearance.continueWatchingLabels) ?? .always)
+            .isVisible(isFocused: showsFocusedAppearance)
+    }
+
+    @AppStorage(SettingsKey.revealNextEpisodeSpoilers) private var revealNextEpisodeSpoilers = false
     @State private var loadedCustomLandscapeArtworkURL: String?
+
+    private var shouldBlurNextUpArtwork: Bool {
+        (continueWatchingBlurNextUp
+            || (blurUnwatchedEpisodes
+                && !(revealNextEpisodeSpoilers && continueEpisodeSpoilerRevealable)))
+            && continueIsUpNext
+            && continueEpisodeArtworkURL != nil
+            && effectiveLandscape
+            && imageUrl == continueEpisodeArtworkURL
+    }
 
     #if os(tvOS)
     @FocusState private var isFocused: Bool
     @State private var didRequestInitialFocus = false
     @State private var landscapeArtworkPrepared = false
-    @AppStorage(SettingsKey.trailersEnabled) private var trailersEnabled = true
-    @AppStorage(SettingsKey.trailerDelay) private var trailerDelay = 7
-    @AppStorage(SettingsKey.cardCornerRadius) private var cardCornerRadiusSetting = AppCardStyle.defaultCornerRadiusRaw
-    @AppStorage(SettingsKey.liquidGlassCards) private var liquidGlassCards = true
+    private var trailersEnabled: Bool { cardAppearance.trailersEnabled }
+    private var trailerDelay: Int { cardAppearance.trailerDelay }
+    @AppStorage(SettingsKey.trailerPreviewSound) private var trailerPreviewSound = false
     @State private var isTrailerPreviewActive = false
     @State private var isTrailerPreviewReady = false
     @State private var didFinishTrailerPreview = false
@@ -249,13 +303,39 @@ struct PosterCard: View {
     /// for every card passed over. Arm that preload only after focus has settled,
     /// matching Home's hero debounce.
     @State private var landscapePreloadArmed = false
-    #else
-    @AppStorage(SettingsKey.cardCornerRadius) private var cardCornerRadiusSetting = AppCardStyle.defaultCornerRadiusRaw
-    @AppStorage(SettingsKey.liquidGlassCards) private var liquidGlassCards = true
     #endif
 
     var body: some View {
         #if os(tvOS)
+        if buildsLater {
+            Color.clear
+                .frame(width: cardWidth, height: totalCardHeight, alignment: .topLeading)
+        } else {
+            focusableCard
+        }
+        #else
+        Button(action: onClick) {
+            posterContent
+        }
+        .buttonStyle(PosterCardButtonStyle())
+        .titleActionsContextMenu(
+            meta: meta,
+            onOpenDetails: onOpenDetails ?? onClick,
+            continueProgress: continueProgress,
+            continueIsUpNext: continueIsUpNext,
+            onPlayManually: onPlayManually,
+            onStartFromBeginning: onStartFromBeginning,
+            onRemoveFromContinueWatching: onRemoveFromContinueWatching,
+            onRefreshCatalog: onRefreshCatalog
+        )
+        .frame(width: layoutWidth, height: totalCardHeight, alignment: .topLeading)
+        #endif
+    }
+
+    #if os(tvOS)
+    /// The card's focus-only work (arming the landscape preload, the trailer's delay) is one
+    /// task, which returns at once for a card that isn't focused.
+    private var focusableCard: some View {
         // Keep directional input in tvOS's focus engine. Per-card move
         // handlers bypass the clickpad dead zone and can turn a light touch
         // into an immediate focus change.
@@ -263,9 +343,7 @@ struct PosterCard: View {
             Button(action: onClick) {
                 posterContent
             }
-            .buttonStyle(PosterCardButtonStyle(onNativeFocusChange: { focused in
-                if focused { onFocus?(meta) } else { onBlur?(meta) }
-            }))
+            .buttonStyle(PosterCardButtonStyle(onNativeFocusChange: reportNativeFocus))
             .accessibilityIdentifier("poster-card-\(externalFocusValue ?? meta.id)")
             .disabled(!allowsFocus)
             .focused($isFocused)
@@ -291,27 +369,13 @@ struct PosterCard: View {
                     cancelTrailerPreview()
                 }
             }
-            // A task keyed to the real rendered state cannot miss the landscape
-            // transition. It is cancelled automatically if focus/landscape or
-            // the setting changes before the full delay has elapsed.
-            .task(id: trailerActivationIdentity) {
-                await activateTrailerPreviewAfterDelay()
+            // An unfocused card's key is a constant: its task returns at once as it appears and
+            // doesn't run again until the card is focused.
+            .task(id: isFocused ? trailerActivationIdentity : Self.unfocusedTaskKey) {
+                guard isFocused else { return }
+                await runFocusedCardWork()
             }
             .onDisappear(perform: cancelTrailerPreview)
-            .task(id: isFocused) {
-                guard isFocused else { return }
-                do {
-                    try await Task.sleep(nanoseconds: 350_000_000)
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled, isFocused else { return }
-                landscapePreloadArmed = true
-                TVHomeDebugTrace.log(
-                    "card.preload.arm meta=\(meta.id) landscapeURL=\(landscapeArtworkURL != nil) "
-                        + "episodeArt=\(continueEpisodeArtworkURL != nil)"
-                )
-            }
             .onAppear {
                 guard shouldRequestInitialFocus, !didRequestInitialFocus else {
                     return
@@ -350,32 +414,57 @@ struct PosterCard: View {
             isEnabled: isEffectivelyAlwaysLandscape
         )
         .zIndex(showsFocusedAppearance ? 1 : 0)
-        // Critically damped — no overshoot when expanding to landscape on Home.
+        // Critically damped, no overshoot, and the row's own curve for the same change.
         .animation(
-            effectiveSmoothFocus
-                ? .spring(response: landscapeTransitionDuration, dampingFraction: 1.0)
-                : nil,
+            effectiveLandscape
+                ? (animatesBackdropExpansion ? TVHomeLayout.backdropExpandAnimation : nil)
+                : (effectiveSmoothFocus ? TVHomeLayout.backdropCollapseAnimation : nil),
             value: effectiveLandscape
         )
-        #else
-        Button(action: onClick) {
-            posterContent
-        }
-        .buttonStyle(PosterCardButtonStyle())
-        .titleActionsContextMenu(
-            meta: meta,
-            onOpenDetails: onOpenDetails ?? onClick,
-            continueProgress: continueProgress,
-            continueIsUpNext: continueIsUpNext,
-            onPlayManually: onPlayManually,
-            onStartFromBeginning: onStartFromBeginning,
-            onRemoveFromContinueWatching: onRemoveFromContinueWatching,
-            onRefreshCatalog: onRefreshCatalog
-        )
-        .frame(width: layoutWidth, height: totalCardHeight, alignment: .topLeading)
-        #endif
     }
 
+    private static let unfocusedTaskKey = "unfocused"
+
+    /// The focused card's work: arm the landscape preload once focus has rested 350 ms, and
+    /// start the trailer after its delay.
+    @MainActor
+    private func runFocusedCardWork() async {
+        isTrailerPreviewActive = false
+        isTrailerPreviewReady = false
+        didFinishTrailerPreview = false
+        var waited: Double = 0
+        if !landscapePreloadArmed {
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, isFocused else { return }
+            landscapePreloadArmed = true
+            TVHomeDebugTrace.log(
+                "card.preload.arm meta=\(meta.id) landscapeURL=\(landscapeArtworkURL != nil) "
+                    + "episodeArt=\(continueEpisodeArtworkURL != nil)"
+            )
+            waited = 0.35
+        }
+        guard effectiveLandscape, trailersEnabled, !isContinueOrUpcomingCard, meta.supportsTrailerLookup else { return }
+        // The trailer's delay counts from when this task started (focus landing, or the card
+        // turning landscape), as before.
+        let delay = max(0, Double(min(15, max(0, trailerDelay))) - waited)
+        do {
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        } catch {
+            return
+        }
+        guard !Task.isCancelled, isFocused, effectiveLandscape, trailersEnabled, !isContinueOrUpcomingCard, meta.supportsTrailerLookup else { return }
+        isTrailerPreviewActive = true
+    }
+    #endif
+
+    /// The landscape title, the progress bar, the badges and the watched mark are one overlay;
+    /// the border is drawn without the glass modifier (whose settle task every card started,
+    /// though a card whose artwork covers it never shows its glass) and, with the shadow, only on
+    /// the focused card.
     private var posterContent: some View {
         VStack(alignment: .leading, spacing: 9) {
             CachedPosterArtwork(
@@ -388,6 +477,7 @@ struct PosterCard: View {
                 maximumWidth: artworkDecodeWidth,
                 preloadMaximumWidth: landscapeArtworkDecodeWidth,
                 minimumSwapDelay: 0,
+                singleTask: true,
                 onPreloadFinished: { succeeded in
                     #if os(tvOS)
                     landscapeArtworkPrepared = succeeded
@@ -404,6 +494,9 @@ struct PosterCard: View {
                 placeholderView
             }
             .frame(width: cardWidth, height: cardHeight)
+            .scaleEffect(shouldBlurNextUpArtwork ? 1.08 : 1.0)
+            .blur(radius: shouldBlurNextUpArtwork ? 16 : 0)
+            .clipped()
             #if os(tvOS)
             // Cross-fade the landscape artwork away only once the resolved
             // trailer is ready to draw, avoiding a black frame on slow links.
@@ -411,11 +504,12 @@ struct PosterCard: View {
             .overlay {
                 // Prepare during the delay, but keep playback and visibility
                 // gated by isTrailerPreviewActive until the timer completes.
-                if isFocused && effectiveLandscape && trailersEnabled
+                if isFocused && effectiveLandscape && trailersEnabled && meta.supportsTrailerLookup
                     && !isContinueOrUpcomingCard && !didFinishTrailerPreview {
                     TrailerPreviewPlayer(
                         meta: meta,
                         isActive: isTrailerPreviewActive,
+                        soundEnabled: $trailerPreviewSound,
                         onPlaybackReady: {
                             guard isTrailerPreviewActive else { return }
                             isTrailerPreviewReady = true
@@ -428,33 +522,41 @@ struct PosterCard: View {
             .animation(.easeInOut(duration: 0.32), value: isTrailerPreviewVisible)
             .animation(.easeInOut(duration: 0.32), value: didFinishTrailerPreview)
             #endif
-            .overlay(alignment: .bottomLeading) {
-                if effectiveLandscape {
-                    landscapeOverlay
-                        #if os(tvOS)
-                        .opacity(isTrailerPreviewVisible ? 0 : 1)
-                        #endif
-                }
-            }
-            .overlay(alignment: .bottomLeading) {
-                continueProgressOverlay
-            }
-            .overlay(alignment: effectiveLandscape ? .topTrailing : .top) {
-                continueBadge
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if let collectionOrigin, !continueIsUpNext {
-                    CollectionOriginBadge(origin: collectionOrigin)
-                        .padding(.trailing, 22)
-                        // The progress bar occupies the bottom 16...24 points.
-                        // Leave a 10-point gap above it, or use the bottom inset
-                        // directly when there is no progress bar.
-                        .padding(.bottom, continueProgress != nil ? 34 : 16)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if showsWatchedBadge {
-                    WatchedCheckmarkBadge(meta: meta)
+            .overlay {
+                ZStack {
+                    if effectiveLandscape {
+                        landscapeOverlay
+                            #if os(tvOS)
+                            .opacity(isTrailerPreviewVisible ? 0 : 1)
+                            #endif
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    }
+                    if continueProgress != nil, !continueIsUpNext {
+                        continueProgressOverlay
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    }
+                    continueShuffleBadge
+                    if continueBadgeDisplayText != nil {
+                        continueBadge
+                            .frame(
+                                maxWidth: .infinity,
+                                maxHeight: .infinity,
+                                alignment: effectiveLandscape ? .topTrailing : .top
+                            )
+                    }
+                    if let origin = shownOrigin {
+                        CollectionOriginBadge(origin: origin)
+                            .padding(.trailing, 22)
+                            // The progress bar occupies the bottom 16...24 points.
+                            // Leave a 10-point gap above it, or use the bottom inset
+                            // directly when there is no progress bar.
+                            .padding(.bottom, continueProgress != nil ? 34 : 16)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    }
+                    if showsWatchedBadge {
+                        WatchedCheckmarkBadge(meta: meta)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    }
                 }
             }
             // Mask the complete card interior after composing both the trailer
@@ -462,24 +564,29 @@ struct PosterCard: View {
             // this mask so its stroke stays crisp.
             .clipShape(RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
             .modifier(
-                LiquidGlassCardModifier(
+                PosterCardSurface(
                     cornerRadius: cardCornerRadius,
                     isFocused: showsFocusedAppearance,
-                    isEnabled: liquidGlassCards
+                    glass: liquidGlassCards,
+                    amoledSurfaces: cardAppearance.amoled && cardAppearance.amoledSurfaces
                 )
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
-                    .stroke(focusedBorderColor, lineWidth: focusedBorderWidth)
-            )
+            .overlay {
+                if focusedBorderWidth > 0 {
+                    RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+                        .stroke(AppFocusOutline.color, lineWidth: focusedBorderWidth)
+                }
+            }
             .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius)
 
             if showsPosterTitle {
-                Text(meta.name)
-                    .font(.system(size: effectiveHomeLayout == "Compact" ? 18 : 20, weight: showsFocusedAppearance ? .semibold : .medium))
-                    .foregroundColor(titleColor)
-                    .lineLimit(1)
-                    .frame(width: cardWidth, alignment: .leading)
+                MarqueeText(
+                    meta.name,
+                    size: effectiveHomeLayout == "Compact" ? 18 : 20, weight: showsFocusedAppearance ? .semibold : .medium,
+                    color: titleColor,
+                    isActive: showsFocusedAppearance && (!expandsToBackdrop || effectiveLandscape)
+                )
+                .frame(width: cardWidth, alignment: .leading)
             }
         }
         .frame(width: layoutWidth, height: totalCardHeight, alignment: .topLeading)
@@ -522,22 +629,20 @@ struct PosterCard: View {
                 if continueEpisodeText != nil {
                     continueLandscapeSummary
                 } else if continueProgress != nil || continueRemainingText != nil {
-                    Text(meta.name)
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
+                    MarqueeText(meta.name, size: 28, weight: .semibold, color: .white,
+                                isActive: showsFocusedAppearance, minimumScaleFactor: 0.82)
                         .frame(maxWidth: cardWidth * 0.82, alignment: .leading)
                         .padding(EdgeInsets(top: 22, leading: 22, bottom: 54, trailing: 22))
                 } else if let logoURL = landscapeLogoURL {
-                    AsyncImage(url: logoURL) { phase in
-                        if case .success(let image) = phase {
-                            image
-                                .resizable()
-                                .scaledToFit()
-                        } else {
-                            fallbackTitle
-                        }
+                    CachedRemoteImage(
+                        url: logoURL,
+                        displayLength: max(landscapeLogoWidth, landscapeLogoHeight)
+                    ) { image in
+                        image
+                            .resizable()
+                            .scaledToFit()
+                    } placeholder: {
+                        fallbackTitle
                     }
                     .frame(width: landscapeLogoWidth, height: landscapeLogoHeight, alignment: .leading)
                     .padding(22)
@@ -552,25 +657,21 @@ struct PosterCard: View {
 
     private var continueLandscapeSummary: some View {
         VStack(alignment: .leading, spacing: 3) {
-            if let continueEpisodeText {
-                Text(continueEpisodeText)
-                    .font(.system(size: 25, weight: .medium))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
+            if showsContinueWatchingLabels, let continueEpisodeText {
+                MarqueeText(continueEpisodeText, size: 25, weight: .medium, color: .white,
+                            isActive: showsFocusedAppearance)
             }
 
-            Text(meta.name)
-                .font(.system(size: 28, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.82)
+            MarqueeText(meta.name, size: 28, weight: .semibold, color: .white,
+                        isActive: showsFocusedAppearance, minimumScaleFactor: 0.82)
 
-            if let continueEpisodeTitleText, !continueEpisodeTitleText.isEmpty {
-                Text(continueEpisodeTitleText)
-                    .font(.system(size: 23, weight: .medium))
-                    .foregroundColor(.white.opacity(0.66))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
+            if showsContinueWatchingLabels, let continueEpisodeTitleText, !continueEpisodeTitleText.isEmpty {
+                if !(hideUnwatchedEpisodeTitles
+                    && continueIsUpNext
+                    && !(revealNextEpisodeSpoilers && continueEpisodeSpoilerRevealable)) {
+                    MarqueeText(continueEpisodeTitleText, size: 23, weight: .medium, color: .white.opacity(0.66),
+                                isActive: showsFocusedAppearance, minimumScaleFactor: 0.82)
+                }
             }
         }
         .frame(maxWidth: cardWidth * 0.70, alignment: .leading)
@@ -596,9 +697,18 @@ struct PosterCard: View {
         return URL(string: raw)
     }
 
+    /// The mark in the bottom corner: the collection a title was started from (not on Up Next),
+    /// else AniList's on an AniList title where asked.
+    private var shownOrigin: CollectionOriginPresentation? {
+        if let collectionOrigin, !continueIsUpNext { return collectionOrigin }
+        if let sourceBadge { return sourceBadge }
+        if showsAniListOrigin, let badge = AnimeSource.badge(for: meta.id) { return badge }
+        return nil
+    }
+
     @ViewBuilder
     private var continueBadge: some View {
-        if let continueBadgeDisplayText {
+        if showsContinueWatchingLabels, let continueBadgeDisplayText {
             let badgeRadius = AppCardStyle.badgeCornerRadius(for: cardCornerRadiusSetting, base: 10)
             Text(continueBadgeDisplayText)
                 .font(.system(size: 22, weight: .semibold))
@@ -615,7 +725,7 @@ struct PosterCard: View {
                             .modifier(
                                 LiquidGlassBadgeModifier(
                                     cornerRadius: badgeRadius,
-                                    isFocused: showsFocusedAppearance
+                                    isFocused: showsBadgeGlass
                                 )
                             )
                     } else {
@@ -623,10 +733,20 @@ struct PosterCard: View {
                             .fill(continueBadgeFill)
                     }
                 }
-                .padding(.top, 16)
+                .padding(.top, continueBadgeTopInset)
                 .padding(.bottom, 16)
                 .padding(.horizontal, effectiveLandscape ? 16 : 8)
         }
+    }
+
+    /// Art from Settings → Custom Poster URL often has its own tags printed
+    /// along the top (quality, "New Season", rankings). Over that art the
+    /// badge sits below that strip instead of covering it.
+    private var continueBadgeTopInset: CGFloat {
+        let showsCustomArt = effectiveLandscape
+            ? usesLoadedCustomLandscapeArtwork
+            : customPortraitArtworkURL != nil
+        return showsCustomArt ? 52 : 16
     }
 
     private var continueBadgeFill: Color {
@@ -636,7 +756,9 @@ struct PosterCard: View {
             return Color(red: 0xB4 / 255, green: 0x53 / 255, blue: 0x09 / 255)
         } else if badge == "NEW EPISODE" {
             return Color(red: 0x1D / 255, green: 0x4E / 255, blue: 0xD8 / 255)
-        } else if badge == "AIRING TODAY" {
+        } else if badge == "AIRING TODAY"
+            || badge == "DIFFUSION AUJOURD'HUI"
+            || badge == L10n.string("calendar_home_today_badge", fallback: "AIRING TODAY").uppercased() {
             return Color(red: 0x05 / 255, green: 0x96 / 255, blue: 0x69 / 255)
         } else if badge.hasPrefix("AIRS IN") || badge == "COMING SOON" {
             return Color(red: 0x47 / 255, green: 0x55 / 255, blue: 0x69 / 255)
@@ -652,6 +774,26 @@ struct PosterCard: View {
             return "\(continueEpisodeText) • \(continueRemainingText)"
         }
         return continueRemainingText
+    }
+
+    /// Continue Watching: the series is playing in shuffle, and resuming it
+    /// keeps going in shuffle. Bottom right, above the progress bar.
+    @ViewBuilder
+    private var continueShuffleBadge: some View {
+        if continueProgress != nil || continueIsUpNext,
+           meta.isSeries,
+           EpisodeShuffle.shared.isActive(seriesID: meta.id) {
+            Image(systemName: "shuffle")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundColor(.white)
+                .padding(9)
+                .background(Circle().fill(Color.black.opacity(0.62)))
+                .padding(.trailing, 22)
+                .padding(.bottom, continueProgress != nil && !continueIsUpNext ? 32 : 16)
+                .frame(width: cardWidth, height: cardHeight, alignment: .bottomTrailing)
+                .allowsHitTesting(false)
+                .accessibilityLabel(L10n.string("details_shuffle_on", fallback: "Shuffle On"))
+        }
     }
 
     @ViewBuilder
@@ -685,12 +827,23 @@ struct PosterCard: View {
         layoutMode
     }
 
+    /// The focused poster turns into its backdrop after a moment (Settings → Layout → Expand
+    /// Focused Poster to Backdrop, Modern layout): its title waits for the wider card and scrolls
+    /// only if it doesn't fit even there.
+    private var expandsToBackdrop: Bool {
+        focusedPosterBackdropEnabled && effectiveHomeLayout == "Modern" && !isEffectivelyAlwaysLandscape
+    }
+
     private var effectivePosterLabels: Bool {
         showPosterLabels
     }
 
     private var effectiveSmoothFocus: Bool {
         smoothFocusAnimations
+    }
+
+    private var animatesBackdropExpansion: Bool {
+        expandsWithAnimation ?? smoothFocusAnimations
     }
 
     private var effectiveFocusHighlighter: Bool {
@@ -768,12 +921,12 @@ struct PosterCard: View {
 
     private var cardWidth: CGFloat {
         if effectiveLandscape {
-            return effectiveHomeLayout == "Compact" ? 454 : 560
+            return round((effectiveHomeLayout == "Compact" ? 454 : 560) * cardSizeScale)
         }
         if tileShape == .square || meta.tileShape == .square {
-            return effectiveHomeLayout == "Compact" ? 255 : 315
+            return round((effectiveHomeLayout == "Compact" ? 255 : 315) * cardSizeScale)
         }
-        return effectiveHomeLayout == "Compact" ? 170 : 210
+        return round((effectiveHomeLayout == "Compact" ? 170 : 210) * cardSizeScale)
     }
 
     /// Keep the focusable surface aligned with the standard portrait column
@@ -781,16 +934,16 @@ struct PosterCard: View {
     /// but tvOS should use the leading edge for vertical row matching.
     private var layoutWidth: CGFloat {
         if effectiveLandscape {
-            return effectiveHomeLayout == "Compact" ? 170 : 210
+            return round((effectiveHomeLayout == "Compact" ? 170 : 210) * cardSizeScale)
         }
         if tileShape == .square || meta.tileShape == .square {
             return cardWidth
         }
-        return effectiveHomeLayout == "Compact" ? 170 : 210
+        return round((effectiveHomeLayout == "Compact" ? 170 : 210) * cardSizeScale)
     }
 
     private var cardHeight: CGFloat {
-        effectiveHomeLayout == "Compact" ? 255 : 315
+        round((effectiveHomeLayout == "Compact" ? 255 : 315) * cardSizeScale)
     }
 
     private var totalCardHeight: CGFloat {
@@ -825,6 +978,73 @@ struct PosterCard: View {
             continueEpisodeText: continueEpisodeText,
             continueEpisodeArtworkURL: continueEpisodeArtworkURL
         )
+    }
+
+    static func preferredArtworkRequest(
+        meta: NuvioMeta,
+        tileShape: CollectionTileShape,
+        homeLayout: String,
+        isContinueOrUpcomingCard: Bool = false,
+        continueEpisodeText: String? = nil,
+        continueEpisodeArtworkURL: String? = nil,
+        customPosterURLPattern: String = "",
+        customPosterScreen: CustomPosterScreen = .home,
+        customPosterEnabledScreens: String = "all",
+        cardSizeScale: CGFloat = 1.0,
+        displayScale: CGFloat = 2.0
+    ) -> PosterArtworkCache.PrefetchRequest? {
+        let effectiveLayout = homeLayout == "Classic" ? "Modern" : homeLayout
+        let cardHeight: CGFloat = round((effectiveLayout == "Compact" ? 255 : 315) * cardSizeScale)
+        let isAlwaysLandscape = tileShape == .landscape
+        let width: CGFloat
+        let rawURL: String?
+
+        if isAlwaysLandscape {
+            width = round((effectiveLayout == "Compact" ? 454 : 560) * cardSizeScale)
+            if continueEpisodeText != nil,
+               let continueEpisodeArtworkURL, !continueEpisodeArtworkURL.isEmpty {
+                rawURL = continueEpisodeArtworkURL
+            } else {
+                rawURL = CustomPosterURLResolver.resolve(
+                    pattern: customPosterURLPattern,
+                    meta: meta,
+                    screen: customPosterScreen,
+                    enabledScreens: customPosterEnabledScreens,
+                    shape: "landscape"
+                ) ?? resolvedLandscapeArtworkURL(
+                    meta: meta,
+                    isEffectivelyAlwaysLandscape: true,
+                    continueEpisodeText: continueEpisodeText,
+                    continueEpisodeArtworkURL: continueEpisodeArtworkURL
+                )
+            }
+        } else if tileShape == .square || meta.tileShape == .square {
+            width = cardHeight
+            rawURL = CustomPosterURLResolver.resolve(
+                pattern: customPosterURLPattern,
+                meta: meta,
+                screen: customPosterScreen,
+                enabledScreens: customPosterEnabledScreens,
+                shape: "square"
+            ) ?? meta.posterUrl
+        } else {
+            width = round((effectiveLayout == "Compact" ? 170 : 210) * cardSizeScale)
+            rawURL = CustomPosterURLResolver.resolve(
+                pattern: customPosterURLPattern,
+                meta: meta,
+                screen: customPosterScreen,
+                enabledScreens: customPosterEnabledScreens,
+                shape: "poster"
+            ) ?? meta.posterUrl
+        }
+
+        guard let trimmed = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let url = URL(string: trimmed) else {
+            return nil
+        }
+        let maxPixelSize = max(160, Int(ceil(max(width, cardHeight) * displayScale)))
+        return PosterArtworkCache.PrefetchRequest(url: url, maxPixelSize: maxPixelSize)
     }
 
     static func resolvedLandscapeArtworkURL(
@@ -893,32 +1113,35 @@ struct PosterCard: View {
     }
 
     private var landscapePreloadURL: String? {
-        landscapePreloadArmed || isLandscape || isEffectivelyAlwaysLandscape ? landscapeArtworkURL : nil
+        guard !effectiveLandscape else { return nil }
+        return landscapePreloadArmed || isLandscape ? landscapeArtworkURL : nil
     }
 
     private var artworkDecodeWidth: CGFloat {
-        effectiveLandscape ? (effectiveHomeLayout == "Compact" ? 454 : 560) : cardWidth
+        effectiveLandscape ? round((effectiveHomeLayout == "Compact" ? 454 : 560) * cardSizeScale) : cardWidth
     }
 
     private var landscapeArtworkDecodeWidth: CGFloat {
-        effectiveHomeLayout == "Compact" ? 454 : 560
-    }
-
-    private var focusedBorderColor: Color {
-        guard showsFocusedAppearance else { return .clear }
-        return AppFocusOutline.color
+        round((effectiveHomeLayout == "Compact" ? 454 : 560) * cardSizeScale)
     }
 
     private var focusedBorderWidth: CGFloat {
         showsFocusedAppearance ? (effectiveFocusHighlighter ? AppFocusOutline.emphasizedWidth : AppFocusOutline.width) : 0
     }
 
+    private func reportNativeFocus(_ focused: Bool) {
+        if focused { onFocus?(meta) } else { onBlur?(meta) }
+    }
+
+    // Only the focused card casts a shadow. A shadow is drawn in a pass of its own for each
+    // card, every frame a row moves, and the faint one under resting cards barely shows on
+    // the dark background.
     private var shadowOpacity: Double {
-        showsFocusedAppearance ? 0.24 : 0.12
+        showsFocusedAppearance ? 0.24 : 0
     }
 
     private var shadowRadius: CGFloat {
-        showsFocusedAppearance ? 10 : 4
+        showsFocusedAppearance ? 10 : 0
     }
 
     private var titleColor: Color {
@@ -927,6 +1150,11 @@ struct PosterCard: View {
 
     private var showsFocusedAppearance: Bool {
         isFocused || retainFocusAppearance
+    }
+
+    /// The badge's glass comes in once focus rests on the card, as the card's own did.
+    private var showsBadgeGlass: Bool {
+        showsFocusedAppearance && landscapePreloadArmed
     }
 
     private var showsPosterTitle: Bool {
@@ -943,23 +1171,6 @@ struct PosterCard: View {
 
     private var isTrailerPreviewVisible: Bool {
         !isContinueOrUpcomingCard && isTrailerPreviewActive && isTrailerPreviewReady && !didFinishTrailerPreview
-    }
-
-    @MainActor
-    private func activateTrailerPreviewAfterDelay() async {
-        isTrailerPreviewActive = false
-        isTrailerPreviewReady = false
-        didFinishTrailerPreview = false
-        guard isFocused, effectiveLandscape, trailersEnabled, !isContinueOrUpcomingCard else { return }
-
-        let delay = min(15, max(0, trailerDelay))
-        do {
-            try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
-        } catch {
-            return
-        }
-        guard !Task.isCancelled, isFocused, effectiveLandscape, trailersEnabled, !isContinueOrUpcomingCard else { return }
-        isTrailerPreviewActive = true
     }
 
     private func cancelTrailerPreview() {
@@ -1017,16 +1228,16 @@ struct PosterCard: View {
         false
     }
 
-    private var focusedBorderColor: Color {
-        .clear
-    }
-
     private var focusedBorderWidth: CGFloat {
         0
     }
 
     private var shadowOpacity: Double {
-        0.2
+        !AppleTVCapability.current.supportsLiquidGlass ? 0 : 0.2
+    }
+
+    private var showsBadgeGlass: Bool {
+        false
     }
 
     private var shadowRadius: CGFloat {
@@ -1065,6 +1276,7 @@ extension PosterCard: Equatable {
             && lhs.meta.tmdbId == rhs.meta.tmdbId
             && lhs.meta.type == rhs.meta.type
             && lhs.meta.trailerYtIds == rhs.meta.trailerYtIds
+            && lhs.meta.trailerStreams == rhs.meta.trailerStreams
             && lhs.isLandscape == rhs.isLandscape
             && lhs.isAlwaysLandscape == rhs.isAlwaysLandscape
             && lhs.tileShape == rhs.tileShape
@@ -1074,6 +1286,8 @@ extension PosterCard: Equatable {
             && lhs.continueEpisodeTitleText == rhs.continueEpisodeTitleText
             && lhs.continueEpisodeArtworkURL == rhs.continueEpisodeArtworkURL
             && lhs.continueIsUpNext == rhs.continueIsUpNext
+            && lhs.continueEpisodeSpoilerRevealable == rhs.continueEpisodeSpoilerRevealable
+            && lhs.revealNextEpisodeSpoilers == rhs.revealNextEpisodeSpoilers
             && lhs.continueUpNextBadgeText == rhs.continueUpNextBadgeText
             && lhs.showsWatchedBadge == rhs.showsWatchedBadge
             && lhs.shouldRequestInitialFocus == rhs.shouldRequestInitialFocus
@@ -1087,10 +1301,12 @@ extension PosterCard: Equatable {
             && lhs.layoutMode == rhs.layoutMode
             && lhs.showPosterLabels == rhs.showPosterLabels
             && lhs.smoothFocusAnimations == rhs.smoothFocusAnimations
+            && lhs.expandsWithAnimation == rhs.expandsWithAnimation
             && lhs.focusHighlighterEnabled == rhs.focusHighlighterEnabled
             && lhs.retainFocusAppearance == rhs.retainFocusAppearance
             && lhs.allowsFocus == rhs.allowsFocus
             && lhs.focusCallbackContext == rhs.focusCallbackContext
+            && lhs.buildsLater == rhs.buildsLater
             && lhs.isWatched == rhs.isWatched
     }
 }
@@ -1133,7 +1349,12 @@ struct TrailerPlayerSurface: UIViewRepresentable {
         view.playerLayer.videoGravity = videoGravity
         view.playerLayer.player = player
         context.coordinator.observe(layer: view.playerLayer, player: player)
-        onLayerAvailable?(view.playerLayer)
+        if let onLayerAvailable {
+            let layer = view.playerLayer
+            DispatchQueue.main.async {
+                onLayerAvailable(layer)
+            }
+        }
         return view
     }
 
@@ -1144,10 +1365,20 @@ struct TrailerPlayerSurface: UIViewRepresentable {
         if uiView.playerLayer.player !== player {
             uiView.playerLayer.player = player
             context.coordinator.observe(layer: uiView.playerLayer, player: player)
-            onLayerAvailable?(uiView.playerLayer)
+            if let onLayerAvailable {
+                let layer = uiView.playerLayer
+                DispatchQueue.main.async {
+                    onLayerAvailable(layer)
+                }
+            }
         } else {
             context.coordinator.checkReadiness(layer: uiView.playerLayer, player: player)
         }
+    }
+
+    static func dismantleUIView(_ uiView: TrailerPlayerLayerView, coordinator: Coordinator) {
+        coordinator.cleanup()
+        uiView.playerLayer.player = nil
     }
 
     final class Coordinator {
@@ -1225,7 +1456,7 @@ struct TrailerPlayerSurface: UIViewRepresentable {
             }
         }
 
-        private func cleanup() {
+        func cleanup() {
             readyObserver?.invalidate()
             readyObserver = nil
             itemStatusObserver?.invalidate()
@@ -1236,11 +1467,118 @@ struct TrailerPlayerSurface: UIViewRepresentable {
                 observedPlayer.removeTimeObserver(timeObserver)
             }
             timeObserver = nil
+            observedPlayer = nil
+            observedLayer = nil
         }
 
         deinit {
             cleanup()
         }
+    }
+}
+
+/// Holds an `AVPlayer` for SwiftUI trailer surfaces so body rebuilds never
+/// eagerly allocate and discard a throwaway `AVPlayer` (and its `PlayerRemoteXPC`
+/// connection) on the main thread, tracks playback time from a periodic observer
+/// instead of synchronous `currentTime()` calls, and detaches/releases active
+/// `AVPlayerItem` instances off the main thread.
+// Main-actor confined for all UI/layer state; only `releasePlayerOffMain` touches `teardownQueue`.
+class TrailerPlayerHolder: ObservableObject, @unchecked Sendable {
+    private static let teardownQueue = DispatchQueue(
+        label: "tv.nuvio.trailer-preview.teardown",
+        qos: .utility
+    )
+
+    @Published private(set) var player: AVPlayer?
+    weak var attachedLayer: AVPlayerLayer?
+    var latestPlaybackSeconds: Double = 0
+    var latestPlaybackSource: TrailerPlaybackSource?
+
+    private var timeObserverToken: Any?
+    private weak var timeObserverPlayer: AVPlayer?
+
+    init() {
+        player = AVPlayer()
+    }
+
+    @MainActor
+    @discardableResult
+    func ensurePlayer() -> AVPlayer {
+        if let player {
+            return player
+        }
+        let created = AVPlayer()
+        player = created
+        return created
+    }
+
+    @MainActor
+    func trackPlaybackTime(
+        on player: AVPlayer,
+        interval: CMTime = CMTime(seconds: 0.25, preferredTimescale: 600),
+        onTick: ((Double, Double) -> Void)? = nil
+    ) {
+        cleanupTimeObserver()
+        timeObserverPlayer = player
+        timeObserverToken = player.addPeriodicTimeObserver(
+            forInterval: interval,
+            queue: .main
+        ) { [weak self, weak player] time in
+            let seconds = time.seconds
+            let duration = onTick == nil
+                ? .nan
+                : player?.currentItem?.duration.seconds ?? .nan
+            guard seconds.isFinite && seconds >= 0 else { return }
+            MainActor.assumeIsolated {
+                if seconds > 0.1 {
+                    self?.latestPlaybackSeconds = seconds
+                }
+                onTick?(seconds, duration)
+            }
+        }
+    }
+
+    @MainActor
+    func cleanupTimeObserver() {
+        if let token = timeObserverToken, let observerPlayer = timeObserverPlayer {
+            observerPlayer.removeTimeObserver(token)
+        }
+        timeObserverToken = nil
+        timeObserverPlayer = nil
+    }
+
+    @MainActor
+    func detachAndReleasePlayer() {
+        cleanupTimeObserver()
+        attachedLayer?.player = nil
+        attachedLayer = nil
+        latestPlaybackSeconds = 0
+        latestPlaybackSource = nil
+        guard let oldPlayer = player else { return }
+        player = nil
+        Self.releasePlayerOffMain(oldPlayer)
+    }
+
+    private static func releasePlayerOffMain(_ oldPlayer: AVPlayer) {
+        oldPlayer.pause()
+        guard oldPlayer.currentItem != nil else { return }
+        teardownQueue.async {
+            oldPlayer.replaceCurrentItem(with: nil)
+        }
+    }
+
+    deinit {
+        if Thread.isMainThread {
+            if let token = timeObserverToken, let observerPlayer = timeObserverPlayer {
+                observerPlayer.removeTimeObserver(token)
+            }
+            attachedLayer?.player = nil
+        }
+        timeObserverToken = nil
+        timeObserverPlayer = nil
+        attachedLayer = nil
+        guard let oldPlayer = player else { return }
+        Self.releasePlayerOffMain(oldPlayer)
     }
 }
 
@@ -1250,29 +1588,40 @@ struct TrailerPreviewPlayer: View {
     /// Prepare while the caller's delay runs; playback and visibility remain
     /// gated by its activation state.
     let isActive: Bool
+    @Binding var soundEnabled: Bool
     let onPlaybackReady: () -> Void
     let onPlaybackFinished: () -> Void
     var onPlaybackProgress: ((Double, Double) -> Void)? = nil
     var onPlaybackUnavailable: (() -> Void)? = nil
 
-    @State private var player = AVPlayer()
+    @StateObject private var playerHolder = TrailerPlayerHolder()
     @State private var isRenderReady = false
     @State private var currentPlaybackSource: TrailerPlaybackSource?
-    @State private var timeObserverToken: Any?
+    @State private var diagnosticObserver: TrailerAVPlayerDiagnosticObserver?
     @State private var itemStatusObserver: NSKeyValueObservation?
     @State private var failedToEndObserver: NSObjectProtocol?
     @State private var didReportUnavailable = false
     @State private var isPlaybackUnavailable = false
     @State private var playbackActiveOverride: Bool?
-    @AppStorage(SettingsKey.trailerPreviewSound) private var trailerPreviewSound = false
     private let resolver = YouTubeTrailerResolver.shared
 
     var body: some View {
-        TrailerPlayerSurface(player: player) {
-            guard !isRenderReady else { return }
-            isRenderReady = true
-            if wantsPlayback {
-                onPlaybackReady()
+        Group {
+            if let player = playerHolder.player {
+                TrailerPlayerSurface(
+                    player: player,
+                    onLayerAvailable: { layer in
+                        playerHolder.attachedLayer = layer
+                    }
+                ) {
+                    guard !isRenderReady else { return }
+                    isRenderReady = true
+                    if wantsPlayback {
+                        onPlaybackReady()
+                    }
+                }
+            } else {
+                Color.clear
             }
         }
         // Keep the landscape artwork visible while the trailer URL is
@@ -1280,31 +1629,37 @@ struct TrailerPreviewPlayer: View {
         .opacity(isVisible ? 1 : 0)
         .animation(.easeInOut(duration: 0.32), value: isVisible)
         .allowsHitTesting(false)
-        .onAppear { playbackActiveOverride = isActive }
+        .onAppear {
+            playbackActiveOverride = isActive
+            playerHolder.ensurePlayer()
+        }
         .task(id: previewIdentity) {
             await startPreview()
         }
         .onChange(of: isActive) { _, active in
             playbackActiveOverride = active
+            guard let player = playerHolder.player else { return }
             if active {
                 if isPlaybackUnavailable {
                     reportPlaybackUnavailable()
                     return
                 }
-                applySoundPreference(trailerPreviewSound)
+                applySoundPreference(soundEnabled, to: player)
                 player.play()
                 if isRenderReady { onPlaybackReady() }
             } else {
                 player.pause()
             }
         }
-        .onChange(of: trailerPreviewSound) { _, soundEnabled in
-            applySoundPreference(soundEnabled)
+        .onChange(of: soundEnabled) { _, soundEnabled in
+            guard let player = playerHolder.player else { return }
+            applySoundPreference(soundEnabled, to: player)
         }
         .onReceive(
             NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime).receive(on: RunLoop.main)
         ) { notification in
             guard let item = notification.object as? AVPlayerItem,
+                  let player = playerHolder.player,
                   item == player.currentItem else {
                 return
             }
@@ -1313,23 +1668,25 @@ struct TrailerPreviewPlayer: View {
         .onDisappear {
             playbackActiveOverride = false
             isRenderReady = false
-            cleanupTimeObserver()
+            diagnosticObserver?.invalidate()
+            diagnosticObserver = nil
+            playerHolder.cleanupTimeObserver()
             cleanupFailureObservers()
-            let seconds = player.currentTime().seconds
+            let seconds = playerHolder.latestPlaybackSeconds
             if seconds > 0.1 && !seconds.isNaN && !seconds.isInfinite {
                 TrailerPlaybackHandoff.shared.recordHandoff(
                     metaId: meta.id,
                     time: seconds,
-                    playbackSource: currentPlaybackSource
+                    playbackSource: playerHolder.latestPlaybackSource ?? currentPlaybackSource
                 )
             }
-            player.pause()
-            player.replaceCurrentItem(with: nil)
+            playerHolder.detachAndReleasePlayer()
         }
     }
 
     private var previewIdentity: String {
-        "\(meta.id)\u{1f}\(meta.trailerYtIds?.joined(separator: ",") ?? "")"
+        let streams = meta.trailerStreams?.map(\.url).joined(separator: ",") ?? ""
+        return "\(meta.id)\u{1f}\(meta.trailerYtIds?.joined(separator: ",") ?? "")\u{1f}\(streams)\u{1f}\(TrailerSettings.resolutionIdentity())"
     }
 
     private var isVisible: Bool {
@@ -1345,74 +1702,74 @@ struct TrailerPreviewPlayer: View {
         isRenderReady = false
         didReportUnavailable = false
         isPlaybackUnavailable = false
+        diagnosticObserver?.invalidate()
+        diagnosticObserver = nil
+        playerHolder.cleanupTimeObserver()
+        cleanupFailureObservers()
+        if playerHolder.player?.currentItem != nil {
+            playerHolder.detachAndReleasePlayer()
+        }
 
-        guard let playbackSource = await resolver.resolvePreview(for: meta) else {
-            guard !Task.isCancelled else { return }
+        let playbackSource = await resolver.resolvePreview(for: meta)
+        guard !Task.isCancelled else { return }
+        let diagToken = TrailerPlaybackDiagnostics.shared.recordResolution(
+            meta: meta,
+            context: "Card Preview",
+            source: playbackSource
+        )
+        guard let playbackSource else {
             reportPlaybackUnavailable()
             return
         }
-        guard !Task.isCancelled else { return }
 
         currentPlaybackSource = playbackSource
+        playerHolder.latestPlaybackSource = playbackSource
+        playerHolder.latestPlaybackSeconds = 0
 
         guard let item = playbackSource.makePlayerItem(preferredForwardBufferDuration: 2.0) else {
+            TrailerPlaybackDiagnostics.shared.recordPlaybackFailed(token: diagToken, errorDescription: "Invalid trailer URL")
             guard !Task.isCancelled else { return }
             reportPlaybackUnavailable()
             return
         }
         guard !Task.isCancelled else { return }
 
+        let player = playerHolder.ensurePlayer()
+        diagnosticObserver = TrailerAVPlayerDiagnosticObserver(item: item, token: diagToken)
         player.replaceCurrentItem(with: item)
-        observePlaybackFailure(for: item)
-        applySoundPreference(trailerPreviewSound)
-        setupTimeObserver()
+        observePlaybackFailure(for: item, player: player)
+        applySoundPreference(soundEnabled, to: player)
+        setupTimeObserver(for: player)
         if wantsPlayback {
             player.play()
         }
     }
 
-    private func setupTimeObserver() {
-        cleanupTimeObserver()
+    private func setupTimeObserver(for player: AVPlayer) {
         let metaId = meta.id
         let source = currentPlaybackSource
-        let previewPlayer = player
         let progressCallback = onPlaybackProgress
-        timeObserverToken = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
-            queue: .main
-        ) { time in
-            let seconds = time.seconds
-            let duration = progressCallback == nil
-                ? .nan
-                : previewPlayer.currentItem?.duration.seconds ?? .nan
-            let shouldReportProgress = progressCallback != nil && seconds.isFinite && seconds >= 0
-                && duration.isFinite && duration > 0
-            let shouldRecordHandoff = seconds > 0.1 && seconds.isFinite
-            if shouldReportProgress || shouldRecordHandoff {
-                MainActor.assumeIsolated {
-                    if shouldReportProgress {
-                        progressCallback?(seconds, duration)
-                    }
-                    if shouldRecordHandoff {
-                        TrailerPlaybackHandoff.shared.recordHandoff(
-                            metaId: metaId,
-                            time: seconds,
-                            playbackSource: source
-                        )
-                    }
-                }
+        playerHolder.trackPlaybackTime(on: player) { seconds, duration in
+            if let progressCallback, duration.isFinite, duration > 0 {
+                progressCallback(seconds, duration)
+            }
+            if seconds > 0.1 {
+                TrailerPlaybackHandoff.shared.recordHandoff(
+                    metaId: metaId,
+                    time: seconds,
+                    playbackSource: source
+                )
             }
         }
     }
 
-    private func observePlaybackFailure(for item: AVPlayerItem) {
+    private func observePlaybackFailure(for item: AVPlayerItem, player: AVPlayer) {
         guard onPlaybackUnavailable != nil else { return }
         itemStatusObserver?.invalidate()
-        let previewPlayer = player
-        itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { observedItem, _ in
+        itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak player] observedItem, _ in
             guard observedItem.status == .failed else { return }
             Task { @MainActor in
-                guard observedItem == previewPlayer.currentItem else { return }
+                guard let player, observedItem == player.currentItem else { return }
                 self.reportPlaybackUnavailable()
             }
         }
@@ -1420,19 +1777,12 @@ struct TrailerPreviewPlayer: View {
             forName: .AVPlayerItemFailedToPlayToEndTime,
             object: item,
             queue: .main
-        ) { notification in
-            guard let failedItem = notification.object as? AVPlayerItem,
-                  failedItem == previewPlayer.currentItem else { return }
+        ) { [weak player] notification in
+            guard let failedItem = notification.object as? AVPlayerItem else { return }
             Task { @MainActor in
+                guard let player, failedItem == player.currentItem else { return }
                 self.reportPlaybackUnavailable()
             }
-        }
-    }
-
-    private func cleanupTimeObserver() {
-        if let token = timeObserverToken {
-            player.removeTimeObserver(token)
-            timeObserverToken = nil
         }
     }
 
@@ -1455,7 +1805,7 @@ struct TrailerPreviewPlayer: View {
         onPlaybackUnavailable()
     }
 
-    private func applySoundPreference(_ soundEnabled: Bool) {
+    private func applySoundPreference(_ soundEnabled: Bool, to player: AVPlayer) {
         player.isMuted = !soundEnabled
         player.volume = soundEnabled ? 1 : 0
         guard soundEnabled, wantsPlayback else { return }
@@ -1476,6 +1826,8 @@ struct TrailerPreviewPlayer: View {
 struct PosterGridCard: View {
     let meta: NuvioMeta
     var customPosterScreen: CustomPosterScreen = .search
+    /// The mark of the service the row comes from (AniList, MyAnimeList).
+    var sourceBadge: CollectionOriginPresentation? = nil
     var width: CGFloat = 210
     var height: CGFloat = 315
     var externalFocus: FocusState<String?>.Binding? = nil
@@ -1501,13 +1853,14 @@ struct PosterGridCard: View {
 
     @FocusState private var focused: Bool
     @State private var didRequestInitialFocus = false
-    @AppStorage(SettingsKey.posterLabels) private var posterLabels = false
-    @AppStorage(SettingsKey.smoothFocus) private var smoothFocus = true
-    @AppStorage(SettingsKey.focusHighlighter) private var focusHighlighter = false
-    @AppStorage(SettingsKey.cardCornerRadius) private var cardCornerRadiusSetting = AppCardStyle.defaultCornerRadiusRaw
-    @AppStorage(SettingsKey.liquidGlassCards) private var liquidGlassCards = true
-    @AppStorage(SettingsKey.customPosterURLPattern) private var customPosterURLPattern = ""
-    @AppStorage(SettingsKey.customPosterEnabledScreens) private var customPosterEnabledScreens = "all"
+    @Environment(\.cardAppearance) private var cardAppearance
+    private var posterLabels: Bool { cardAppearance.posterLabels }
+    private var smoothFocus: Bool { cardAppearance.smoothFocus }
+    private var focusHighlighter: Bool { cardAppearance.focusHighlighter }
+    private var cardCornerRadiusSetting: String { cardAppearance.cardCornerRadius }
+    private var liquidGlassCards: Bool { cardAppearance.liquidGlassCards }
+    private var customPosterURLPattern: String { cardAppearance.customPosterURLPattern }
+    private var customPosterEnabledScreens: String { cardAppearance.customPosterEnabledScreens }
 
     private var customPosterArtworkURL: String? {
         CustomPosterURLResolver.resolve(
@@ -1549,11 +1902,21 @@ struct PosterGridCard: View {
                 LiquidGlassCardModifier(
                     cornerRadius: cardCornerRadius,
                     isFocused: showsFocusedAppearance,
-                    isEnabled: liquidGlassCards
+                    isEnabled: liquidGlassCards,
+                    coveredByArtwork: true
                 )
             )
             .overlay(alignment: .topTrailing) {
                 WatchedCheckmarkBadge(meta: meta)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                // Settings → Integrations → AniList: tells AniList's results from the add-ons'
+                // copies of the same anime in Search.
+                if let badge = sourceBadge
+                    ?? (customPosterScreen == .search ? AnimeSource.badge(for: meta.id) : nil) {
+                    CollectionOriginBadge(origin: badge)
+                        .padding(10)
+                }
             }
             .overlay(
                 shape.stroke(
@@ -1561,17 +1924,17 @@ struct PosterGridCard: View {
                     lineWidth: focusHighlighter ? AppFocusOutline.emphasizedWidth : AppFocusOutline.width
                 )
             )
+            // Only the focused card casts a shadow (see PosterCard).
             .shadow(
-                color: .black.opacity(showsFocusedAppearance ? 0.5 : 0.2),
-                radius: showsFocusedAppearance ? 16 : 6
+                color: .black.opacity(showsFocusedAppearance ? 0.5 : 0),
+                radius: showsFocusedAppearance ? 16 : 0
             )
 
             if posterLabels || forceShowLabels {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(meta.name)
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(showsFocusedAppearance ? .white : .white.opacity(0.78))
-                        .lineLimit(1)
+                    MarqueeText(meta.name, size: 20, weight: .semibold,
+                                color: showsFocusedAppearance ? .white : .white.opacity(0.78),
+                                isActive: showsFocusedAppearance)
                     Text(subtitle)
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(.white.opacity(0.45))
@@ -1613,7 +1976,11 @@ struct PosterGridCard: View {
             }
         }
         .animation(
-            smoothFocus ? .spring(response: 0.28, dampingFraction: 0.75) : nil,
+            smoothFocus
+                ? (AppleTVCapability.current.supportsLiquidGlass
+                    ? .spring(response: 0.28, dampingFraction: 0.75)
+                    : .easeOut(duration: 0.14))
+                : nil,
             value: showsFocusedAppearance
         )
     }
@@ -1661,8 +2028,9 @@ struct LiquidGlassSurface: ViewModifier {
     let cornerRadius: CGFloat
     var prominent: Bool = false
 
-    @AppStorage(SettingsKey.amoled) private var amoled = false
-    @AppStorage(SettingsKey.amoledSurfaces) private var amoledSurfaces = false
+    @Environment(\.cardAppearance) private var cardAppearance
+    private var amoled: Bool { cardAppearance.amoled }
+    private var amoledSurfaces: Bool { cardAppearance.amoledSurfaces }
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -1681,7 +2049,7 @@ struct LiquidGlassSurface: ViewModifier {
                 )
         } else {
             #if os(tvOS)
-            if #available(tvOS 26.0, *) {
+            if #available(tvOS 26.0, *), AppleTVCapability.current.supportsLiquidGlass {
                 content
                     .background(
                         Color.white.opacity(prominent ? 0.16 : 0.08),
@@ -1708,20 +2076,91 @@ struct LiquidGlassSurface: ViewModifier {
 /// Liquid Glass surface modifier for card shapes (posters, landscape cards, episode tiles).
 /// Uses native frosted glass only while focused; unfocused cards retain the
 /// specular highlight with a lightweight translucent fill.
+///
+/// Real glass is costly to create and to redraw while the card scales or expands, and it
+/// redraws whenever what is behind it changes. So it comes in once focus has rested on the
+/// card (and the card has finished changing shape); while focus moves across a row the cheap
+/// fill stands in for it. A card whose artwork covers it (`coveredByArtwork`) gets no live
+/// glass at all: there it would only show while the artwork loads.
+///
+/// The specular gradient border is drawn through a mask, for every card, every frame a row
+/// moves; resting cards get a plain border of the same brightness, the focused one the gradient.
 struct LiquidGlassCardModifier: ViewModifier {
+    static let glassSettleDelay: UInt64 = 450_000_000
+
     let cornerRadius: CGFloat
     var isFocused: Bool = false
     var isEnabled: Bool = true
+    /// Changes when the card changes shape (a poster expanding to landscape), so the glass
+    /// waits for that too.
+    var layoutKey: Bool = false
+    /// The card's artwork fills it, so live glass behind it would not be seen.
+    var coveredByArtwork: Bool = false
 
-    @AppStorage(SettingsKey.amoled) private var amoled = false
-    @AppStorage(SettingsKey.amoledSurfaces) private var amoledSurfaces = false
+    @Environment(\.cardAppearance) private var cardAppearance
+    @State private var glassSettled = false
+
+    private var amoled: Bool { cardAppearance.amoled }
+    private var amoledSurfaces: Bool { cardAppearance.amoledSurfaces }
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     }
 
+    private struct SettleKey: Hashable {
+        let focused: Bool
+        let layout: Bool
+    }
+
     @ViewBuilder
+    private var cardFill: some View {
+        #if os(tvOS)
+        if isFocused {
+            if #available(tvOS 26.0, *) {
+                if glassSettled {
+                    shape
+                        .fill(Color.white.opacity(0.16))
+                        .glassEffect(.regular, in: shape)
+                } else {
+                    shape.fill(Color.white.opacity(0.16))
+                }
+            } else {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay(shape.fill(Color.white.opacity(0.14)))
+            }
+        } else {
+            shape
+                .fill(Color.white.opacity(0.07))
+        }
+        #else
+        if isFocused {
+            shape
+                .fill(.ultraThinMaterial)
+                .overlay(shape.fill(Color.white.opacity(0.14)))
+        } else {
+            shape.fill(Color.white.opacity(0.07))
+        }
+        #endif
+    }
+
     func body(content: Content) -> some View {
+        styled(content)
+            .task(id: SettleKey(focused: isFocused && isEnabled && !coveredByArtwork, layout: layoutKey)) {
+                if glassSettled { glassSettled = false }
+                guard isFocused, isEnabled, !coveredByArtwork else { return }
+                do {
+                    try await Task.sleep(nanoseconds: Self.glassSettleDelay)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, isFocused else { return }
+                glassSettled = true
+            }
+    }
+
+    @ViewBuilder
+    private func styled(_ content: Content) -> some View {
         if amoled && amoledSurfaces {
             content
                 .background(Color.black, in: shape)
@@ -1734,46 +2173,82 @@ struct LiquidGlassCardModifier: ViewModifier {
         } else if isEnabled {
             content
                 .background {
-                    #if os(tvOS)
-                    if isFocused {
-                        if #available(tvOS 26.0, *) {
-                            shape
-                                .fill(Color.white.opacity(0.16))
-                                .glassEffect(.regular, in: shape)
-                        } else {
-                            shape
-                                .fill(.ultraThinMaterial)
-                                .overlay(shape.fill(Color.white.opacity(0.14)))
-                        }
-                    } else {
-                        shape
-                            .fill(Color.white.opacity(0.07))
+                    // Under artwork that covers the card the fill can't be seen; leave it out,
+                    // one shape less to draw for every card while rows move and cards resize.
+                    if !coveredByArtwork {
+                        cardFill
                     }
-                    #else
-                    if isFocused {
-                        shape
-                            .fill(.ultraThinMaterial)
-                            .overlay(shape.fill(Color.white.opacity(0.14)))
-                    } else {
-                        shape.fill(Color.white.opacity(0.07))
-                    }
-                    #endif
                 }
                 .overlay {
-                    // Apple TV liquid glass specular reflection border
-                    shape
-                        .strokeBorder(
+                    if isFocused {
+                        // Apple TV liquid glass specular reflection border
+                        shape
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(0.55),
+                                        Color.white.opacity(0.20),
+                                        Color.white.opacity(0.35)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.5
+                            )
+                    } else {
+                        shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 1.0)
+                    }
+                }
+        } else {
+            content
+        }
+    }
+}
+
+/// What `LiquidGlassCardModifier` draws on a poster card, whose artwork covers it (so it never
+/// shows its glass): the border, and the black surface for AMOLED surfaces. Without the
+/// modifier's settle task, which every card started as it came on screen, and with nothing at
+/// all when glass is off.
+struct PosterCardSurface: ViewModifier {
+    let cornerRadius: CGFloat
+    let isFocused: Bool
+    let glass: Bool
+    let amoledSurfaces: Bool
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if amoledSurfaces {
+            content
+                .background(Color.black, in: shape)
+                .overlay {
+                    shape.strokeBorder(
+                        Color.white.opacity(isFocused ? 0.34 : 0.08),
+                        lineWidth: isFocused ? 1.5 : 1
+                    )
+                }
+        } else if glass {
+            content
+                .overlay {
+                    if isFocused {
+                        shape.strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(isFocused ? 0.55 : 0.28),
-                                    Color.white.opacity(isFocused ? 0.20 : 0.08),
-                                    Color.white.opacity(isFocused ? 0.35 : 0.12)
+                                    Color.white.opacity(0.55),
+                                    Color.white.opacity(0.20),
+                                    Color.white.opacity(0.35)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            lineWidth: isFocused ? 1.5 : 1.0
+                            lineWidth: 1.5
                         )
+                    } else {
+                        shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 1.0)
+                    }
                 }
         } else {
             content
@@ -1794,7 +2269,7 @@ struct LiquidGlassBadgeModifier: ViewModifier {
     func body(content: Content) -> some View {
         if isFocused {
             #if os(tvOS)
-            if #available(tvOS 26.0, *) {
+            if #available(tvOS 26.0, *), AppleTVCapability.current.supportsLiquidGlass {
                 content
                     .glassEffect(.regular, in: shape)
                     .overlay(
@@ -1848,10 +2323,8 @@ extension View {
 
 /// A card standing in for one whose row has no data yet.
 ///
-/// This is the one place a spinner still belongs: the row's catalog request is
-/// genuinely outstanding and will either answer or fail, unlike a single poster
-/// URL that can hang forever with nothing left to report. Uses the same
-/// lightweight card modifier as loaded posters so loading rows remain cheap.
+/// Keeps focusable geometry for a catalog that is still loading. The shared
+/// row-level spinner lives in `TVLoadingCatalogRow`; placeholder cards stay inert.
 struct LoadingPosterCard: View {
     let width: CGFloat
     let height: CGFloat
@@ -1864,13 +2337,7 @@ struct LoadingPosterCard: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.clear
-
-            ProgressView()
-                .progressViewStyle(.circular)
-                .tint(.white.opacity(0.55))
-        }
+        Color.clear
         .frame(width: width, height: height)
         .background {
             if !isLiquidGlassEnabled {
@@ -1940,6 +2407,8 @@ struct CachedPosterArtwork<Placeholder: View>: View {
     var maximumWidth: CGFloat? = nil
     var preloadMaximumWidth: CGFloat? = nil
     var minimumSwapDelay: TimeInterval = 0
+    /// The load and the preload in one task instead of two (poster cards).
+    var singleTask = false
     var onPreloadFinished: (Bool) -> Void = { _ in }
     var onArtworkLoaded: (String?) -> Void = { _ in }
     @ViewBuilder let placeholder: Placeholder
@@ -1954,6 +2423,7 @@ struct CachedPosterArtwork<Placeholder: View>: View {
         maximumWidth: CGFloat? = nil,
         preloadMaximumWidth: CGFloat? = nil,
         minimumSwapDelay: TimeInterval = 0,
+        singleTask: Bool = false,
         onPreloadFinished: @escaping (Bool) -> Void = { _ in },
         onArtworkLoaded: @escaping (String?) -> Void = { _ in },
         @ViewBuilder placeholder: () -> Placeholder
@@ -1967,6 +2437,7 @@ struct CachedPosterArtwork<Placeholder: View>: View {
         self.maximumWidth = maximumWidth
         self.preloadMaximumWidth = preloadMaximumWidth
         self.minimumSwapDelay = minimumSwapDelay
+        self.singleTask = singleTask
         self.onPreloadFinished = onPreloadFinished
         self.onArtworkLoaded = onArtworkLoaded
         self.placeholder = placeholder()
@@ -2002,11 +2473,30 @@ struct CachedPosterArtwork<Placeholder: View>: View {
         "\(urlString ?? "")#fallback:\(fallbackURLString ?? "")#\(maxPixelSize)"
     }
 
-    private var preloadCacheKey: String {
-        "\(preloadURLString ?? "")#fallback:\(preloadFallbackURLString ?? "")#\(preloadMaxPixelSize)"
+    private var preloadCacheKey: String? {
+        guard preloadURLString != nil || preloadFallbackURLString != nil else { return nil }
+        return "\(preloadURLString ?? "")#fallback:\(preloadFallbackURLString ?? "")#\(preloadMaxPixelSize)"
     }
 
     var body: some View {
+        if singleTask {
+            artwork
+                .task(id: "\(cacheKey)\u{1}\(preloadCacheKey ?? "")") {
+                    await load()
+                    await preload()
+                }
+        } else {
+            artwork
+                .task(id: cacheKey) {
+                    await load()
+                }
+                .task(id: preloadCacheKey) {
+                    await preload()
+                }
+        }
+    }
+
+    private var artwork: some View {
         ZStack(alignment: .center) {
             if let image = displayedImage {
                 Image(uiImage: image)
@@ -2018,11 +2508,13 @@ struct CachedPosterArtwork<Placeholder: View>: View {
                 placeholder
             }
         }
-        .task(id: cacheKey) {
-            await load()
-        }
-        .task(id: preloadCacheKey) {
-            await preload()
+        .onDisappear {
+            state.preloadedImage = nil
+            state.preloadedKey = nil
+            state.preloadedSourceURL = nil
+            state.previousImage = nil
+            state.previousLoadedKey = nil
+            state.previousLoadedSourceURL = nil
         }
     }
 
@@ -2030,11 +2522,21 @@ struct CachedPosterArtwork<Placeholder: View>: View {
         if state.loadedKey == cacheKey { return state.image }
         if state.preloadedKey == cacheKey { return state.preloadedImage }
         if state.previousLoadedKey == cacheKey { return state.previousImage }
+        // Already decoded in memory (a card coming back on screen, Home rebuilt on returning
+        // to its tab): shown in the card's first frame. Asked for through the cache's actor, it
+        // came a few frames later, and the card showed its placeholder meanwhile (50-110 ms).
+        if let remembered = memoryCachedImage { return remembered }
 
         // While a brand-new variant is loading, keep real artwork on screen.
         // For landscape expansion this naturally starts with a zoomed poster;
         // for collapse the matching portrait is normally `previousImage`.
         return state.image ?? state.previousImage
+    }
+
+    /// The artwork this card asks for first, if it is already decoded in memory.
+    private var memoryCachedImage: UIImage? {
+        guard let rawURL = urlString ?? fallbackURLString, let url = URL(string: rawURL) else { return nil }
+        return PosterArtworkCache.shared.cachedImage(for: url, maxPixelSize: maxPixelSize)
     }
 
     @MainActor
@@ -2128,9 +2630,7 @@ struct CachedPosterArtwork<Placeholder: View>: View {
     @MainActor
     private func preload() async {
         guard !Task.isCancelled else { return }
-        guard preloadURLString != nil || preloadFallbackURLString != nil else { return }
-
-        let key = preloadCacheKey
+        guard let key = preloadCacheKey else { return }
         let started = TVHomeDebugTrace.now()
         let logHost = (preloadURLString ?? preloadFallbackURLString).flatMap(URL.init(string:))?.host ?? "unknown"
         TVHomeDebugTrace.log("art.preload.begin host=\(logHost) key=\(key)")
@@ -2200,11 +2700,16 @@ actor PosterArtworkCache {
     static let shared = PosterArtworkCache()
     private static let tracker = NSCacheMemoryTracker(
         maxCost: {
+            if !AppleTVCapability.current.supportsLiquidGlass {
+                return 80 * 1024 * 1024 // 80 MB (Apple TV 4K Gen 1 / HD)
+            }
             let gib = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
             if gib > 3.5 {
-                return 140 * 1024 * 1024 // 140 MB (Apple TV 4K Gen 2/3)
+                // Full at 140 MB (about 1 MB a poster): moving down Home read and decoded
+                // the rows it came back to from disk again, and their cards waited 50-130 ms.
+                return 200 * 1024 * 1024 // 200 MB (Apple TV 4K Gen 2/3)
             } else if gib > 2.5 {
-                return 100 * 1024 * 1024 // 100 MB (Apple TV 4K Gen 1)
+                return 100 * 1024 * 1024 // 100 MB
             } else {
                 return 60 * 1024 * 1024  // 60 MB (Apple TV HD)
             }
@@ -2215,13 +2720,27 @@ actor PosterArtworkCache {
         tracker.metrics()
     }
 
-    private let cache = NSCache<NSString, UIImage>()
+    /// NSCache is safe to read from any thread: the cards read it as they are drawn.
+    nonisolated(unsafe) private let cache = NSCache<NSString, UIImage>()
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
+
+    private nonisolated static func memoryKey(for url: URL, maxPixelSize: Int) -> NSString {
+        let boundedPixelSize = min(max(maxPixelSize, 160), 1400)
+        return "\(url.absoluteString)#\(boundedPixelSize)" as NSString
+    }
+
+    /// The decoded poster when it is already in memory, at once: never loads.
+    nonisolated func cachedImage(for url: URL, maxPixelSize: Int) -> UIImage? {
+        cache.object(forKey: Self.memoryKey(for: url, maxPixelSize: maxPixelSize))
+    }
 
     init() {
         let gib = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
-        if gib > 3.5 {
-            cache.countLimit = 220
+        if !AppleTVCapability.current.supportsLiquidGlass {
+            cache.countLimit = 120
+            cache.totalCostLimit = Self.tracker.maxCost
+        } else if gib > 3.5 {
+            cache.countLimit = 320
             cache.totalCostLimit = Self.tracker.maxCost
         } else if gib > 2.5 {
             cache.countLimit = 160
@@ -2262,9 +2781,46 @@ actor PosterArtworkCache {
         Self.tracker.recordInsertion(cost: cost)
     }
 
+    struct PrefetchRequest: Hashable, Sendable {
+        let url: URL
+        let maxPixelSize: Int
+    }
+
+    /// Pre-warms memory/disk caches for upcoming Home posters while keeping
+    /// concurrent work bounded and deduplicated through `image(for:maxPixelSize:)`.
+    func prefetch(_ requests: [PrefetchRequest], maxConcurrent: Int = 3) async {
+        guard !requests.isEmpty, !Task.isCancelled else { return }
+        var unique: [PrefetchRequest] = []
+        unique.reserveCapacity(requests.count)
+        var seen = Set<String>()
+        for request in requests {
+            let key = Self.memoryKey(for: request.url, maxPixelSize: request.maxPixelSize) as String
+            if seen.insert(key).inserted,
+               cachedImage(for: request.url, maxPixelSize: request.maxPixelSize) == nil {
+                unique.append(request)
+            }
+        }
+        guard !unique.isEmpty, !Task.isCancelled else { return }
+
+        await withTaskGroup(of: Void.self) { group in
+            var iterator = unique.makeIterator()
+            func enqueueNext() {
+                guard !Task.isCancelled, let request = iterator.next() else { return }
+                group.addTask(priority: .background) {
+                    _ = await self.image(for: request.url, maxPixelSize: request.maxPixelSize)
+                }
+            }
+            let limit = max(1, min(maxConcurrent, unique.count))
+            for _ in 0..<limit { enqueueNext() }
+            while await group.next() != nil {
+                enqueueNext()
+            }
+        }
+    }
+
     func image(for url: URL, maxPixelSize: Int) async -> UIImage? {
         let boundedPixelSize = min(max(maxPixelSize, 160), 1400)
-        let key = "\(url.absoluteString)#\(boundedPixelSize)" as NSString
+        let key = Self.memoryKey(for: url, maxPixelSize: maxPixelSize)
 
         if let cached = cache.object(forKey: key) {
             return cached
@@ -2319,6 +2875,74 @@ actor PosterArtworkCache {
             Self.tracker.recordInsertion(cost: cost)
         }
         return image
+    }
+}
+
+/// A remote image drawn through `PosterArtworkCache`, for the places `AsyncImage` was used on
+/// rows that scroll.
+///
+/// `AsyncImage` keeps nothing. Each time a row came back into view every image in it was
+/// requested again and decoded at its full size as the view committed, on the main thread, with
+/// the placeholder showing in between. This reads the decoded, display-sized image from memory
+/// at once when it is there. Otherwise it loads it off the main thread through the same disk
+/// cache, request de-duplication and decode limit as the posters.
+struct CachedRemoteImage<Content: View, Placeholder: View>: View {
+    private let url: URL
+    private let maxPixelSize: Int
+    private let content: (Image) -> Content
+    private let placeholder: () -> Placeholder
+
+    @State private var loaded: LoadedImage?
+
+    private struct LoadedImage {
+        let request: Request
+        let image: UIImage
+    }
+
+    private struct Request: Hashable {
+        let url: URL
+        let maxPixelSize: Int
+    }
+
+    /// - Parameter displayLength: the longer side the image is shown at, in points.
+    init(
+        url: URL,
+        displayLength: CGFloat,
+        @ViewBuilder content: @escaping (Image) -> Content,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) {
+        self.url = url
+        self.maxPixelSize = max(160, Int((max(displayLength, 1) * UIScreen.main.scale).rounded(.up)))
+        self.content = content
+        self.placeholder = placeholder
+    }
+
+    private var request: Request {
+        Request(url: url, maxPixelSize: maxPixelSize)
+    }
+
+    private var resolvedImage: UIImage? {
+        if let loaded, loaded.request == request { return loaded.image }
+        return PosterArtworkCache.shared.cachedImage(for: url, maxPixelSize: maxPixelSize)
+    }
+
+    var body: some View {
+        Group {
+            if let image = resolvedImage {
+                content(Image(uiImage: image))
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: request) {
+            let pending = request
+            guard resolvedImage == nil else { return }
+            guard let image = await PosterArtworkCache.shared.image(
+                for: pending.url,
+                maxPixelSize: pending.maxPixelSize
+            ), !Task.isCancelled else { return }
+            loaded = LoadedImage(request: pending, image: image)
+        }
     }
 }
 
@@ -2395,12 +3019,18 @@ actor PosterDiskCache {
         try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
-    func data(for url: URL) -> (data: Data, isFresh: Bool)? {
+    /// Reads do not take the actor's turn. Isolated, a card's cached poster waited behind every
+    /// queued `store` (an atomic write each) and behind `trim`, which walks the whole directory,
+    /// so a row scrolled into view during a prefetch burst showed placeholders for art already
+    /// on disk. A read touches only the immutable `directory`; a file is replaced by an atomic
+    /// rename and a mapped file outlives its removal, so it sees a whole file or none.
+    /// `async` keeps the read off the caller's actor (the cards ask from the main actor).
+    nonisolated func data(for url: URL) async -> (data: Data, isFresh: Bool)? {
         let file = fileURL(for: url)
         guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else {
             return nil
         }
-        guard let attributes = try? fileManager.attributesOfItem(atPath: file.path),
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
               let modified = attributes[.modificationDate] as? Date else {
             return (data, false)
         }
@@ -2417,7 +3047,7 @@ actor PosterDiskCache {
         trim()
     }
 
-    private func fileURL(for url: URL) -> URL {
+    nonisolated private func fileURL(for url: URL) -> URL {
         // A poster URL can carry query parameters and characters a file name
         // cannot, so hash it rather than sanitising it.
         let digest = SHA256.hash(data: Data("\(Self.storageVersion):\(url.absoluteString)".utf8))
@@ -2476,7 +3106,7 @@ private let posterURLSession: URLSession = {
     config.timeoutIntervalForResource = 20
     config.httpMaximumConnectionsPerHost = 10
     let totalRam = ProcessInfo.processInfo.physicalMemory
-    let isLegacyDevice = totalRam <= 2_500_000_000 // <= 2.5 GB (Apple TV HD)
+    let isLegacyDevice = totalRam <= 2_500_000_000 || !AppleTVCapability.current.supportsLiquidGlass
     config.urlCache = URLCache(
         memoryCapacity: isLegacyDevice ? (8 * 1024 * 1024) : (20 * 1024 * 1024),
         diskCapacity: isLegacyDevice ? (50 * 1024 * 1024) : (100 * 1024 * 1024),
@@ -2887,7 +3517,6 @@ struct WatchedCheckmarkBadge: View {
     var size: CGFloat = 38
 
     @State private var watchCount = 0
-    @State private var refreshVersion = 0
     @Environment(\.isEnabled) private var isEnabled
 
     init(metaId: String, type: String, size: CGFloat = 38) {
@@ -2912,54 +3541,33 @@ struct WatchedCheckmarkBadge: View {
         self.size = size
     }
 
+    /// The lookup is re-run by `WatchedBadgeSignals` (one set of observers for every badge)
+    /// instead of eight subscriptions of the badge's own, and the icon is drawn only for a
+    /// watched title. An empty frame stays mounted meanwhile (Search remains alive behind the
+    /// Details overlay), so the badge still hears of a change while its title is unwatched.
     var body: some View {
-        // Keep the badge mounted while unwatched. Search remains alive behind
-        // the Details overlay, and an EmptyView branch can miss the store
-        // notification that should reveal or update the count when Details closes.
-        WatchedCheckmarkIcon(size: size, watchCount: watchCount)
-            .opacity(watchCount > 0 ? 1 : 0)
-            .accessibilityHidden(watchCount <= 0)
-            .task(id: refreshTaskIdentity) {
-                await refresh()
+        let signals = WatchedBadgeSignals.shared
+        let guideVersion = signals.guideVersion(profileId: badgeProfileId) {
+            CatalogWatchedBadgeIdentity.titleIdentityKeys(for: meta ?? NuvioMeta(id: metaId, name: "", type: type))
+        }
+        return ZStack(alignment: .topTrailing) {
+            Color.clear
+                .frame(width: 0, height: 0)
+            if watchCount > 0 {
+                WatchedCheckmarkIcon(size: size, watchCount: watchCount)
             }
-            .onReceive(NotificationCenter.default.publisher(for: WatchedStore.changedNotification).receive(on: RunLoop.main)) { _ in
-                // Re-key the SwiftUI task instead of starting an untracked Task.
-                // Store sync and view recreation can otherwise overlap refreshes,
-                // allowing an older result to overwrite a newer watched state.
-                refreshVersion &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: TraktAuthStore.changedNotification).receive(on: RunLoop.main)) { _ in
-                refreshVersion &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: SimklAuthStore.changedNotification).receive(on: RunLoop.main)) { _ in
-                refreshVersion &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: MdbListAuthStore.changedNotification).receive(on: RunLoop.main)) { _ in
-                refreshVersion &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: WeTrakrAuthStore.changedNotification).receive(on: RunLoop.main)) { _ in
-                refreshVersion &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: TraktSettingsStore.continueWatchingChangedNotification).receive(on: RunLoop.main)) { _ in
-                refreshVersion &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: TraktSettingsStore.libraryChangedNotification).receive(on: RunLoop.main)) { _ in
-                refreshVersion &+= 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: CatalogWatchedMetadataCache.fullSeriesGuideResolvedNotification).receive(on: RunLoop.main)) { notification in
-                guard let resolution = notification.object as? CatalogWatchedGuideResolution else { return }
-                let badgeProfileId: String?
-                if let libraryWatchedContext {
-                    badgeProfileId = libraryWatchedContext.profileId
-                } else {
-                    badgeProfileId = WatchedStore.activeProfileId
-                }
-                guard badgeProfileId == resolution.profileId else { return }
-                let badgeMeta = meta ?? NuvioMeta(id: metaId, name: "", type: type)
-                let badgeKeys = CatalogWatchedBadgeIdentity.titleIdentityKeys(for: badgeMeta)
-                guard !badgeKeys.isDisjoint(with: resolution.titleIdentityKeys) else { return }
-                refreshVersion &+= 1
-            }
+        }
+        .accessibilityHidden(watchCount <= 0)
+        .task(id: "\(refreshTaskIdentity)\u{1f}\(signals.generation)\u{1f}\(guideVersion)") {
+            await refresh()
+        }
+    }
+
+    private var badgeProfileId: String? {
+        if let libraryWatchedContext {
+            return libraryWatchedContext.profileId
+        }
+        return WatchedStore.activeProfileId
     }
 
     /// Re-runs the lookup whenever the card's identity changes. Search results
@@ -2982,7 +3590,7 @@ struct WatchedCheckmarkBadge: View {
     }
 
     private var refreshTaskIdentity: String {
-        "\(refreshIdentity)\u{1f}\(refreshVersion)\u{1f}\(isEnabled)\u{1f}\(isLibraryContextCurrent)"
+        "\(refreshIdentity)\u{1f}\(isEnabled)\u{1f}\(isLibraryContextCurrent)"
     }
 
     @MainActor
@@ -3193,6 +3801,66 @@ struct WatchedCheckmarkBadge: View {
     }
 }
 
+/// What makes a watched badge look its title up again, observed once for all of them. Each badge subscribed to the same eight notifications itself: a row of 14
+/// cards coming on screen set up 112 observers, and took them down as it left.
+@MainActor
+@Observable
+final class WatchedBadgeSignals {
+    static let shared = WatchedBadgeSignals()
+
+    /// Bumped by any change that can change any badge (watched marks, sign-ins, sync settings).
+    private(set) var generation = 0
+    /// Bumped by each full episode guide that came in; `guideVersion` says whether it was the
+    /// badge's own title.
+    private(set) var guideGeneration = 0
+    @ObservationIgnored private var guideVersions: [String: Int] = [:]
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let center = NotificationCenter.default
+        let names = [
+            WatchedStore.changedNotification,
+            TraktAuthStore.changedNotification,
+            SimklAuthStore.changedNotification,
+            MdbListAuthStore.changedNotification,
+            WeTrakrAuthStore.changedNotification,
+            TraktSettingsStore.continueWatchingChangedNotification,
+            TraktSettingsStore.libraryChangedNotification,
+        ]
+        for name in names {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.generation &+= 1 }
+            })
+        }
+        observers.append(center.addObserver(
+            forName: CatalogWatchedMetadataCache.fullSeriesGuideResolvedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let resolution = notification.object as? CatalogWatchedGuideResolution else { return }
+            MainActor.assumeIsolated { self?.noteGuide(resolution) }
+        })
+    }
+
+    private func noteGuide(_ resolution: CatalogWatchedGuideResolution) {
+        guideGeneration &+= 1
+        if guideVersions.count > 4_000 { guideVersions.removeAll() }
+        let profile = resolution.profileId ?? ""
+        for key in resolution.titleIdentityKeys {
+            guideVersions["\(profile)\u{1f}\(key)"] = guideGeneration
+        }
+    }
+
+    /// The last guide that came in for one of `keys` (0 for none). Read in a badge's body, so
+    /// a guide coming in redraws the badges, and only the matching ones look their title up.
+    func guideVersion(profileId: String?, keys: () -> Set<String>) -> Int {
+        _ = guideGeneration
+        guard !guideVersions.isEmpty else { return 0 }
+        let profile = profileId ?? ""
+        return keys().reduce(0) { max($0, guideVersions["\(profile)\u{1f}\($1)"] ?? 0) }
+    }
+}
+
 /// Custom button style for poster cards
 struct PosterCardButtonStyle: ButtonStyle {
     var onNativeFocusChange: ((Bool) -> Void)? = nil
@@ -3301,6 +3969,23 @@ extension View {
     }
 
     @ViewBuilder
+    func defaultFocusIfAvailable(
+        _ binding: FocusState<Bool>.Binding,
+        enabled: Bool,
+        priority: DefaultFocusEvaluationPriority = .automatic
+    ) -> some View {
+        if enabled {
+            if #available(tvOS 17.0, *) {
+                self.defaultFocus(binding, true, priority: priority)
+            } else {
+                self
+            }
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
     func defaultFocusIfAvailable<V: Hashable>(_ binding: FocusState<V?>.Binding?, _ value: V?) -> some View {
         self.modifier(DefaultFocusBindingModifier(binding: binding, value: value))
     }
@@ -3388,11 +4073,23 @@ struct TitleActionsMenuContent: View {
     @State private var libraryWatchedState: Bool?
     @State private var resolvedLibraryWatchedTaskIdentity: String?
     @State private var libraryWatchedRefreshVersion = 0
+    /// "Find on AniList / MyAnimeList" for an anime the offline tables map (`AnimeFind`).
+    @State private var animeTargets: AnimeFind.Targets?
+    @State private var animeIconLoaded = false
 
     var body: some View {
         contextMenuContent
             .task(id: libraryWatchedTaskIdentity) {
                 await refreshLibraryWatchedState()
+            }
+            .task(id: meta.id) {
+                let found = await AnimeFind.targets(for: meta)
+                guard !Task.isCancelled else { return }
+                animeTargets = found
+                if found?.aniList != nil, AnimeFind.aniListIcon == nil {
+                    await AnimeFind.loadAniListIcon()
+                    animeIconLoaded = AnimeFind.aniListIcon != nil
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: WatchedStore.changedNotification).receive(on: RunLoop.main)) { _ in
                 libraryWatchedRefreshVersion &+= 1
@@ -3493,6 +4190,8 @@ struct TitleActionsMenuContent: View {
                 Label(L10n.string("action_go_to_details", fallback: "Go to details"), systemImage: "info.circle")
             }
 
+            animeFindButtons
+
             if let onPlayManually {
                 Button {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
@@ -3523,7 +4222,7 @@ struct TitleActionsMenuContent: View {
                 }
             }
         } else {
-            let inLibrary = LibraryStore.contains(metaId: meta.id, type: meta.type)
+            let inLibrary = SelectedLibraryService.isInLibrary(meta: meta)
             let isItemWatched = libraryWatchedContext == nil
                 ? WatchedStore.contains(meta: meta)
                 : isLibraryWatched
@@ -3533,6 +4232,8 @@ struct TitleActionsMenuContent: View {
             } label: {
                 Label(L10n.string("action_go_to_details", fallback: "Go to details"), systemImage: "info.circle")
             }
+
+            animeFindButtons
 
             Button {
                 scheduleWatchedToggle(desiredIsWatched: !isItemWatched)
@@ -3576,23 +4277,75 @@ struct TitleActionsMenuContent: View {
         }
     }
 
-    private func toggleLibrary(currentlyInLibrary: Bool) {
-        guard TraktSettingsStore.librarySourceMode != .local else {
-            _ = LibraryStore.toggle(meta: meta)
-            return
+    /// The anime's AniList, MyAnimeList and Kitsu titles, each with its logo.
+    @ViewBuilder
+    private var animeFindButtons: some View {
+        let _ = animeIconLoaded
+        if let target = animeTargets?.aniList {
+            Button {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                    AnimeFind.open(target, type: meta.type)
+                }
+            } label: {
+                Label {
+                    Text(L10n.string("action_find_on_anilist", fallback: "Find on AniList"))
+                } icon: {
+                    if let icon = AnimeFind.aniListIcon {
+                        Image(uiImage: icon).renderingMode(.original)
+                    } else {
+                        Image(systemName: "magnifyingglass")
+                    }
+                }
+            }
         }
-
-        guard SelectedLibraryService.isSelectedAndAuthenticated else { return }
-
-        let desiredMembership = !currentlyInLibrary
-        Task {
-            _ = await SelectedLibraryService.setWatchlist(
-                meta,
-                isInWatchlist: desiredMembership
-            )
+        if let target = animeTargets?.mal {
+            Button {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                    AnimeFind.open(target, type: meta.type)
+                }
+            } label: {
+                Label {
+                    Text(L10n.string("action_find_on_mal", fallback: "Find on MyAnimeList"))
+                } icon: {
+                    Image(MALEpisodeRatings.assetName).renderingMode(.original)
+                }
+            }
+        }
+        if let target = animeTargets?.kitsu {
+            Button {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                    AnimeFind.open(target, type: meta.type)
+                }
+            } label: {
+                Label {
+                    Text(L10n.string("action_find_on_kitsu", fallback: "Find on Kitsu"))
+                } icon: {
+                    Image("rating_kitsu").renderingMode(.original)
+                }
+            }
         }
     }
 
+    private func toggleLibrary(currentlyInLibrary: Bool) {
+        guard TraktSettingsStore.librarySourceMode != .local else {
+            let isInLibrary = LibraryStore.toggle(meta: meta)
+            TrackingAddonService.sendLibraryMembership(isInLibrary, meta: meta)
+            return
+        }
+
+        // Captured now: the write and its report belong to this profile and account.
+        guard SelectedLibraryService.isSelectedAndAuthenticated,
+              let context = SelectedLibraryMutationContext() else { return }
+
+        let desiredMembership = !currentlyInLibrary
+        let meta = meta
+        TrackingAddonLibraryChanges.perform(desiredMembership, meta: meta, owner: .init(context: context)) {
+            await SelectedLibraryService.setWatchlist(meta, isInWatchlist: desiredMembership, context: context)
+        }
+    }
+
+    /// Tracking add-ons hear of a watched change only once it is applied
+    /// (below), never for one that ends up not happening.
     private func scheduleWatchedToggle(desiredIsWatched: Bool) {
         let capturedContext = libraryWatchedContext?.recaptureForCurrentAction()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
@@ -3613,10 +4366,9 @@ struct TitleActionsMenuContent: View {
                 }
                 guard !Task.isCancelled, capturedContext.isCurrent else { return }
                 guard !meta.isSeries || resolvedMeta.videos?.isEmpty == false else { return }
-                _ = capturedContext.setWatchedUsingCapturedAction(
-                    resolvedMeta,
-                    isWatched: desiredIsWatched
-                )
+                if capturedContext.setWatchedUsingCapturedAction(resolvedMeta, isWatched: desiredIsWatched) {
+                    TrackingAddonService.sendWatched(desiredIsWatched, meta: meta)
+                }
             }
         }
     }
@@ -3629,7 +4381,7 @@ struct TitleActionsMenuContent: View {
                 currentlyWatched: currentlyWatched,
                 desiredIsWatched: desiredIsWatched
             ) else { return }
-            _ = WatchedStore.toggle(meta: meta)
+            TrackingAddonService.sendWatched(WatchedStore.toggle(meta: meta), meta: meta)
             return
         }
 
@@ -3645,7 +4397,8 @@ struct TitleActionsMenuContent: View {
                 currentlyWatched: currentlyWatched,
                 desiredIsWatched: desiredIsWatched
             ) else { return }
-            _ = WatchedStore.toggle(meta: fullMeta)
+            let isWatched = WatchedStore.toggle(meta: fullMeta)
+            TrackingAddonService.sendWatched(isWatched, meta: meta)
         }
     }
 }

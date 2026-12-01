@@ -9,6 +9,7 @@ import Metal
 import QuartzCore
 import Combine
 import AetherEngine
+import Darwin
 
 struct MPVHTTPHeaderOptions: Equatable {
     let userAgent: String
@@ -59,11 +60,61 @@ struct MPVPlaybackLifecycleRestorePlan: Equatable {
     let shouldResume: Bool
 }
 
+/// Where the buffered part of the seek bar ends with MPV.
+enum MPVBufferedPosition {
+    /// `demuxer-cache-time` is the timestamp the demuxer's cache reaches (mpv's "cache-end"),
+    /// not a duration: the bar ends there, never before the playhead. Without it (during a
+    /// seek, before the first packets) the bar ends at the playhead.
+    static func endMs(positionMs: Int64, cacheEndMs: Int64?) -> Int64 {
+        max(positionMs, cacheEndMs ?? 0, 0)
+    }
+}
+
 enum MPVPlaybackLifecyclePolicy {
     static let restoreFailureMessage = "Playback could not resume after returning to Nuvio."
+    static let pausedInactiveRestoreThreshold: TimeInterval = 15
 
     static func canIssueRestore(pending: Bool, applicationIsActive: Bool, displayIsSafe: Bool) -> Bool {
         pending && applicationIsActive && displayIsSafe
+    }
+
+    static func isPausedWhenResigningActive(
+        hasMPV: Bool,
+        isPlayerPlaying: Bool,
+        mpvIsPaused: Bool,
+        isPlayerEnded: Bool
+    ) -> Bool {
+        hasMPV && !isPlayerEnded && (mpvIsPaused || !isPlayerPlaying)
+    }
+
+    static func shouldRestoreAfterInactiveResign(
+        hasMPV: Bool,
+        isApplicationBackgrounded: Bool,
+        lifecycleRestorePending: Bool,
+        sawMediaServicesReset: Bool,
+        sawInactivePlaybackFailure: Bool,
+        isPlayerEnded: Bool,
+        wasPausedAtResign: Bool,
+        inactiveDuration: TimeInterval?,
+        thresholdSeconds: TimeInterval = pausedInactiveRestoreThreshold
+    ) -> Bool {
+        guard hasMPV, !isPlayerEnded else { return false }
+        if isApplicationBackgrounded || lifecycleRestorePending || sawMediaServicesReset || sawInactivePlaybackFailure {
+            return true
+        }
+        if wasPausedAtResign, let inactiveDuration, inactiveDuration >= thresholdSeconds {
+            return true
+        }
+        return false
+    }
+
+    static func shouldReloadStreamInsteadOfSeek(
+        sawMediaServicesReset: Bool,
+        hasError: Bool,
+        reachedUnexpectedEOF: Bool,
+        isLiveStream: Bool = false
+    ) -> Bool {
+        sawMediaServicesReset || hasError || reachedUnexpectedEOF || isLiveStream
     }
 
     static func updatingSavedPlayIntent(
@@ -606,6 +657,29 @@ enum PlaybackThumbnailSourceFallback {
 // Compose plumbing and iOS-only UIViewController overrides (home indicator,
 // status-bar, screen-edge gestures — none exist on tvOS) removed.
 
+/// Tracks whether the currently submitted loadfile entry is still opening.
+/// This deliberately stays independent of UI loading and first-frame readiness:
+/// lifecycle/resync work can reset the latter while MPV is still opening media.
+@MainActor
+final class MPVLoadfileOpenWitness {
+    private(set) var openingEntryID: Int64?
+    var isOpening: Bool { openingEntryID != nil }
+
+    func reset() {
+        openingEntryID = nil
+    }
+
+    func arm(entryID: Int64?) {
+        openingEntryID = entryID
+    }
+
+    /// Completes or redirects the witness only for its own playlist entry.
+    func finishOpening(entryID: Int64?, redirectTo nextEntryID: Int64? = nil) {
+        guard openingEntryID == entryID else { return }
+        openingEntryID = nextEntryID
+    }
+}
+
 final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling, ScrubThumbnailProviding {
     /// Synchronously revoke Party control admission before parking the engine.
     var onWillSuspendPlayback: (() -> Void)?
@@ -619,6 +693,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     // MARK: - Trickplay & Seek Previews
     private let hybridThumbnailIndex = HybridSeekThumbnailIndex()
     private let seekPreviewLaneHost = SeekPreviewLaneHost()
+    let loadfileOpenWitness = MPVLoadfileOpenWitness()
+    var hasPendingLoadfileOpen: Bool { loadfileOpenWitness.isOpening }
     private var externalTrickplayProvider: (any TrickplayProviding)?
     private var loadGeneration: UInt64 = 0
     private let firstFrameReadiness = MPVFirstFrameReadiness()
@@ -848,6 +924,10 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
 
     var prefetchesScrubThumbnailsInBackground: Bool {
         SeekPreviewLaneHost.mayServe(thumbnailSourceContext)
+    }
+
+    var chapterThumbnailsUnavailableForCurrentSource: Bool {
+        externalTrickplayProvider == nil && seekPreviewLaneHost.current?.isDecodeDisabled == true
     }
 
     /// A chapter's still for the Chapters panel: the external storyboard's (the add-on's
@@ -1104,6 +1184,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
 
     // State (polled from the view model every 250ms)
     var onFirstFrameReady: (() -> Void)?
+    var onExternalSubtitleLoadFailed: ((String) -> Void)?
     var isPlayerLoading: Bool = true
     var loadingStepMessage: String? {
         isPlayerLoading ? L10n.string("player_loading_buffering", fallback: "Buffering…") : nil
@@ -1138,6 +1219,13 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     private var wasPlayingBeforeBackground = false
     private var lifecyclePositionMs: Int64?
     private var lifecycleDurationMs: Int64?
+    private var resignedActiveAt: Date?
+    private var wasPausedAtResign = false
+    private var sawMediaServicesReset = false
+    private var needsPostWakePlaybackVerification = false
+    private var didAttemptLifecycleReloadRecovery = false
+    private var lastSubmittedLoadRequest: PlaybackLoadRequest?
+    private var postWakePlayVerifyWorkItem: DispatchWorkItem?
     /// Independent of the UI-facing position, which MPV can overwrite with the
     /// final frame just before tvOS delivers didEnterBackground.
     private var lastVerifiedPositionMs: Int64?
@@ -1387,6 +1475,12 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                                                name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive),
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
+#if os(tvOS) || os(iOS)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleMediaServicesReset),
+                                               name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleMediaServicesReset),
+                                               name: AVAudioSession.mediaServicesWereLostNotification, object: nil)
+#endif
 #if NUVIO_MPV_MEMORY_WATCHDOG && os(tvOS)
         NotificationCenter.default.addObserver(self, selector: #selector(handleMemoryWarning),
                                                name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
@@ -1396,6 +1490,11 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     private func suspendPlaybackForBackgroundOrInactive() {
         guard mpv != nil else { return }
         guard !isApplicationBackgrounded else { return }
+        resignedActiveAt = nil
+        wasPausedAtResign = false
+        needsPostWakePlaybackVerification = false
+        postWakePlayVerifyWorkItem?.cancel()
+        postWakePlayVerifyWorkItem = nil
         let pendingRestoreResumeIntent = lifecycleRestorePending && wasPlayingBeforeBackground
 
         onWillSuspendPlayback?()
@@ -1423,8 +1522,9 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         let mpvStillPlaying = !getFlag("pause") && !getFlag("eof-reached")
         wasPlayingBeforeBackground = pendingRestoreResumeIntent
             || ((mpvStillPlaying || (jumpedToEnd && lastVerifiedWasPlaying)) && (lastVerifiedWasPlaying || isPlayerPlaying))
-        lifecyclePositionMs = safePositionMs
-        lifecycleDurationMs = max(referenceDurationMs, durationMs)
+        let isLive = lastSubmittedLoadRequest?.isLiveStream == true
+        lifecyclePositionMs = isLive ? nil : safePositionMs
+        lifecycleDurationMs = isLive ? nil : max(referenceDurationMs, durationMs)
         foregroundRestoreTargetMs = nil
         foregroundRestoreDeadline = nil
         lifecycleRestoreFailed = false
@@ -1458,6 +1558,26 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         // Consume the pending transition before issuing commands so repeated
         // lifecycle notifications cannot restart its seek watchdog.
         lifecycleRestorePending = false
+        let unexpectedEOF = getFlag("eof-reached") && !didReachCleanEndOfFile
+        let hasInactiveError = !currentErrorMessage.isEmpty && !isPlayerEnded
+        let targetForPlan = lifecyclePositionMs
+            ?? lastVerifiedPositionMs
+            ?? milliseconds(from: readDoubleProperty("time-pos"))
+        let isLive = lastSubmittedLoadRequest?.isLiveStream == true
+        if MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+            sawMediaServicesReset: sawMediaServicesReset,
+            hasError: hasInactiveError,
+            reachedUnexpectedEOF: unexpectedEOF,
+            isLiveStream: isLive
+        ), lastSubmittedLoadRequest != nil {
+            let resume = wasPlayingBeforeBackground && watchPartyRemoteIntent == nil
+            wasPlayingBeforeBackground = false
+            // suspendPlayback set vid=no, and mpv keeps that option for the reloaded file.
+            setStringProperty("vid", "auto")
+            reloadLastSubmittedRequest(atMs: isLive ? nil : targetForPlan, resumePlaying: resume)
+            onDidRestorePlayback?()
+            return
+        }
         setStringProperty("vid", "auto")
         clearCleanEndState()
 
@@ -1487,6 +1607,9 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             // Preserve an explicit user pause across app switching and screensaver.
             screensaverDebugLog("[ScreensaverDebug][MPVController] restorePlayback preserving pause")
             pausePlayback()
+            if !isPlayerEnded {
+                needsPostWakePlaybackVerification = true
+            }
         }
         wasPlayingBeforeBackground = false
         if startupDisplayGateActive,
@@ -1497,9 +1620,54 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         onDidRestorePlayback?()
     }
 
+    private func reloadLastSubmittedRequest(atMs targetMs: Int64?, resumePlaying: Bool) {
+        guard mpv != nil, var request = lastSubmittedLoadRequest else { return }
+        if !request.isLiveStream, let targetMs {
+            request.resumePositionSeconds = Double(max(targetMs, 0)) / 1000.0
+        }
+        request.playbackRate = currentSpeed
+        request.aspectMode = currentAspectMode
+        request.autoplay = resumePlaying && watchPartyRemoteIntent == nil
+        foregroundRestoreTargetMs = nil
+        foregroundRestoreDeadline = nil
+        lifecycleRestoreFailed = false
+        lifecycleRestorePending = false
+        sawMediaServicesReset = false
+        needsPostWakePlaybackVerification = false
+        postWakePlayVerifyWorkItem?.cancel()
+        postWakePlayVerifyWorkItem = nil
+        clearPlaybackError()
+        screensaverDebugLog("[ScreensaverDebug][MPVController] reloadLastSubmittedRequest: targetMs=\(String(describing: targetMs)), autoplay=\(request.autoplay)")
+        load(request)
+    }
+
     @objc private func appWillResignActive() {
-        screensaverDebugLog("[ScreensaverDebug][MPVController] appWillResignActive")
-        suspendPlaybackForBackgroundOrInactive()
+        if resignedActiveAt == nil {
+            resignedActiveAt = Date()
+            wasPausedAtResign = MPVPlaybackLifecyclePolicy.isPausedWhenResigningActive(
+                hasMPV: mpv != nil,
+                isPlayerPlaying: isPlayerPlaying,
+                mpvIsPaused: getFlag("pause"),
+                isPlayerEnded: isPlayerEnded
+            )
+        }
+        screensaverDebugLog("[ScreensaverDebug][MPVController] appWillResignActive: wasPaused=\(wasPausedAtResign)")
+        // Control Center, Siri and system alerts make the app inactive without
+        // leaving it. Keep playing, as the Aether path and the Apple TV app do;
+        // only didEnterBackground (Home, another app, sleep) or prolonged paused
+        // inactivity / media reset (screensaver) recovers on foreground return.
+    }
+
+    @objc private func handleMediaServicesReset() {
+        sawMediaServicesReset = true
+        screensaverDebugLog("[ScreensaverDebug][MPVController] mediaServicesWereReset received: appState=\(UIApplication.shared.applicationState.rawValue)")
+        guard mpv != nil,
+              UIApplication.shared.applicationState == .active,
+              !isPlayerEnded,
+              lastSubmittedLoadRequest != nil else { return }
+        let targetMs = lastVerifiedPositionMs ?? milliseconds(from: readDoubleProperty("time-pos")) ?? positionMs
+        let resume = isPlayerPlaying || !getFlag("pause")
+        reloadLastSubmittedRequest(atMs: targetMs, resumePlaying: resume)
     }
 
     @objc private func enterBackground() {
@@ -1513,7 +1681,52 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     }
 
     @objc private func appDidBecomeActive() {
-        screensaverDebugLog("[ScreensaverDebug][MPVController] appDidBecomeActive")
+        let inactiveDuration = resignedActiveAt.map { Date().timeIntervalSince($0) }
+        let pausedAcrossResign = wasPausedAtResign
+        screensaverDebugLog("[ScreensaverDebug][MPVController] appDidBecomeActive: pausedAtResign=\(pausedAcrossResign), inactiveDuration=\(inactiveDuration.map { String(format: "%.1fs", $0) } ?? "nil"), mediaReset=\(sawMediaServicesReset), bg=\(isApplicationBackgrounded), pendingRestore=\(lifecycleRestorePending)")
+        guard UIApplication.shared.applicationState == .active else { return }
+        resignedActiveAt = nil
+        wasPausedAtResign = false
+
+        if !isApplicationBackgrounded && !lifecycleRestorePending {
+            let unexpectedEOF = mpv != nil && getFlag("eof-reached") && !didReachCleanEndOfFile
+            let hasInactiveError = !currentErrorMessage.isEmpty && !isPlayerEnded
+            let sawInactiveFailure = unexpectedEOF || hasInactiveError
+            if MPVPlaybackLifecyclePolicy.shouldRestoreAfterInactiveResign(
+                hasMPV: mpv != nil,
+                isApplicationBackgrounded: isApplicationBackgrounded,
+                lifecycleRestorePending: lifecycleRestorePending,
+                sawMediaServicesReset: sawMediaServicesReset,
+                sawInactivePlaybackFailure: sawInactiveFailure,
+                isPlayerEnded: isPlayerEnded,
+                wasPausedAtResign: pausedAcrossResign,
+                inactiveDuration: inactiveDuration
+            ) {
+                let isLive = lastSubmittedLoadRequest?.isLiveStream == true
+                if MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+                    sawMediaServicesReset: sawMediaServicesReset,
+                    hasError: hasInactiveError,
+                    reachedUnexpectedEOF: unexpectedEOF,
+                    isLiveStream: isLive
+                ), lastSubmittedLoadRequest != nil {
+                    let targetMs = lastVerifiedPositionMs ?? milliseconds(from: readDoubleProperty("time-pos")) ?? positionMs
+                    let resume = !pausedAcrossResign && lastVerifiedWasPlaying
+                    reloadLastSubmittedRequest(atMs: isLive ? nil : targetMs, resumePlaying: resume)
+                    return
+                }
+                if let sampledDuration = milliseconds(from: readDoubleProperty("duration")) ?? (durationMs > 0 ? durationMs : nil) {
+                    lifecycleDurationMs = max(sampledDuration, lastVerifiedDurationMs ?? 0)
+                }
+                lifecyclePositionMs = lastVerifiedPositionMs ?? milliseconds(from: readDoubleProperty("time-pos")) ?? positionMs
+                wasPlayingBeforeBackground = !pausedAcrossResign && lastVerifiedWasPlaying
+                lifecycleRestorePending = true
+                setStringProperty("vid", "no")
+                beginPendingLifecycleRestoreWhenDisplaySafe()
+                return
+            } else if pausedAcrossResign && mpv != nil && !isPlayerEnded {
+                needsPostWakePlaybackVerification = true
+            }
+        }
         restorePlaybackFromBackgroundOrInactive()
     }
 
@@ -1573,6 +1786,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     }
 
     func loadFile(_ urlString: String) {
+        loadfileOpenWitness.reset()
         chapters = []
         chapterListKey = ""
         resetStartupDisplayGateState(clearAnchor: true)
@@ -1594,6 +1808,15 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     }
 
     func load(_ request: PlaybackLoadRequest) {
+        lastSubmittedLoadRequest = request
+        resignedActiveAt = nil
+        wasPausedAtResign = false
+        sawMediaServicesReset = false
+        needsPostWakePlaybackVerification = false
+        didAttemptLifecycleReloadRecovery = false
+        postWakePlayVerifyWorkItem?.cancel()
+        postWakePlayVerifyWorkItem = nil
+        loadfileOpenWitness.reset()
         resetStartupDisplayGateState(clearAnchor: true)
         firstFrameReadiness.reset()
         teardownMPVRemoteCommands()
@@ -1750,18 +1973,39 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         recordPlaybackSystemDiagnostic(
             "load_submit source=\(sourceKind) live=\(pendingIsLiveStream) cache=\(cachePolicy.source) drawable=\(metalLayer.drawableSize.width)x\(metalLayer.drawableSize.height) pixelFormat=\(metalLayer.pixelFormat.rawValue)"
         )
-        command("loadfile", args: [url, "replace"])
+        let loadfileStatus = command("loadfile", args: [url, "replace"])
         // loadfile replace creates its playlist entry synchronously. Unlike
         // path/duration, the entry ID distinguishes reloading the same URL.
-        firstFrameReadiness.arm(playlistEntryID: readOptionalInt64Property("playlist/0/id"))
+        let playlistEntryID = loadfileStatus.flatMap { $0 >= 0 ? readOptionalInt64Property("playlist/0/id") : nil }
+        loadfileOpenWitness.arm(entryID: playlistEntryID)
+        firstFrameReadiness.arm(playlistEntryID: playlistEntryID)
         setAspectMode(currentAspectMode)
     }
 
     func playPlayback() {
         cancelScrubThumbnailWork()
         seekPreviewLaneHost.revokeNetwork()
+        postWakePlayVerifyWorkItem?.cancel()
+        postWakePlayVerifyWorkItem = nil
         guard mpv != nil else { return }
         screensaverDebugLog("[ScreensaverDebug][MPVController] playPlayback() called: pos=\(positionMs)ms")
+        let unexpectedEOF = getFlag("eof-reached") && !didReachCleanEndOfFile
+        let hasError = !currentErrorMessage.isEmpty && !isPlayerEnded
+        let isLive = lastSubmittedLoadRequest?.isLiveStream == true
+        // A live stream is not reloaded on an ordinary play: the startup path
+        // (applyPendingLoadConfiguration / releasing the startup display gate)
+        // calls playPlayback(), so reloading here restarted the load forever.
+        // Wake and restore paths keep their own live reload.
+        if !lifecycleRestorePending,
+           MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+               sawMediaServicesReset: sawMediaServicesReset,
+               hasError: hasError,
+               reachedUnexpectedEOF: unexpectedEOF
+           ), lastSubmittedLoadRequest != nil {
+            let targetMs = lastVerifiedPositionMs ?? milliseconds(from: readDoubleProperty("time-pos")) ?? positionMs
+            reloadLastSubmittedRequest(atMs: isLive ? nil : targetMs, resumePlaying: true)
+            return
+        }
         wasPlayingBeforeBackground = MPVPlaybackLifecyclePolicy.updatingSavedPlayIntent(
             currentIntent: wasPlayingBeforeBackground,
             restoreIsPending: lifecycleRestorePending,
@@ -1769,10 +2013,35 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         )
         lastVerifiedWasPlaying = true
         setFlag("pause", false)
+        if needsPostWakePlaybackVerification, lastSubmittedLoadRequest != nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let mpv = self.mpv else { return }
+                _ = mpv
+                self.postWakePlayVerifyWorkItem = nil
+                guard self.needsPostWakePlaybackVerification,
+                      !self.isPlayerEnded,
+                      !self.isPlayerPlaying,
+                      !self.getFlag("pause"),
+                      UIApplication.shared.applicationState == .active else { return }
+                let eof = self.getFlag("eof-reached") && !self.didReachCleanEndOfFile
+                let errored = !self.currentErrorMessage.isEmpty
+                let stalledIdle = self.getFlag("core-idle")
+                    && !self.getFlag("paused-for-cache")
+                    && !self.getFlag("seeking")
+                guard self.sawMediaServicesReset || eof || errored || stalledIdle else { return }
+                let targetMs = self.lastVerifiedPositionMs ?? self.milliseconds(from: self.readDoubleProperty("time-pos")) ?? self.positionMs
+                self.reloadLastSubmittedRequest(atMs: targetMs, resumePlaying: true)
+            }
+            postWakePlayVerifyWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
+        }
     }
 
     func pausePlayback() {
         guard mpv != nil else { return }
+        postWakePlayVerifyWorkItem?.cancel()
+        postWakePlayVerifyWorkItem = nil
+        needsPostWakePlaybackVerification = false
         screensaverDebugLog("[ScreensaverDebug][MPVController] pausePlayback() called: pos=\(positionMs)ms")
         wasPlayingBeforeBackground = MPVPlaybackLifecyclePolicy.updatingSavedPlayIntent(
             currentIntent: wasPlayingBeforeBackground,
@@ -1797,6 +2066,25 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
 
     func seekToMs(_ ms: Int64, exact: Bool) {
         guard mpv != nil else { return }
+        postWakePlayVerifyWorkItem?.cancel()
+        postWakePlayVerifyWorkItem = nil
+        let targetMs = max(0, ms)
+        if lifecycleRestorePending {
+            lifecyclePositionMs = targetMs
+        }
+        let unexpectedEOF = getFlag("eof-reached") && !didReachCleanEndOfFile
+        let hasError = !currentErrorMessage.isEmpty && !isPlayerEnded
+        if !lifecycleRestorePending,
+           MPVPlaybackLifecyclePolicy.shouldReloadStreamInsteadOfSeek(
+               sawMediaServicesReset: sawMediaServicesReset,
+               hasError: hasError,
+               reachedUnexpectedEOF: unexpectedEOF
+           ), lastSubmittedLoadRequest != nil {
+            let resume = isPlayerPlaying || !getFlag("pause")
+            rememberExplicitSeek(to: targetMs)
+            reloadLastSubmittedRequest(atMs: targetMs, resumePlaying: resume)
+            return
+        }
 #if NUVIO_MPV_MEMORY_WATCHDOG && os(tvOS)
         memoryWatchdog.record(event: "seek")
 #endif
@@ -1805,15 +2093,15 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         let now = CFAbsoluteTimeGetCurrent()
         activeSeekWatchdog = ActiveSeekWatchdog(
             id: seekId,
-            targetMs: ms,
+            targetMs: targetMs,
             initialPositionMs: positionMs,
             startTime: now
         )
-        screensaverDebugLog("[ScreensaverDebug][MPVController] seekToMs(\(ms)) called: currentPos=\(positionMs)ms")
-        seekWatchdogLog("[SeekWatchdog][#\(seekId)] ⏩ Seek started -> target: \(ms)ms (current: \(positionMs)ms, duration: \(durationMs)ms, isLocalCache: \(isLocalOrDiskCacheStream))")
+        screensaverDebugLog("[ScreensaverDebug][MPVController] seekToMs(\(targetMs)) called: currentPos=\(positionMs)ms")
+        seekWatchdogLog("[SeekWatchdog][#\(seekId)] ⏩ Seek started -> target: \(targetMs)ms (current: \(positionMs)ms, duration: \(durationMs)ms, isLocalCache: \(isLocalOrDiskCacheStream))")
         subtitleTranslationState.cancelPendingTranslations()
-        rememberExplicitSeek(to: ms)
-        command("seek", args: [String(format: "%.3f", Double(ms) / 1000.0), exact ? "absolute+exact" : "absolute+keyframes"])
+        rememberExplicitSeek(to: targetMs)
+        command("seek", args: [String(format: "%.3f", Double(targetMs) / 1000.0), exact ? "absolute+exact" : "absolute+keyframes"])
     }
 
     func seekByMs(_ ms: Int64) {
@@ -1887,8 +2175,14 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             guard let event = event as? MPChangePlaybackPositionCommandEvent, event.positionTime.isFinite else { return nil }
             return .position(event.positionTime)
         }, action: action)
-        remoteCommandTargets.add(center.skipForwardCommand, intent: .skip(10), action: action)
-        remoteCommandTargets.add(center.skipBackwardCommand, intent: .skip(-10), action: action)
+        remoteCommandTargets.add(center.skipForwardCommand, resolve: { event in
+            guard let event = event as? MPSkipIntervalCommandEvent else { return nil }
+            return PlayerRemoteIntent.skipInterval(event.interval, isForward: true)
+        }, action: action)
+        remoteCommandTargets.add(center.skipBackwardCommand, resolve: { event in
+            guard let event = event as? MPSkipIntervalCommandEvent else { return nil }
+            return PlayerRemoteIntent.skipInterval(event.interval, isForward: false)
+        }, action: action)
     }
 
     private func teardownMPVRemoteCommands() {
@@ -2019,7 +2313,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             ? String(format: "meas %.2f Mbit/s", aBit / 1_000_000.0)
             : "--"
 
-        let routeStr = PlaybackSystemMonitor.audioRouteInfo()
+        let sys = PlaybackSystemMonitor.cachedTelemetrySnapshot()
+        let routeStr = sys.audioRoute
             .replacingOccurrences(of: " · 0 changes", with: "")
 
         let cacheDur = getDouble("demuxer-cache-duration")
@@ -2038,16 +2333,15 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             ? ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)
             : "--"
 
-        let cpuPercent = PlaybackSystemMonitor.cpuUsage()
+        let cpuPercent = sys.cpuPercent
         let appCpuStr = cpuPercent > 0 ? String(format: "%.0f %%", cpuPercent) : "--"
 
-        let mem = PlaybackSystemMonitor.memoryUsage()
-        let resident = mem.residentMB > 0 ? String(format: "%.0f MB", mem.residentMB) : "--"
-        let available = mem.availableMB > 0 ? String(format: "%.0f MB", mem.availableMB) : "--"
-        let footprint = mem.virtualMB > 0 ? String(format: "%.0f MB", mem.virtualMB) : "--"
+        let resident = sys.residentMB > 0 ? String(format: "%.0f MB", sys.residentMB) : "--"
+        let available = sys.availableMB > 0 ? String(format: "%.0f MB", sys.availableMB) : "--"
+        let footprint = sys.footprintMB > 0 ? String(format: "%.0f MB", sys.footprintMB) : "--"
         let memStr = "resident \(resident) · available \(available) · footprint \(footprint)"
 
-        let thermal = PlaybackSystemMonitor.thermalInfo()
+        let isThermalElevated = sys.isThermalElevated
         // The monitor estimates temperature from thermal state; it is not a sensor.
         let socTempStr = "--"
         let cpuClockStr = "--"
@@ -2089,7 +2383,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             appCpuPercent: cpuPercent,
             memory: memStr,
             socTemp: socTempStr,
-            isThermalElevated: thermal.isElevated,
+            isThermalElevated: isThermalElevated,
             cpuClock: cpuClockStr
         )
     }
@@ -2174,22 +2468,97 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         mpv_set_property(mpv, "volume", MPV_FORMAT_DOUBLE, &value)
     }
 
-    func setAudioProcessing(dialogue: EnhanceDialogueMode, reduceLoud: Bool) {
-        guard let mpv else { return }
+    private static var supportedFiltersCache: [String: Bool] = [:]
+    private static let supportedFiltersLock = NSLock()
+
+    static func isLavfiFilterSupported(_ filterName: String) -> Bool {
+        supportedFiltersLock.lock()
+        if let cached = supportedFiltersCache[filterName] {
+            supportedFiltersLock.unlock()
+            return cached
+        }
+        supportedFiltersLock.unlock()
+
+        typealias AvfilterGetByName = @convention(c) (UnsafePointer<CChar>) -> UnsafeRawPointer?
+        var isSupported = false
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "avfilter_get_by_name") {
+            let fn = unsafeBitCast(sym, to: AvfilterGetByName.self)
+            isSupported = filterName.withCString { fn($0) != nil }
+        }
+
+        supportedFiltersLock.lock()
+        supportedFiltersCache[filterName] = isSupported
+        supportedFiltersLock.unlock()
+        return isSupported
+    }
+
+    private func isAudioFilterSupported(_ filterName: String) -> Bool {
+        Self.isLavfiFilterSupported(filterName)
+    }
+
+    static func audioFilterString(
+        dialogue: EnhanceDialogueMode,
+        reduceLoud: Bool,
+        isFilterSupported: (String) -> Bool = isLavfiFilterSupported
+    ) -> String {
         var filters: [String] = []
+        let hasDynAudNorm = isFilterSupported("dynaudnorm")
+        let hasEqualizer = isFilterSupported("equalizer")
+        let hasVolume = isFilterSupported("volume")
+        let hasDialogueEnhance = isFilterSupported("dialoguenhance")
+            && isFilterSupported("pan")
+            && isFilterSupported("aformat")
+        let hasACompressor = isFilterSupported("acompressor")
+        let hasALimiter = isFilterSupported("alimiter")
+
         switch dialogue {
         case .off:
             break
         case .enhance:
-            filters.append("lavfi=[dynaudnorm=f=150:g=15:m=10.0]")
+            if hasDynAudNorm {
+                filters.append("lavfi=[dynaudnorm=f=150:g=15:m=10.0]")
+            } else if hasDialogueEnhance {
+                let limiterStage = hasALimiter ? ",alimiter=limit=0.891251:attack=5:release=50:level=0:latency=1" : ""
+                filters.append("lavfi=[aformat=channel_layouts=stereo,dialoguenhance=original=1:enhance=1:voice=2,pan=stereo|c0=c0+1.0*c2|c1=c1+1.0*c2\(limiterStage)]")
+            } else if hasEqualizer {
+                filters.append("equalizer=f=1500:width_type=o:width=1.5:g=6")
+            }
         case .boost:
-            filters.append("lavfi=[dynaudnorm=f=100:g=21:m=20.0],equalizer=f=1500:width_type=o:width=1.5:g=8")
+            if hasDynAudNorm {
+                let eq = hasEqualizer ? ",equalizer=f=1500:width_type=o:width=1.5:g=8" : ""
+                filters.append("lavfi=[dynaudnorm=f=100:g=21:m=20.0]\(eq)")
+            } else if hasDialogueEnhance {
+                let limiterStage = hasALimiter ? ",alimiter=limit=0.891251:attack=5:release=50:level=0:latency=1" : ""
+                filters.append("lavfi=[aformat=channel_layouts=stereo,dialoguenhance=original=1:enhance=1:voice=2,pan=stereo|c0=c0+2.0*c2|c1=c1+2.0*c2\(limiterStage)]")
+            } else if hasEqualizer {
+                let vol = hasVolume ? ",volume=volume=2dB" : ""
+                filters.append("equalizer=f=1500:width_type=o:width=1.5:g=8\(vol)")
+            }
         }
         if reduceLoud {
-            filters.append("lavfi=[acompressor=threshold=-20dB:ratio=4:attack=50:release=1000]")
+            if hasACompressor {
+                filters.append("lavfi=[acompressor=threshold=-20dB:ratio=4:attack=50:release=1000]")
+            } else if hasVolume {
+                filters.append("volume=volume=-3dB")
+            }
         }
-        let filterString = filters.joined(separator: ",")
-        mpv_set_property_string(mpv, "af", filterString)
+        return filters.joined(separator: ",")
+    }
+
+    func setAudioProcessing(dialogue: EnhanceDialogueMode, reduceLoud: Bool) {
+        guard let mpv else { return }
+        let filterString = Self.audioFilterString(dialogue: dialogue, reduceLoud: reduceLoud)
+        if !filterString.isEmpty {
+            let status = mpv_set_property_string(mpv, "af", filterString)
+            if status < 0 {
+                let fallback = reduceLoud && isAudioFilterSupported("acompressor")
+                    ? "lavfi=[acompressor=threshold=-20dB:ratio=4:attack=50:release=1000]"
+                    : ""
+                mpv_set_property_string(mpv, "af", fallback)
+            }
+        } else {
+            mpv_set_property_string(mpv, "af", "")
+        }
     }
 
     // MARK: - Track selection
@@ -2345,6 +2714,15 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     }
 
     func destroyPlayer() {
+        lastSubmittedLoadRequest = nil
+        resignedActiveAt = nil
+        wasPausedAtResign = false
+        sawMediaServicesReset = false
+        needsPostWakePlaybackVerification = false
+        didAttemptLifecycleReloadRecovery = false
+        postWakePlayVerifyWorkItem?.cancel()
+        postWakePlayVerifyWorkItem = nil
+        loadfileOpenWitness.reset()
         chapters = []
         chapterListKey = ""
         firstFrameReadiness.reset()
@@ -2424,7 +2802,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
 
         let duration = readDoubleProperty("duration")
         let position = readDoubleProperty("time-pos")
-        let cached = readDoubleProperty("demuxer-cache-time") ?? 0
+        let cacheEnd = readDoubleProperty("demuxer-cache-time")
         let speed = getDouble("speed")
         let paused = getFlag("pause")
         let eofReached = getFlag("eof-reached")
@@ -2445,6 +2823,15 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             )
 
             if !restored {
+                if !didAttemptLifecycleReloadRecovery,
+                   lastSubmittedLoadRequest != nil,
+                   let deadline = foregroundRestoreDeadline,
+                   Date() >= deadline {
+                    didAttemptLifecycleReloadRecovery = true
+                    let resume = lastVerifiedWasPlaying || !getFlag("pause")
+                    reloadLastSubmittedRequest(atMs: target, resumePlaying: resume)
+                    return
+                }
                 if !lifecycleRestoreFailed,
                    let deadline = foregroundRestoreDeadline,
                    Date() >= deadline {
@@ -2457,6 +2844,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                 return
             }
 
+            didAttemptLifecycleReloadRecovery = false
             lifecycleRestoreFailed = false
             clearLifecycleRestoreFailure()
             foregroundRestoreTargetMs = nil
@@ -2472,6 +2860,12 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             || seeking
             || bufferingCache
         isPlayerPlaying = !paused && !idle && !eofReached
+        if isPlayerPlaying && !isPlayerLoading {
+            needsPostWakePlaybackVerification = false
+            didAttemptLifecycleReloadRecovery = false
+            postWakePlayVerifyWorkItem?.cancel()
+            postWakePlayVerifyWorkItem = nil
+        }
         // Accept completion only after MPV's END_FILE event explicitly reports
         // EOF. The eof-reached property can race ahead of an END_FILE error.
         isPlayerEnded = eofReached
@@ -2481,7 +2875,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
 
         if let durationMs = milliseconds(from: duration),
            let positionMs = milliseconds(from: position) {
-            let cachedMs = milliseconds(from: cached) ?? 0
+            let cacheEndMs = milliseconds(from: cacheEnd)
             let previousPositionMs = lastVerifiedPositionMs
             let referenceDurationMs = max(durationMs, lastVerifiedDurationMs ?? 0)
             let implausibleEndJump = referenceDurationMs >= 60_000
@@ -2510,7 +2904,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             }
             self.durationMs = durationMs
             self.positionMs = max(positionMs, 0)
-            self.bufferedMs = max(positionMs + cachedMs, 0)
+            self.bufferedMs = MPVBufferedPosition.endMs(positionMs: positionMs, cacheEndMs: cacheEndMs)
         }
         currentSpeed = Float(speed > 0 ? speed : 1.0)
 
@@ -2546,7 +2940,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                     let totalElapsed = (now - watchdog.startTime) * 1000
                     let cacheMs = (watchdog.totalCacheWaitDuration + (watchdog.cacheWaitStartTime.map { now - $0 } ?? 0)) * 1000
                     let seekStateMs = (watchdog.seekingEndTime.flatMap { end in watchdog.seekingStartTime.map { (end - $0) * 1000 } }) ?? 0
-                    seekWatchdogLog("[SeekWatchdog][#\(watchdog.id)] ✅ Seek completed in \(String(format: "%.1f", totalElapsed))ms (seeking: \(String(format: "%.1f", seekStateMs))ms, cacheWait: \(String(format: "%.1f", cacheMs))ms) -> landed at \(positionMs)ms (target: \(watchdog.targetMs)ms, demuxerCached: \(cached)s)")
+                    seekWatchdogLog("[SeekWatchdog][#\(watchdog.id)] ✅ Seek completed in \(String(format: "%.1f", totalElapsed))ms (seeking: \(String(format: "%.1f", seekStateMs))ms, cacheWait: \(String(format: "%.1f", cacheMs))ms) -> landed at \(positionMs)ms (target: \(watchdog.targetMs)ms, demuxerCacheEnd: \(cacheEnd ?? 0)s)")
                     activeSeekWatchdog = nil
                 } else {
                     activeSeekWatchdog = watchdog
@@ -2631,7 +3025,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                                          channelCount: 0, fallback: "Subtitle \(subIdx + 1)")
                 subs.append(PlaybackTrackInfo(index: subIdx, id: id, type: type, title: display, lang: lang,
                                       selected: selected, externalFilename: externalFilename,
-                                      isForced: isForced))
+                                      isForced: isForced, detail: codec))
                 subIdx += 1
             }
         }
@@ -3637,7 +4031,23 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
 
                 switch eventPtr.pointee.event_id {
                 case MPV_EVENT_PROPERTY_CHANGE:
-                    DispatchQueue.main.async { self.updateState() }
+                    // Every observed change (each subtitle cue via `sub-text`,
+                    // pause, buffering, seeking) used to rebuild the whole track
+                    // list on the main thread: ~10 mpv property reads per track.
+                    // Only the track properties can change it; everything else
+                    // needs the cheap playback state (which also reads sub-text).
+                    let name = eventPtr.pointee.data.map {
+                        String(cString: UnsafePointer<mpv_event_property>(OpaquePointer($0)).pointee.name)
+                    } ?? ""
+                    let tracksChanged = name == "track-list/count" || name == "aid" || name == "sid" || name.isEmpty
+                    DispatchQueue.main.async {
+                        if tracksChanged {
+                            self.updateState()
+                        } else {
+                            self.refreshPlaybackState()
+                            self.refreshChapters()
+                        }
+                    }
                 case MPV_EVENT_START_FILE:
                     self.eventPlaylistEntryID = eventPtr.pointee.data.map {
                         UnsafePointer<mpv_event_start_file>(OpaquePointer($0)).pointee.playlist_entry_id
@@ -3650,8 +4060,9 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                     let frameToken = self.firstFrameReadiness.token
                     let entryID = self.eventPlaylistEntryID
                     DispatchQueue.main.async {
-                        guard self.mpv == mpv,
-                              self.watchPartyRemoteIntent == nil
+                        guard self.mpv == mpv else { return }
+                        self.loadfileOpenWitness.finishOpening(entryID: entryID)
+                        guard self.watchPartyRemoteIntent == nil
                                 || self.firstFrameReadiness.matches(token: frameToken, playlistEntryID: entryID) else { return }
 #if NUVIO_MPV_MEMORY_WATCHDOG && os(tvOS)
                         self.memoryWatchdog.record(event: "file_loaded")
@@ -3736,11 +4147,27 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                         self.scheduleDisplayCriteriaProbe()
                     }
                 case MPV_EVENT_END_FILE:
+                    let endFileData = eventPtr.pointee.data.map {
+                        UnsafePointer<mpv_event_end_file>(OpaquePointer($0)).pointee
+                    }
+                    if let endFileData {
+                        let redirectEntryID = endFileData.reason == MPV_END_FILE_REASON_REDIRECT
+                            && endFileData.playlist_insert_num_entries > 0
+                            ? endFileData.playlist_insert_id
+                            : nil
+                        let entryID = endFileData.playlist_entry_id
+                        DispatchQueue.main.async {
+                            guard self.mpv == mpv else { return }
+                            self.loadfileOpenWitness.finishOpening(
+                                entryID: entryID,
+                                redirectTo: redirectEntryID
+                            )
+                        }
+                    }
                     DispatchQueue.main.async {
                         self.subtitleTranslationState.cancelPendingTranslations()
                     }
-                    if let data = eventPtr.pointee.data {
-                        let endFile = UnsafePointer<mpv_event_end_file>(OpaquePointer(data)).pointee
+                    if let endFile = endFileData {
                         if endFile.reason == MPV_END_FILE_REASON_EOF {
                             self.setCleanEndState(true)
 #if NUVIO_MPV_MEMORY_WATCHDOG && os(tvOS)
@@ -3853,6 +4280,9 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
                   self.loadGeneration == pending.loadGeneration else { return }
             if let message {
                 self.appendPlaybackLog(prefix: pending.command, level: "error", text: message)
+                if pending.command == "sub-add" {
+                    self.onExternalSubtitleLoadFailed?(pending.url)
+                }
             } else {
                 self.completeTrackCommand(pending)
             }
@@ -3918,12 +4348,14 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         pendingTrackCommandsLock.unlock()
     }
 
-    private func command(_ command: String, args: [String?] = [], checkForErrors: Bool = true) {
-        guard mpv != nil else { return }
+    @discardableResult
+    private func command(_ command: String, args: [String?] = [], checkForErrors: Bool = true) -> CInt? {
+        guard let mpv else { return nil }
         var cargs = makeCArgs(command, args).map { $0.flatMap { UnsafePointer<CChar>(strdup($0)) } }
         defer { for ptr in cargs where ptr != nil { free(UnsafeMutablePointer(mutating: ptr!)) } }
         let ret = mpv_command(mpv, &cargs)
         if checkForErrors { checkError(ret) }
+        return ret
     }
 
     private func makeCArgs(_ command: String, _ args: [String?]) -> [String?] {
@@ -4006,6 +4438,9 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
               seconds <= Double(Int64.max) / 1000 else { return nil }
         return Int64(seconds * 1000)
     }
+
+    /// Test-only read of mpv's selected video track.
+    var videoTrackSelectionForTesting: String? { getString("vid") }
 
     private func getString(_ name: String) -> String? {
         guard mpv != nil else { return nil }

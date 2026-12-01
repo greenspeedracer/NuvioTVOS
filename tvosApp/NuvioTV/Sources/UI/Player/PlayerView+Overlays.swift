@@ -95,7 +95,7 @@ extension PlayerView {
                 showSources: onRequestSources != nil || (diagnostic.isHostingIssue && (viewModel.availableSources.count > 1 || fetchPlaybackSources != nil)),
                 onSources: {
                     if let onRequestSources {
-                        onRequestSources()
+                        onRequestSources(viewModel.currentEpisodeVideo)
                     } else {
                         viewModel.openSidePanel(.sources)
                     }
@@ -198,7 +198,7 @@ struct PlaybackErrorOverlayView: View {
 
             if let supportReport {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("SUPPORT DETAILS")
+                    Text(L10n.string("player_support_details_header", fallback: "SUPPORT DETAILS"))
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(Color.white.opacity(0.65))
 
@@ -423,15 +423,27 @@ private struct ContentWarningsOverlayView: View {
 
     @ViewBuilder
     var debugOverlayLayer: some View {
-        if viewModel.isPlaybackDebugHUDVisible,
-           viewModel.currentErrorDiagnostic?.httpStatusCode != 403,
-           let info = viewModel.playbackDebugInfo {
+        PlaybackDebugHUDContainer(
+            store: viewModel.debugHUDStore,
+            isSuppressed: viewModel.currentErrorDiagnostic?.httpStatusCode == 403
+        )
+        .zIndex(1)
+    }
+}
+
+private struct PlaybackDebugHUDContainer: View {
+    @ObservedObject var store: PlaybackDebugHUDStore
+    let isSuppressed: Bool
+
+    var body: some View {
+        if store.isVisible,
+           !isSuppressed,
+           let info = store.info {
             PlaybackDebugHUDView(
                 info: info,
-                reason: viewModel.playbackDebugReason
+                reason: store.reason
             )
-            .transition(.opacity.combined(with: .move(edge: .trailing)))
-            .zIndex(1)
+            .transition(.opacity)
         }
     }
 }

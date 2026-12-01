@@ -42,9 +42,12 @@ struct DiscoverSection: View {
     @State private var overlayRestoreGeneration = 0
     @State private var scrollToTopGeneration = 0
     @State private var filterResultHandoffGeneration = 0
+    /// The items without unreleased titles, worked out once per list.
+    @State private var itemsMemo = ReleasedTitlesMemo()
     @Environment(\.isEnabled) private var isEnabled
     @Binding private var parentTransitionActive: Bool
     @AppStorage(SettingsKey.hideUnreleased) private var hideUnreleased = false
+    @Environment(\.cardAppearance) private var cardAppearance
 
     init(
         onContentClick: @escaping (String, String) -> Void,
@@ -270,8 +273,8 @@ struct DiscoverSection: View {
     // MARK: - Content
 
     private var visibleItems: [NuvioMeta] {
-        guard hideUnreleased else { return viewModel.items }
-        return viewModel.items.filter { !ContentReleasePolicy.isUnreleased($0) }
+        itemsMemo.update(viewModel.items, revision: viewModel.itemsRevision, hideUnreleased: hideUnreleased)
+        return itemsMemo.titles
     }
 
     @ViewBuilder
@@ -316,7 +319,7 @@ struct DiscoverSection: View {
                             onLongPress: onLongPress.map { cb in { cb(item) } },
                             onMove: { direction in
                                 if isBesideKeyboard {
-                                    let colCount = columnCount ?? 5
+                                    let colCount = effectiveColumnCount ?? 5
                                     if index % colCount == 0, direction == .left {
                                         focusedCardID = nil
                                         onFocusExit?()
@@ -329,6 +332,17 @@ struct DiscoverSection: View {
                             lastFocusedCardID = item.id
                             onContentClick(item.id, item.type)
                         }
+                        // Kept as it was while it shows the same: every move in the grid redraws
+                        // Discover, which rebuilt every card on screen. The lock for putting
+                        // focus back stays outside it.
+                        .cardSnapshot(GridCardSnapshotKey(
+                            meta: item,
+                            index: index,
+                            columns: effectiveColumnCount ?? 0,
+                            mode: isBesideKeyboard ? 1 : 0,
+                            retainsFocusAppearance: overlayRestoreCardID == item.id,
+                            width: posterWidth
+                        ))
                         .disabled(overlayRestoreCardID != nil && overlayRestoreCardID != item.id)
                         .onAppear { viewModel.loadMoreIfNeeded(currentItem: item) }
                     }
@@ -367,12 +381,25 @@ struct DiscoverSection: View {
         return visibleItems.first?.id
     }
 
-    private var posterWidth: CGFloat { DiscoverGridMetrics.posterWidth }
+    private var posterWidth: CGFloat { round(DiscoverGridMetrics.posterWidth * cardAppearance.sizeScale) }
     private var posterGap: CGFloat { isBesideKeyboard || columnCount != nil ? 28 : DiscoverGridMetrics.posterGap }
 
+    /// Fixed-column layouts (full-screen Discover, or beside the keyboard) fit as many columns
+    /// as the standard content width allows at the current card size — more when cards are
+    /// small, fewer when large — so the row fills the width without overflowing. Returns nil
+    /// only for the truly adaptive layout.
+    private var effectiveColumnCount: Int? {
+        guard let base = columnCount ?? (isBesideKeyboard ? 5 : nil) else { return nil }
+        return AppCardStyle.columnsFitting(
+            standardCount: base,
+            baseWidth: DiscoverGridMetrics.posterWidth,
+            gap: posterGap,
+            scale: cardAppearance.sizeScale
+        )
+    }
+
     private var columns: [GridItem] {
-        let count = columnCount ?? (isBesideKeyboard ? 5 : nil)
-        if let count {
+        if let count = effectiveColumnCount {
             return Array(repeating: GridItem(.fixed(posterWidth), spacing: posterGap, alignment: .top), count: count)
         }
         return [GridItem(
@@ -546,7 +573,8 @@ private struct DiscoverCard: View {
                     LiquidGlassCardModifier(
                         cornerRadius: cardCornerRadius,
                         isFocused: showsFocusedAppearance,
-                        isEnabled: liquidGlassCards
+                        isEnabled: liquidGlassCards,
+                        coveredByArtwork: true
                     )
                 )
                 .overlay(alignment: .topTrailing) {
@@ -555,14 +583,13 @@ private struct DiscoverCard: View {
                 .overlay(
                     shape.stroke(showsFocusedAppearance ? focusBorderColor : .clear, lineWidth: focusHighlighter ? AppFocusOutline.emphasizedWidth : AppFocusOutline.width)
                 )
-                .shadow(color: .black.opacity(showsFocusedAppearance ? 0.5 : 0.2), radius: showsFocusedAppearance ? 16 : 6)
+                .shadow(color: .black.opacity(showsFocusedAppearance ? 0.5 : 0), radius: showsFocusedAppearance ? 16 : 0)
 
                 if posterLabels {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(meta.name)
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundColor(showsFocusedAppearance ? .white : .white.opacity(0.78))
-                            .lineLimit(1)
+                        MarqueeText(meta.name, size: 20, weight: .semibold,
+                                    color: showsFocusedAppearance ? .white : .white.opacity(0.78),
+                                    isActive: showsFocusedAppearance)
                         if let year = meta.year {
                             Text(String(year))
                                 .font(.system(size: 16, weight: .medium))
@@ -584,7 +611,14 @@ private struct DiscoverCard: View {
             onOpenDetails: action
         )
         .onChange(of: focused) { _, isFocused in onFocusChange?(isFocused) }
-        .animation(smoothFocus ? .spring(response: 0.28, dampingFraction: 0.75) : nil, value: showsFocusedAppearance)
+        .animation(
+            smoothFocus
+                ? (AppleTVCapability.current.supportsLiquidGlass
+                    ? .spring(response: 0.28, dampingFraction: 0.75)
+                    : .easeOut(duration: 0.14))
+                : nil,
+            value: showsFocusedAppearance
+        )
     }
 
     private var focusBorderColor: Color {

@@ -885,14 +885,17 @@ final class SeekPreviewLane {
     private var recentDecodeSeconds: [Double] = []
     private(set) var lastDecision: SeekPreviewNetworkPolicy.Decision = .busy
     private(set) var isShutDown = false
+    var isDecodeDisabled: Bool { decodeDisabledReason != nil || transport.trippedReason != nil }
 
     init(originURL: URL, headers: [String: String], diskKey: String,
-         admission: @escaping Admission, localFrame: @escaping LocalFrame) {
+         admission: @escaping Admission, localFrame: @escaping LocalFrame,
+         configuration: URLSessionConfiguration? = nil) {
         self.originURL = originURL
         self.diskKey = diskKey
         self.admission = admission
         self.localFrame = localFrame
-        let transport = SeekPreviewRangeTransport(originURL: originURL, headers: headers)
+        let transport = SeekPreviewRangeTransport(originURL: originURL, headers: headers,
+                                                  configuration: configuration)
         self.transport = transport
         self.reader = SeekPreviewRangeReader(
             transport: transport,
@@ -1026,9 +1029,10 @@ final class SeekPreviewLane {
 
     private func ensureExtractor() -> FrameExtractor {
         if let extractor { return extractor }
-        // Software decode: a still never takes a VideoToolbox session from playback, and a Dolby
-        // Vision profile 5 keyframe gets the same reshaping as every other still.
-        let created = FrameExtractor(reader: reader, formatHint: nil, allowsHardwareDecode: false)
+        // Allow VideoToolbox so 4K HEVC stills (refused in software by FrameDecodeContext) can
+        // decode; FrameDecodeContext.stillUsesHardware still keeps no-base-layer Dolby Vision on
+        // software and falls back to software when VideoToolbox declines a codec.
+        let created = FrameExtractor(reader: reader, formatHint: nil, allowsHardwareDecode: true)
         extractor = created
         return created
     }
@@ -1050,6 +1054,7 @@ final class SeekPreviewLane {
         let started = Date()
         let task = Task { @MainActor [weak self] () -> CGImage? in
             let image = await extractor.thumbnail(at: center, maxWidth: Self.width)
+            let isDecodeUnsupported = image == nil ? await extractor.isDecodeUnsupported : false
             // The cell's keyframe: at or before its center, how far is not known here.
             SeekPreviewOriginTags.shared.tag(image, "lane-net", seconds: center)
             guard let self else { return image }
@@ -1068,7 +1073,12 @@ final class SeekPreviewLane {
             } else {
                 // A retired decode gets its budget back; a real failure counts toward stopping.
                 self.networkDecodes = max(0, self.networkDecodes - 1)
-                if countsFailures, !superseded, self.lastDecision == .allowed, self.transport.trippedReason == nil {
+                if isDecodeUnsupported {
+                    self.decodeDisabledReason = "unsupported codec"
+                    self.backgroundQueue.removeAll()
+                    self.backgroundTask?.cancel()
+                    self.backgroundTask = nil
+                } else if countsFailures, !superseded, self.lastDecision == .allowed, self.transport.trippedReason == nil {
                     self.consecutiveDecodeFailures += 1
                     if self.consecutiveDecodeFailures >= Self.consecutiveDecodeFailureLimit {
                         self.decodeDisabledReason = "decode failed"

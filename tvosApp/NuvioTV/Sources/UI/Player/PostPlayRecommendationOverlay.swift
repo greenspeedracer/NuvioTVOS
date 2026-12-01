@@ -21,12 +21,12 @@ struct PostPlayRecommendationOverlay: View {
     let onNextRecommendation: () -> Void
     let onBack: () -> Void
 
-    @State private var trailerPlayer = AVPlayer()
+    @StateObject private var trailerPlayerHolder = TrailerPlayerHolder()
     @State private var trailerLoadTask: Task<Void, Never>?
     @State private var trailerPlaybackGeneration: UInt64 = 0
     @State private var isTrailerReady = false
     @State private var showSynopsisModal = false
-    @AppStorage(SettingsKey.trailerPreviewSound) private var trailerPreviewSound = false
+    @AppStorage(SettingsKey.trailerSound) private var trailerSound = false
 
     var body: some View {
         guard let recommendation = state.recommendation else {
@@ -56,6 +56,11 @@ struct PostPlayRecommendationOverlay: View {
             .ignoresSafeArea()
             .onExitCommand {
                 onBack()
+            }
+            .onChange(of: trailerSound) { _, soundEnabled in
+                if let player = trailerPlayerHolder.player {
+                    applyTrailerSound(soundEnabled, to: player)
+                }
             }
             .sheet(isPresented: $showSynopsisModal) {
                 if let desc = recommendation.description, !desc.isEmpty {
@@ -93,7 +98,8 @@ struct PostPlayRecommendationOverlay: View {
                 NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime).receive(on: RunLoop.main)
             ) { notification in
                 guard let item = notification.object as? AVPlayerItem,
-                      item == trailerPlayer.currentItem else {
+                      let player = trailerPlayerHolder.player,
+                      item == player.currentItem else {
                     return
                 }
                 onStopTrailer()
@@ -126,8 +132,13 @@ struct PostPlayRecommendationOverlay: View {
                 .id("backdrop-\(recommendation.id)")
             }
 
-            if state.isTrailerPlaying {
-                TrailerPlayerSurface(player: trailerPlayer) {
+            if state.isTrailerPlaying, let player = trailerPlayerHolder.player {
+                TrailerPlayerSurface(
+                    player: player,
+                    onLayerAvailable: { layer in
+                        trailerPlayerHolder.attachedLayer = layer
+                    }
+                ) {
                     isTrailerReady = true
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -510,8 +521,7 @@ struct PostPlayRecommendationOverlay: View {
         trailerPlaybackGeneration &+= 1
         trailerLoadTask?.cancel()
         trailerLoadTask = nil
-        trailerPlayer.pause()
-        trailerPlayer.replaceCurrentItem(with: nil)
+        trailerPlayerHolder.detachAndReleasePlayer()
         isTrailerReady = false
     }
 
@@ -524,10 +534,18 @@ struct PostPlayRecommendationOverlay: View {
 
     private func playTrailerItem(_ item: AVPlayerItem) {
         item.preferredForwardBufferDuration = 2.0
-        trailerPlayer.replaceCurrentItem(with: item)
-        trailerPlayer.isMuted = !trailerPreviewSound
-        trailerPlayer.volume = trailerPreviewSound ? 1.0 : 0.0
-        trailerPlayer.play()
+        if trailerPlayerHolder.player?.currentItem != nil {
+            trailerPlayerHolder.detachAndReleasePlayer()
+        }
+        let player = trailerPlayerHolder.ensurePlayer()
+        player.replaceCurrentItem(with: item)
+        applyTrailerSound(trailerSound, to: player)
+        player.play()
+    }
+
+    private func applyTrailerSound(_ soundEnabled: Bool, to player: AVPlayer) {
+        player.isMuted = !soundEnabled
+        player.volume = soundEnabled ? 1.0 : 0.0
     }
 }
 

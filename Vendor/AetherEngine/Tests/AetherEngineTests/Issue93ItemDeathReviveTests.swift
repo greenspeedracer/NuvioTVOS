@@ -83,19 +83,34 @@ struct Issue93ItemDeathReviveTests {
     @Test("loopback path counts an end failure after playback was established")
     func countsLoopbackDeath() {
         #expect(NativeAVPlayerHost.shouldCountEndFailureForRevive(
-            surfaceEndFailures: false, hasEverPlayed: true))
+            surfaceEndFailures: false, hasEverPlayed: true, hasPresentedFrame: true))
+    }
+
+    @Test("AE#1043: a death after the first frame but before the first .playing is counted")
+    func countsDeathBetweenFirstFrameAndFirstPlaying() {
+        #expect(NativeAVPlayerHost.shouldCountEndFailureForRevive(
+            surfaceEndFailures: false, hasEverPlayed: false, hasPresentedFrame: true))
     }
 
     @Test("lean remote-live path keeps its own deferred-failure contract")
     func leanLivePathDoesNotDoubleHandle() {
         #expect(!NativeAVPlayerHost.shouldCountEndFailureForRevive(
-            surfaceEndFailures: true, hasEverPlayed: true))
+            surfaceEndFailures: true, hasEverPlayed: true, hasPresentedFrame: true))
+        #expect(!NativeAVPlayerHost.shouldCountEndFailureForRevive(
+            surfaceEndFailures: true, hasEverPlayed: false, hasPresentedFrame: true))
     }
 
     @Test("startup death before the first frame stays with the startup watchdogs")
     func startupDeathNotCounted() {
         #expect(!NativeAVPlayerHost.shouldCountEndFailureForRevive(
-            surfaceEndFailures: false, hasEverPlayed: false))
+            surfaceEndFailures: false, hasEverPlayed: false, hasPresentedFrame: false))
+    }
+
+    @Test("in-place recovery swap death before the first frame still counts toward revive")
+    func inPlaceSwapDeathIsCounted() {
+        #expect(NativeAVPlayerHost.shouldCountEndFailureForRevive(
+            surfaceEndFailures: false, hasEverPlayed: false, hasPresentedFrame: false,
+            isInPlaceSwap: true))
     }
 }
 
@@ -160,6 +175,53 @@ struct ItemDeathRecoveryTransportTests {
         let body = String(text[fn.lowerBound..<end.upperBound])
         #expect(body.contains("if host.transportIntentIsPlaying { host.play() }"))
         #expect(!body.contains("\n        host.play()\n"))
+    }
+
+    @Test("Held inactive recovery, media reset, or failed item signals foreground session recovery")
+    func inactiveRecoverySignalsForegroundSessionRecovery() throws {
+        let engine = try AetherEngine()
+        #expect(!engine.needsForegroundSessionRecovery)
+
+        #expect(AetherEngine.shouldRecoverSessionOnForeground(
+            needsForegroundVideoRestore: false,
+            pendingInactiveRecovery: true,
+            hasLoadedSession: false,
+            mediaServicesResetPending: false,
+            isErrorState: false,
+            nativeItemFailed: false
+        ))
+        #expect(AetherEngine.shouldRecoverSessionOnForeground(
+            needsForegroundVideoRestore: false,
+            pendingInactiveRecovery: false,
+            hasLoadedSession: true,
+            mediaServicesResetPending: true,
+            isErrorState: false,
+            nativeItemFailed: false
+        ))
+        #expect(AetherEngine.shouldRecoverSessionOnForeground(
+            needsForegroundVideoRestore: false,
+            pendingInactiveRecovery: false,
+            hasLoadedSession: true,
+            mediaServicesResetPending: false,
+            isErrorState: true,
+            nativeItemFailed: false
+        ))
+        #expect(AetherEngine.shouldRecoverSessionOnForeground(
+            needsForegroundVideoRestore: false,
+            pendingInactiveRecovery: false,
+            hasLoadedSession: true,
+            mediaServicesResetPending: false,
+            isErrorState: false,
+            nativeItemFailed: true
+        ))
+        #expect(!AetherEngine.shouldRecoverSessionOnForeground(
+            needsForegroundVideoRestore: false,
+            pendingInactiveRecovery: false,
+            hasLoadedSession: false,
+            mediaServicesResetPending: true,
+            isErrorState: true,
+            nativeItemFailed: true
+        ))
     }
 }
 

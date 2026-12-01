@@ -3,7 +3,7 @@ import UIKit
 
 /// Same poster geometry as the See All catalog and Grid Home. Seven columns fit
 /// only because of `pageInset` — the old 80pt inset left room for six.
-private enum SearchGridMetrics {
+private enum SearchGridMetrics: ScalablePosterMetrics {
     static let posterWidth: CGFloat = 210
     static let posterHeight: CGFloat = 315
     static let posterGap: CGFloat = 28
@@ -24,6 +24,8 @@ struct SearchView: View {
     let showDiscover: Bool
     let onContentClick: (String, String) -> Void
     var onLongPress: ((NuvioMeta) -> Void)? = nil
+    @Environment(\.cardAppearance) private var cardAppearance
+    private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
 
     @FocusState private var searchBarFocused: Bool
     @FocusState private var focusedResultID: String?
@@ -297,8 +299,8 @@ struct SearchView: View {
                 ForEach(visibleResults) { item in
                     PosterGridCard(
                         meta: item,
-                        width: SearchGridMetrics.posterWidth,
-                        height: SearchGridMetrics.posterHeight,
+                        width: SearchGridMetrics.scaledWidth(cardSizeScale),
+                        height: SearchGridMetrics.scaledHeight(cardSizeScale),
                         externalFocus: $focusedResultID,
                         retainFocusAppearance: overlayRestoreResultID == item.id,
                         onLongPress: onLongPress.map { cb in { cb(item) } },
@@ -314,6 +316,7 @@ struct SearchView: View {
             }
             .padding(.top, 16)
             .padding(.horizontal, SearchGridMetrics.gridContentInset)
+            .background(TVTopBarScrollAnchor())
         }
         .focusSection()
         .defaultFocusIfAvailable($focusedResultID, defaultResultFocusID)
@@ -331,8 +334,9 @@ struct SearchView: View {
     }
 
     private var gridColumns: [GridItem] {
-        [GridItem(
-            .adaptive(minimum: SearchGridMetrics.posterWidth, maximum: SearchGridMetrics.posterWidth),
+        let width = SearchGridMetrics.scaledWidth(cardSizeScale)
+        return [GridItem(
+            .adaptive(minimum: width, maximum: width),
             spacing: SearchGridMetrics.posterGap,
             alignment: .top
         )]
@@ -448,7 +452,11 @@ struct HiddenSearchTextField: UIViewRepresentable {
                 uiView.becomeFirstResponder()
             }
         } else if !isEditing && uiView.isFirstResponder {
-            uiView.resignFirstResponder()
+            DispatchQueue.main.async {
+                if uiView.isFirstResponder {
+                    uiView.resignFirstResponder()
+                }
+            }
         }
     }
 
@@ -541,7 +549,7 @@ struct GlassCapsule: ViewModifier {
 
     @ViewBuilder
     private func glassed(_ content: Content) -> some View {
-        if #available(tvOS 26.0, *) {
+        if #available(tvOS 26.0, *), AppleTVCapability.current.supportsLiquidGlass {
             content.glassEffect(.regular, in: Capsule())
         } else {
             content.background(.ultraThinMaterial, in: Capsule())
@@ -569,7 +577,7 @@ struct GlassSearchBar: ViewModifier {
 
     @ViewBuilder
     private func glassed(_ content: Content) -> some View {
-        if #available(tvOS 26.0, *) {
+        if #available(tvOS 26.0, *), AppleTVCapability.current.supportsLiquidGlass {
             content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         } else {
             content.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -584,7 +592,7 @@ struct GlassChipBackground: ViewModifier {
     func body(content: Content) -> some View {
         if filled {
             content.background(Color.white, in: Capsule())
-        } else if #available(tvOS 26.0, *) {
+        } else if #available(tvOS 26.0, *), AppleTVCapability.current.supportsLiquidGlass {
             content.glassEffect(.regular, in: Capsule())
         } else {
             content.background(.ultraThinMaterial, in: Capsule())

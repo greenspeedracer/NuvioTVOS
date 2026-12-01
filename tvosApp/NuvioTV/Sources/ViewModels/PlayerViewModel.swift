@@ -18,6 +18,8 @@ protocol ScrubThumbnailProviding: AnyObject {
     func pendingScrubThumbnailDelay() -> TimeInterval?
     /// A chapter's still for the Chapters panel, without retiring a seek preview request.
     func chapterThumbnail(atSeconds seconds: Double, duration: Double) async -> CGImage?
+    /// True once still extraction permanently failed for the current stream (e.g. 4K HEVC).
+    var chapterThumbnailsUnavailableForCurrentSource: Bool { get }
 }
 
 extension ScrubThumbnailProviding {
@@ -29,6 +31,7 @@ extension ScrubThumbnailProviding {
         if let cached = await cachedScrubThumbnail(atSeconds: seconds, duration: duration) { return cached }
         return await scrubThumbnail(atSeconds: seconds, maxWidth: 320, precise: false)
     }
+    var chapterThumbnailsUnavailableForCurrentSource: Bool { false }
 }
 
 struct LiveStreamFailoverPolicy {
@@ -124,15 +127,15 @@ enum WatchPartyRoomCreationError: Error {
     var message: String {
         switch self {
         case .unsupportedMedia:
-            return "Live streams, trailers, and previews can't host a Watch Party."
+            return L10n.string("party_error_unsupported_media", fallback: "Live streams, trailers, and previews can't host a Watch Party.")
         case .invalidEpisode:
-            return "Watch Party couldn't identify this episode. Start a numbered episode and try again."
+            return L10n.string("party_error_invalid_episode", fallback: "Watch Party couldn't identify this episode. Start a numbered episode and try again.")
         case .transitionInProgress:
-            return "Wait for the source or episode change to finish before creating a room."
+            return L10n.string("party_error_transition_in_progress", fallback: "Wait for the source or episode change to finish before creating a room.")
         case .playbackNotReady:
-            return "Playback needs to be ready before creating a room."
+            return L10n.string("party_error_playback_not_ready", fallback: "Playback needs to be ready before creating a room.")
         case .stalePlayback:
-            return "Playback changed while the room was being created."
+            return L10n.string("party_error_stale_playback", fallback: "Playback changed while the room was being created.")
         }
     }
 }
@@ -152,9 +155,35 @@ final class PlaybackClock: ObservableObject {
     @Published var position: Double = 0
     @Published var duration: Double = 0
     @Published var buffered: Double = 0
+    /// Live-stream DVR / buffer telemetry, kept separate from finite VOD duration/position
+    /// so resume, Trakt, and Continue Watching invariants remain untouched.
+    @Published var livePosition: Double = 0
+    @Published var liveDuration: Double = 0
+    @Published var liveBuffered: Double = 0
     /// Live scrub position while the Infuse scrub HUD is up.
     @Published var scrubTarget: Double?
     @Published var wheelAngle: Double = 0
+}
+
+/// Isolated debug HUD state so periodic telemetry refreshes only re-render the
+/// debug overlay itself rather than invalidating the full PlayerView tree.
+@MainActor
+final class PlaybackDebugHUDStore: ObservableObject {
+    @Published var info: PlaybackDebugInfo?
+    @Published var reason: String = ""
+    @Published var isVisible: Bool = false
+
+    func update(info: PlaybackDebugInfo?, reason: String, isVisible: Bool) {
+        if self.info != info {
+            self.info = info
+        }
+        if self.reason != reason {
+            self.reason = reason
+        }
+        if self.isVisible != isVisible {
+            self.isVisible = isVisible
+        }
+    }
 }
 
 struct PlayerToastItem: Equatable, Sendable, ExpressibleByStringLiteral {
@@ -201,6 +230,7 @@ class PlayerViewModel: ObservableObject {
             if status == .playing {
                 tryPresentContentWarningsIfReady()
             }
+            if status != oldValue { reportTrackingAddonState() }
             if case .error = status, oldValue != status {
                 PlaybackTimelineRecorder.record(.playbackError, engine: activeEngineKind)
             }
@@ -223,6 +253,32 @@ class PlayerViewModel: ObservableObject {
         }
     }
     private var scenePauseIntentPending = false
+    private let trackingAddonReporter = TrackingAddonPlaybackReporter()
+
+    /// The item Stremio tracking add-ons receive events for: the episode's video
+    /// id for series (e.g. `tt0898266:9:17`), the meta id for movies.
+    private var trackingAddonItem: TrackingAddonPlaybackReporter.Item? {
+        guard isTrackablePlayback, !isLiveStream, let activeMeta else { return nil }
+        let videoId = activeMeta.isSeries ? (currentEpisodeVideo?.id ?? activeMeta.id) : activeMeta.id
+        return TrackingAddonPlaybackReporter.Item(type: activeMeta.type, videoId: videoId)
+    }
+
+    /// Stremio tracking add-ons get `start` while playing and `pause` while paused;
+    /// `stop` goes out when the player closes, the video changes or it ends.
+    private func reportTrackingAddonState() {
+        let action: TrackingAddonService.PlayerAction
+        switch status {
+        case .playing: action = .start
+        case .paused: action = .pause
+        case .ended: action = .stop
+        default: return
+        }
+        let duration = time.duration > 0 ? time.duration : clock.duration
+        let plexState: PlexPlaybackSync.PlayerState = action == .start ? .playing : (action == .pause ? .paused : .stopped)
+        PlexPlaybackSync.shared.report(plexState, url: activeStreamURL, currentTime: time.current, duration: duration)
+        guard let item = trackingAddonItem else { return }
+        trackingAddonReporter.report(action, item: item, currentTime: time.current, duration: duration)
+    }
     private var scenePauseAlreadyNotified = false
     private var lastPlaybackIssueReportUptime = -Double.infinity
     var time: PlayerTime = PlayerTime()
@@ -286,6 +342,8 @@ class PlayerViewModel: ObservableObject {
     @Published var isTimelineFocused: Bool = false
     /// Infuse-style scrub mode (touchpad drag / D-pad jump / wheel fine-tune).
     @Published private(set) var isScrubbing = false
+    /// Cooldown timestamp to prevent duplicate / cascading exit commands from multiple views in the same gesture.
+    var lastRemoteBackHandledAt: CFTimeInterval = 0
     /// Cache-backed Aether still for the current scrub target. Nil means the
     /// time-only HUD remains visible while a still is unavailable.
     @Published private(set) var scrubThumbnail: CGImage?
@@ -307,6 +365,10 @@ class PlayerViewModel: ObservableObject {
     /// Live channels use a sliding timeline rather than a finite media duration.
     /// Expose that distinction so transport chrome can avoid a misleading scrubber.
     @Published private(set) var isLiveStream = false
+    /// Live EPG programme schedule supplied for IPTV channels (empty for addon Live TV / Stalker).
+    @Published private(set) var liveProgrammes: [IPTVProgramme] = []
+    /// Wall-clock start of the active live viewing session, used for elapsed live-edge display.
+    @Published private(set) var liveStreamStartedAt: Date? = nil
     @Published private(set) var contentWarnings: [PlayerContentWarning] = []
     @Published private(set) var showContentWarnings = false
     /// Every external subtitle the stream offered (all languages), browsable in
@@ -428,7 +490,7 @@ class PlayerViewModel: ObservableObject {
 
     /// Ordered episode list for the current series (empty for movies/trailers).
     private var seriesEpisodes: [NuvioVideo] = []
-    private var currentEpisodeVideo: NuvioVideo?
+    private(set) var currentEpisodeVideo: NuvioVideo?
     /// Resolves a next episode into a ready-to-play stream, provided by the app
     /// layer (reuses the details screen's add-on fetch + smart selection).
     private var resolveNextStream: ((NuvioVideo, UUID?) async -> PreparedNextStream?)?
@@ -441,7 +503,13 @@ class PlayerViewModel: ObservableObject {
 
     // MARK: - Post-Play Recommendations
     @Published var postPlayState = PostPlayRecommendationUiState()
-    let postPlayController = PostPlayRecommendationController()
+    let postPlayController: PostPlayRecommendationController
+    private var pausedForPostPlayTrailer = false
+
+    /// Whether another episode can play after this one: it exists and has aired.
+    var hasPlayableNextEpisode: Bool {
+        nextEpisode.map { EpisodeReleasePolicy.hasAired($0.released, in: seriesEpisodes) } ?? false
+    }
 
     var isNextEpisodeMetadataResolved: Bool {
         guard let meta = activeMeta, meta.isSeries, !isStandalonePlaybackSession else { return true }
@@ -490,12 +558,19 @@ class PlayerViewModel: ObservableObject {
     }
     /// Short on-screen note after engine selection (native DV vs HDR fallback).
     @Published private(set) var hdrModeToast: String?
-    @Published private(set) var playbackDebugInfo: PlaybackDebugInfo?
-    @Published private(set) var playbackDebugReason = ""
-    @Published private(set) var isPlaybackDebugHUDVisible = false
+    /// Isolated store observed only by the debug HUD container so telemetry updates
+    /// never trigger full PlayerView re-renders.
+    let debugHUDStore = PlaybackDebugHUDStore()
+    var playbackDebugInfo: PlaybackDebugInfo? { debugHUDStore.info }
+    var playbackDebugReason: String { debugHUDStore.reason }
+    var isPlaybackDebugHUDVisible: Bool { debugHUDStore.isVisible }
     @Published private(set) var isPlaybackDebugEnabled = false
+    private var lastPlaybackDebugHUDRefreshUptime: TimeInterval = 0
+    private static let playbackDebugHUDRefreshInterval: TimeInterval = 1.0
     @Published private(set) var trailerDiagnostics: String?
     @Published private(set) var trailerQualityLabel: String?
+    private var trailerProviderKind: TrailerProviderKind?
+    private var trailerYouTubeId: String?
     @Published private(set) var hasRenderedFirstFrame = false {
         didSet {
             if hasRenderedFirstFrame && !oldValue {
@@ -549,6 +624,7 @@ class PlayerViewModel: ObservableObject {
     private var activeSourceID: String?
     private var manualSourceProfileID: String?
     private var didRememberManualSource = false
+    private var didRefreshManualSourceTimestamp = false
     private var activeHTTPHeaders: [String: String] = [:]
     private var activePlaybackOrigin: PlaybackOrigin = .main
     private(set) var activeBingeGroup: String?
@@ -572,6 +648,7 @@ class PlayerViewModel: ObservableObject {
     var pendingExternalSubtitles: [NuvioSubtitle] = []
     private var didAddExternalSubtitles = false
     var addedExternalSubtitleURLs: Set<String> = []
+    var failedExternalSubtitleURLs: Set<String> = []
     private var pendingSelectedExternalSubtitleURL: String?
     private var subtitleFetchTask: Task<Void, Never>?
     private var activeTrackSelectionKey: String?
@@ -617,8 +694,17 @@ class PlayerViewModel: ObservableObject {
     /// aligned to the chapter they line up with). The IntroDB season template
     /// keeps learning from `skipIntervals` alone.
     private var effectiveSkipIntervals: [SkipInterval] {
-        PlaybackChapters.merged(introDB: skipIntervals, chapters: chapterSkipIntervals, chapterList: chapters)
+        PlexSkipMarkers.merged(
+            plex: plexSkipIntervals,
+            others: PlaybackChapters.merged(introDB: skipIntervals, chapters: chapterSkipIntervals, chapterList: chapters)
+        )
     }
+    /// Plex's intro and credits markers for a Plex file: measured on the file,
+    /// so they take the place of the other sources' segment of the same kind.
+    private var plexSkipIntervals: [SkipInterval] = [] {
+        didSet { publishSkipSegments() }
+    }
+    private var plexSkipIntervalLoadTask: Task<Void, Never>?
     /// The same segments for the views: the opening and the ending colored on
     /// the timeline, their badges in the chapter list.
     @Published private(set) var skipSegments: [SkipInterval] = []
@@ -714,6 +800,10 @@ class PlayerViewModel: ObservableObject {
     private var scrubEngagedThisStroke = false
     private var suppressMoveUntil = Date.distantPast
     var moveSuppressed: Bool { Date() < suppressMoveUntil }
+    private var suppressTimelineDownUntil = Date.distantPast
+    var isTimelineDownSuppressed: Bool { Date() < suppressTimelineDownUntil }
+    private var suppressTransportUpUntil = Date.distantPast
+    var isTransportUpSuppressed: Bool { Date() < suppressTransportUpUntil }
     private enum TouchIntent { case undecided, scrub, consumed }
     private var touchIntent: TouchIntent = .undecided
     private var touchBeganWhileStatus: PlayerStatus?
@@ -760,7 +850,7 @@ class PlayerViewModel: ObservableObject {
     /// session so failover never loops a dead source. Nil disables recovery.
     var reloadCurrentStream: ((_ episode: NuvioVideo?, _ excludedURLs: [String]) async -> PreparedNextStream?)?
     /// Streams playable sources into the Sources panel as add-ons respond.
-    var fetchPlaybackSources: ((_ contentId: String, _ type: String) -> AsyncStream<[NuvioStream]>)?
+    var fetchPlaybackSources: ((_ contentId: String, _ type: String, _ episodeTarget: StreamEpisodeTarget?) -> AsyncStream<[NuvioStream]>)?
     /// Resolves a user-picked source into a ready stream (debrid + URL).
     var resolvePlaybackStream: ((
         _ stream: NuvioStream,
@@ -801,23 +891,35 @@ class PlayerViewModel: ObservableObject {
     /// pause metadata sheet arming behind it.
     @Published private(set) var isAwaitingStreamStart = false
     private(set) var loadWatchdogTask: Task<Void, Never>?
+    /// The position first seen for the current load, so the watchdog can require it to move. A
+    /// resume reports its start position before a frame decodes, and AetherEngine reports
+    /// "playing" while it still waits for its first segment, so neither shows the load started.
+    private var loadStartPositionSample: (generation: UInt64, anchor: Double, last: Double)?
     private var isFailingOver = false
     private var toastClearTask: Task<Void, Never>?
     private var loadWatchdogGeneration: UInt64?
-    private var loadWatchdogDiscGraceGranted = false
+    private var loadWatchdogGraceGranted = false
     /// A source that hasn't started within this long is treated as dead.
     private let loadTimeoutSeconds: UInt64 = 30
+    /// Test hook to override the watchdog window sleep duration without changing reported seconds.
+    var loadWatchdogSleepNanosecondsOverride: UInt64?
+    /// Upper bound on cumulative startup waiting while an active P2P torrent swarm makes progress.
+    var loadWatchdogMaxTorrentTimeoutSeconds: UInt64 = TorrentStartupWatchdogTracker.defaultMaxTotalTimeoutSeconds
+    /// Test hook for reading live P2P torrent stats for a stream URL (`nil` for non-torrent streams).
+    var activeTorrentWatchdogStatsProvider: ((String?) -> SwarmStats?)?
 
     init(
         sessionCoordinator suppliedCoordinator: PlaybackSessionCoordinator? = nil,
         adoptsPictureInPictureSession: Bool = true,
         scrubThumbnailProvider: (any ScrubThumbnailProviding)? = nil,
         pauseOverlayDelaySeconds: TimeInterval = 15,
-        sceneCoordinator suppliedSceneCoordinator: SceneCoordinator? = nil
+        sceneCoordinator suppliedSceneCoordinator: SceneCoordinator? = nil,
+        postPlayController suppliedPostPlayController: PostPlayRecommendationController? = nil
     ) {
         self.adoptsPictureInPictureSession = adoptsPictureInPictureSession
         suppliedScrubThumbnailProvider = scrubThumbnailProvider
         self.suppliedSceneCoordinator = suppliedSceneCoordinator
+        self.postPlayController = suppliedPostPlayController ?? PostPlayRecommendationController()
         self.pauseOverlayDelaySeconds = max(0, pauseOverlayDelaySeconds)
         // A PiP restore creates this view model after the app has already
         // dismissed the original PlayerView. Adopt the retained coordinator
@@ -926,9 +1028,18 @@ class PlayerViewModel: ObservableObject {
         }
         playerController.onPlaybackSuspended = suspend
         playerController.onFirstFrameReady = firstFrame
+        playerController.onExternalSubtitleLoadFailed = { [weak self] url in
+            self?.handleExternalSubtitleLoadFailed(url)
+        }
         aetherController?.onPlaybackSuspended = suspend
         aetherController?.onFirstFrameReady = firstFrame
+        aetherController?.onExternalSubtitleLoadFailed = { [weak self] url in
+            self?.handleExternalSubtitleLoadFailed(url)
+        }
         aetherController?.onStartupProgressChanged = { [weak self] _ in
+            self?.updateLoadingStepMessage()
+        }
+        aetherController?.onAwaitingDisplaySwitchChanged = { [weak self] _ in
             self?.updateLoadingStepMessage()
         }
         aetherController?.subtitleTranslationState.onFirstOutcome = { [weak self] outcome in
@@ -954,7 +1065,8 @@ class PlayerViewModel: ObservableObject {
                 )
                 self.rememberSessionAudio(saved)
             }
-            if let currentSubtitle = self.subtitles.first(where: { $0.isSelected }) {
+            if let currentSubtitle = self.subtitles.first(where: { $0.isSelected }),
+               (currentSubtitle.id != "off" || self.hasExplicitSubtitleSelection) {
                 let saved = Self.trackSelection(for: currentSubtitle)
                 self.rememberSessionSubtitle(saved)
             }
@@ -985,7 +1097,10 @@ class PlayerViewModel: ObservableObject {
             }
             if self.isPlaybackDebugEnabled == true {
                 self.playbackDebugHUDBackend = nil
-                self.isPlaybackDebugHUDVisible = true
+                self.lastPlaybackDebugHUDRefreshUptime = 0
+                if !self.debugHUDStore.isVisible {
+                    self.debugHUDStore.isVisible = true
+                }
             }
 
             self.didApplySavedAudioSelection = false
@@ -993,6 +1108,7 @@ class PlayerViewModel: ObservableObject {
             self.didApplyAudioPreference = false
             self.didApplySubtitlePreference = false
             self.addedExternalSubtitleURLs = Set(self.sessionCoordinator.lastRequest?.externalSubtitles.map(\.url) ?? [])
+            self.failedExternalSubtitleURLs = []
             self.didAddExternalSubtitles = true
             self.audioTracks = []
             self.chapters = []
@@ -1167,11 +1283,16 @@ class PlayerViewModel: ObservableObject {
         trickplayURL: URL? = nil,
         sourceID: String? = nil,
         currentEpisode: NuvioVideo? = nil,
-        isActionPlaybackSession: Bool = false
+        isActionPlaybackSession: Bool = false,
+        liveProgrammes: [IPTVProgramme] = []
     ) {
+        // A Plex link is pointed at the server's current address, with its
+        // token as a header; any other stream is unchanged.
+        let (url, httpHeaders) = PlexPlaybackSync.shared.resolve(url: url, headers: httpHeaders)
         PlaybackTimelineRecorder.record(.playbackLoadRequested)
         let isTrailerPlayback = subtitle == PlaybackMarkers.trailerSubtitle
         self.isActionPlaybackSession = isActionPlaybackSession
+        self.liveProgrammes = liveProgrammes
         // Keep this session-level flag authoritative for tracking decisions.
         // The trailer uses the movie's metadata so checking only the current
         // subtitle can accidentally send the movie identity to Trakt.
@@ -1188,6 +1309,7 @@ class PlayerViewModel: ObservableObject {
         activeSourceID = sourceID
         manualSourceProfileID = ProfileSettings.activeProfileID
         didRememberManualSource = false
+        didRefreshManualSourceTimestamp = false
         if !hasLoaded { sessionTrackSelection = nil }
 
         // Adopt active Picture in Picture session if already playing this content
@@ -1231,7 +1353,7 @@ class PlayerViewModel: ObservableObject {
             subtitle: subtitle,
             httpHeaders: httpHeaders,
             externalSubtitles: externalSubtitles,
-            resumeFrom: resumeFrom,
+            resumeFrom: PlexPlaybackSync.shared.resumePosition(for: url, fallback: resumeFrom),
             currentEpisode: currentEpisode,
             beginsNewPlaybackCompletionSession: !hasLoaded
         )
@@ -1247,12 +1369,12 @@ class PlayerViewModel: ObservableObject {
             trailerResolveTask?.cancel()
             trailerResolveTask = Task { [weak self] in
                 var resolvedUrl = await resolver.resolve(for: meta)
-                if resolvedUrl == nil {
+                if resolvedUrl == nil, TrailerSettings.sourceMode().allowsYouTubeFallback {
                     resolvedUrl = await resolver.resolve(
                         youtubeVideoId: youtubeId,
                         title: title,
                         year: year
-                    )
+                    )?.withYouTubeMetadata(videoId: youtubeId)
                 }
 
                 guard !Task.isCancelled else { return }
@@ -1264,6 +1386,11 @@ class PlayerViewModel: ObservableObject {
                         : self.startupBenchmarkToken == startupToken
                             && PlaybackStartupTiming.isActive(token: startupToken)
                     guard stillOwnsStartup else { return }
+                    let diagToken = TrailerPlaybackDiagnostics.shared.recordResolution(
+                        meta: meta,
+                        context: "Fullscreen Player",
+                        source: resolvedUrl
+                    )
                     guard let playbackSource = resolvedUrl else {
                         self.status = .error("No playable trailer stream was found for this title.")
                         return
@@ -1272,6 +1399,9 @@ class PlayerViewModel: ObservableObject {
                     self.activeHTTPHeaders = playbackSource.requestHeaders
                     self.trailerQualityLabel = playbackSource.qualityLabel
                     self.trailerDiagnostics = playbackSource.diagnostics
+                    self.trailerProviderKind = playbackSource.providerKind
+                    self.trailerYouTubeId = playbackSource.youtubeVideoId
+                    TrailerPlaybackDiagnostics.shared.recordPlaybackReady(token: diagToken, resolution: playbackSource.qualityLabel)
                     print("[TrailerPlayback] Resolved \(playbackSource.qualityLabel ?? "stream"): \(playbackSource.diagnostics ?? "")")
                     // Trailers with optional separate audio URL require MPV.
                     guard let videoURL = URL(string: playbackSource.videoUrl) else {
@@ -1382,6 +1512,8 @@ class PlayerViewModel: ObservableObject {
             externalSubtitles: pendingExternalSubtitles,
             preferredAudioLanguages: preferredAudioLanguageCodes(),
             preferredSubtitleLanguages: preferredSubtitleLanguageCodes(),
+            preferExternalSubtitles: Self.prefersExternalSubtitles,
+            preferredSubtitleFormat: Self.preferredSubtitleFormat,
             matchContentEnabled: matchContent,
             cacheProfile: PlaybackCacheProfile.fromSettings(
                 ProfileSettings.current.string(forKey: SettingsKey.networkCache)
@@ -1438,7 +1570,7 @@ class PlayerViewModel: ObservableObject {
             if let provider {
                 await MainActor.run {
                     guard self.sessionCoordinator.loadGeneration == activeGen else { return }
-                    self.sessionCoordinator.setExternalTrickplayProvider(provider)
+                    self.installExternalTrickplayProvider(provider)
                 }
                 return
             }
@@ -1454,7 +1586,7 @@ class PlayerViewModel: ObservableObject {
             )
             guard let seekr, !Task.isCancelled,
                   self.sessionCoordinator.loadGeneration == activeGen else { return }
-            self.sessionCoordinator.setExternalTrickplayProvider(seekr)
+            self.installExternalTrickplayProvider(seekr)
         }
         // The coordinator owns initial seek and subtitle registration on both
         // backends; later progressive subtitle results still flow through the
@@ -1478,6 +1610,14 @@ class PlayerViewModel: ObservableObject {
     private func preferredSubtitleLanguageCodes() -> [String] {
         guard SubtitleLanguagePreferences.smartMatchingEnabled() else { return [] }
         return SubtitleLanguagePreferences.orderedFromDefaults()
+    }
+
+    /// Seconds of video the playing Usenet stream has read ahead past the player's buffer.
+    private static func usenetBufferedAheadSeconds(_ manager: UsenetEngineManager, playbackURL: String?) -> Double {
+        guard let playbackURL, manager.activeStreamURL?.absoluteString == playbackURL,
+              let seconds = manager.activeStats.bufferedAheadSeconds,
+              seconds.isFinite, seconds > 0 else { return 0 }
+        return seconds
     }
 
     private static func isLiveContentType(_ type: String) -> Bool {
@@ -1575,8 +1715,10 @@ class PlayerViewModel: ObservableObject {
         let isTrailerPlayback = subtitle == PlaybackMarkers.trailerSubtitle
         let isStandalonePlaybackSession = isTrailerPlayback || isActionPlaybackSession
         isTrailerPlaybackSession = isTrailerPlayback
+        pausedForPostPlayTrailer = false
         trailerEndConfirmation.reset()
         isPlaybackDebugEnabled = ProfileSettings.current.bool(forKey: SettingsKey.playbackDebug)
+        lastPlaybackDebugHUDRefreshUptime = 0
         if isPlaybackDebugEnabled {
             var info = PlaybackDebugInfo(
                 player: "Selecting player…",
@@ -1588,15 +1730,15 @@ class PlayerViewModel: ObservableObject {
                 audio: "Detecting"
             )
             enrichDebugInfoWithSource(&info)
-            playbackDebugInfo = info
-            playbackDebugReason = "Waiting for playback metadata"
-            isPlaybackDebugHUDVisible = true
+            debugHUDStore.update(
+                info: info,
+                reason: "Waiting for playback metadata",
+                isVisible: true
+            )
             playbackDebugHUDBackend = nil
             didShowPlaybackDebugHUDForStream = false
         } else {
-            playbackDebugInfo = nil
-            playbackDebugReason = ""
-            isPlaybackDebugHUDVisible = false
+            debugHUDStore.update(info: nil, reason: "", isVisible: false)
             playbackDebugHUDBackend = nil
             didShowPlaybackDebugHUDForStream = false
         }
@@ -1606,6 +1748,7 @@ class PlayerViewModel: ObservableObject {
         self.title = meta.name
         self.subtitle = subtitle
         self.isLiveStream = Self.isLiveStream(meta: meta, url: url)
+        self.liveStreamStartedAt = self.isLiveStream ? Date() : nil
         self.livePlaybackHasStarted = false
         self.liveBufferingBeganAt = nil
         self.status = .buffering
@@ -1617,6 +1760,9 @@ class PlayerViewModel: ObservableObject {
         self.clock.position = 0
         self.clock.duration = 0
         self.clock.buffered = 0
+        self.clock.livePosition = 0
+        self.clock.liveDuration = 0
+        self.clock.liveBuffered = 0
         self.diskCachedBufferedPosition = 0
         self.diskCacheConcurrencyStr = ""
         self.diskCachePollTask?.cancel()
@@ -1708,7 +1854,9 @@ class PlayerViewModel: ObservableObject {
         self.explicitSeekProgressCheckpoint = nil
         self.didStartTraktScrobble = false
         self.lastTraktProgressReport = .distantPast
-        self.expectedDurationSeconds = isStandalonePlaybackSession ? nil : Self.expectedDuration(for: meta)
+        self.expectedDurationSeconds = isStandalonePlaybackSession
+            ? nil
+            : Self.expectedDuration(for: meta, episode: resolvedEpisodeNumbers)
         self.didDetectReplacementStream = false
         self.replacementStreamHits = 0
         self.hasRenderedFirstFrame = false
@@ -1725,6 +1873,7 @@ class PlayerViewModel: ObservableObject {
         )
         self.didAddExternalSubtitles = pendingExternalSubtitles.isEmpty
         self.addedExternalSubtitleURLs = []
+        self.failedExternalSubtitleURLs = []
         self.pendingSelectedExternalSubtitleURL = nil
         self.isAISubtitleTranslationManuallyEnabled = false
         self.hasClearedDismissalsForCurrentPlaybackSession = false
@@ -1735,6 +1884,7 @@ class PlayerViewModel: ObservableObject {
         }
         self.skipIntervals = []
         self.chapterSkipIntervals = []
+        self.plexSkipIntervals = []
         self.didSeedIntroDBSeasonTemplate = false
         self.didRefreshIntroDBForKnownDuration = false
         self.activeSkipInterval = nil
@@ -1757,6 +1907,7 @@ class PlayerViewModel: ObservableObject {
         self.hasExplicitSubtitleSelection = false
         self.sceneSessionID = UUID()
         loadSkipIntervalsIfNeeded(meta: meta, isStandalonePlaybackSession: isStandalonePlaybackSession)
+        loadPlexSkipIntervals(meta: meta)
     }
 
     private var effectiveFilename: String? {
@@ -1874,10 +2025,10 @@ class PlayerViewModel: ObservableObject {
 
         if let targetURL = pendingSelectedExternalSubtitleURL ?? pendingTrackSelection?.subtitle?.externalURL,
            let matchingSub = availableExternalSubtitles.first(where: { $0.url == targetURL }),
+           !failedExternalSubtitleURLs.contains(matchingSub.url),
+           !subtitles.contains(where: { $0.externalFilename == matchingSub.url }),
            !addedExternalSubtitleURLs.contains(matchingSub.url) {
-            engine.addSubtitle(matchingSub, select: true)
-            addedExternalSubtitleURLs.insert(matchingSub.url)
-            didAddExternalSubtitles = true
+            queueExternalSubtitleForSelection(matchingSub)
         }
 
         // Manual and saved subtitle choices always win over automatic matching.
@@ -1885,13 +2036,17 @@ class PlayerViewModel: ObservableObject {
               pendingTrackSelection?.subtitle == nil,
               SubtitleLanguagePreferences.smartMatchingEnabled() else { return }
 
+        let effectiveAudio = audioTracks.first(where: { $0.isSelected }) ?? audioTracks.first
         let preferredLanguages = SubtitleLanguagePreferences.orderedFromDefaults()
         let allowForcedSubtitles = Self.allowsAutomaticForcedSubtitles
+        let preferExternal = Self.prefersExternalSubtitles
+        let preferredFormat = Self.preferredSubtitleFormat
         guard let policy = Self.automaticSubtitlePolicy(
-            selectedAudio: audioTracks.first(where: { $0.isSelected }),
+            selectedAudio: effectiveAudio,
             preferredAudioLanguage: SubtitleLanguagePreferences.preferredAudioLanguage(meta: activeMeta),
             preferredSubtitleLanguages: preferredLanguages,
-            allowForcedSubtitles: allowForcedSubtitles
+            allowForcedSubtitles: allowForcedSubtitles,
+            contentLanguage: activeMeta?.language
         ) else { return }
 
         didApplySubtitlePreference = false
@@ -1903,50 +2058,58 @@ class PlayerViewModel: ObservableObject {
 
         case .forced(let language):
             let selectedTrack = subtitles.first(where: { $0.isSelected })
-            guard !Self.shouldPreserveBackendSubtitleSelection(
+            let selectedMatchesFormat = preferredFormat == .auto
+                || (selectedTrack.map { preferredFormat.matches($0) } ?? false)
+            let shouldPreserveSelected = Self.shouldPreserveBackendSubtitleSelection(
                 selectedTrack,
                 preferredLanguages: [language],
                 allowForcedSubtitles: true,
                 requireForcedSubtitle: true
-            ) else { return }
+            ) && (!preferExternal || !(selectedTrack?.externalFilename.isEmpty ?? true)) && selectedMatchesFormat
+            guard !shouldPreserveSelected else { return }
 
             let loadedExternalURLs = Set(subtitles.map(\.externalFilename).filter { !$0.isEmpty })
             let hasPendingForcedSubtitle = pendingExternalSubtitles.contains { subtitle in
                 !loadedExternalURLs.contains(subtitle.url) &&
+                !failedExternalSubtitleURLs.contains(subtitle.url) &&
                 Self.externalSubtitle(subtitle, matches: language, forcedOnly: true)
             }
             guard !hasPendingForcedSubtitle else { return }
 
-            guard let best = availableExternalSubtitles.first(where: {
+            let forcedCandidates = availableExternalSubtitles.filter {
+                !failedExternalSubtitleURLs.contains($0.url) &&
                 Self.externalSubtitle($0, matches: language, forcedOnly: true)
-            }),
+            }
+            guard let best = (preferredFormat == .auto
+                    ? forcedCandidates.first
+                    : forcedCandidates.first(where: { preferredFormat.matches($0) }) ?? forcedCandidates.first),
             !addedExternalSubtitleURLs.contains(best.url),
             !pendingExternalSubtitles.contains(where: { $0.url == best.url }) else { return }
 
-            pendingExternalSubtitles.append(best)
-            pendingSelectedExternalSubtitleURL = best.url
             didApplySubtitlePreference = false
-            didAddExternalSubtitles = false
-            addPendingExternalSubtitlesIfNeeded()
+            queueExternalSubtitleForSelection(best)
 
         case .preferredLanguages(let preferredLanguages):
-            let hasActivePreferredSubtitle = Self.shouldPreserveBackendSubtitleSelection(
-                subtitles.first(where: { $0.isSelected }),
+            // An add-on's subtitle replaces an automatic choice of a language ranked below it
+            // (or an embedded subtitle of the same rank when Prefer External Subtitles is enabled,
+            // or a track of the same rank when a preferred format matches).
+            let loadedExternalURLs = Set(subtitles.map(\.externalFilename).filter { !$0.isEmpty })
+            guard let best = Self.betterRankedAddonSubtitle(
+                selected: subtitles.first(where: { $0.isSelected }),
+                available: availableExternalSubtitles,
+                onTheirWay: pendingExternalSubtitles.filter { !loadedExternalURLs.contains($0.url) },
                 preferredLanguages: preferredLanguages,
-                allowForcedSubtitles: false
-            )
-            let hasPendingOrAddedSubtitles = !pendingExternalSubtitles.isEmpty || !addedExternalSubtitleURLs.isEmpty
-            guard !hasActivePreferredSubtitle, !hasPendingOrAddedSubtitles else { return }
-
-            let smartMatched = Self.smartMatchedSubtitles(in: availableExternalSubtitles)
-            guard let best = smartMatched.first,
-                  !addedExternalSubtitleURLs.contains(best.url),
-                  !pendingExternalSubtitles.contains(where: { $0.url == best.url }) else { return }
-            pendingExternalSubtitles.append(best)
-            pendingSelectedExternalSubtitleURL = best.url
+                preferExternal: preferExternal,
+                preferredFormat: preferredFormat,
+                excluding: failedExternalSubtitleURLs
+            ) else { return }
+            if let track = subtitles.first(where: { $0.externalFilename == best.url }) {
+                selectSubtitle(track, persist: false)
+                return
+            }
+            guard !addedExternalSubtitleURLs.contains(best.url) else { return }
             didApplySubtitlePreference = false
-            didAddExternalSubtitles = false
-            addPendingExternalSubtitlesIfNeeded()
+            queueExternalSubtitleForSelection(best)
         }
     }
 
@@ -2188,7 +2351,7 @@ class PlayerViewModel: ObservableObject {
         nextEpisodeAutoHideDeadline = nil
         nextEpisodeAutoPlayDeadline = nil
         isAutoPlayCancelled = false
-        nextEpisode = Self.nextEpisode(after: resolvedCurrentEpisode, in: episodes)
+        nextEpisode = resolvedNextEpisode(after: resolvedCurrentEpisode, in: episodes)
 
         if let meta = activeMeta, let urlString = activeStreamURL, let url = URL(string: urlString) {
             let context = ActivePlaybackContext(
@@ -2228,7 +2391,7 @@ class PlayerViewModel: ObservableObject {
         guard watchPartyPlayerBridge != nil,
               let activeMeta, activeMeta.isSeries,
               let episode = nextEpisode,
-              EpisodeReleasePolicy.hasAired(episode.released),
+              EpisodeReleasePolicy.hasAired(episode.released, in: seriesEpisodes),
               let resolver = resolveNextStream,
               let complete = onWatchPartyIncomingMediaResolved,
               let expected = try? WatchPartyLaunchPolicy.mediaForPlayback(
@@ -2296,11 +2459,40 @@ class PlayerViewModel: ObservableObject {
     private func isIncomingWatchPartyEpisode(_ episode: NuvioVideo, matching media: WatchPartyMedia) -> Bool {
         guard let activeMeta, activeMeta.isSeries,
               nextEpisode?.id == episode.id,
-              EpisodeReleasePolicy.hasAired(episode.released),
+              EpisodeReleasePolicy.hasAired(episode.released, in: seriesEpisodes),
               let expected = try? WatchPartyLaunchPolicy.mediaForPlayback(
                 activeMeta, episode: episode, room: media
               ) else { return false }
         return expected.key == media.key
+    }
+
+    /// The following episode, or a random one while the series plays in shuffle.
+    private func resolvedNextEpisode(after current: NuvioVideo?, in episodes: [NuvioVideo]) -> NuvioVideo? {
+        if let meta = activeMeta, meta.isSeries, EpisodeShuffle.shared.isActive(seriesID: meta.id) {
+            return EpisodeShuffle.shared.next(seriesID: meta.id, after: current, episodes: episodes) { episode in
+                WatchedStore.containsEpisode(meta: meta, season: episode.season, episode: episode.episode)
+            }
+        }
+        return Self.nextEpisode(after: current, in: episodes)
+    }
+
+    var isShufflingEpisodes: Bool {
+        _ = shuffleRevision
+        guard let meta = activeMeta, meta.isSeries else { return false }
+        return EpisodeShuffle.shared.isActive(seriesID: meta.id)
+    }
+
+    /// Bumped when shuffle is turned off from the player, so the controls and
+    /// the Episodes panel redraw.
+    @Published private(set) var shuffleRevision = 0
+
+    /// Episodes panel > Turn Off Shuffle: back to playing in order, with the
+    /// following episode as Up Next again.
+    func turnOffShuffle() {
+        guard let meta = activeMeta, meta.isSeries else { return }
+        EpisodeShuffle.shared.stop(seriesID: meta.id)
+        nextEpisode = Self.nextEpisode(after: currentEpisodeVideo, in: seriesEpisodes)
+        shuffleRevision &+= 1
     }
 
     private static func nextEpisode(after current: NuvioVideo?, in episodes: [NuvioVideo]) -> NuvioVideo? {
@@ -2314,7 +2506,8 @@ class PlayerViewModel: ObservableObject {
                 EpisodeReleasePolicy.shouldSurfaceNextEpisode(
                     watchedSeason: current.season,
                     candidateSeason: episode.season,
-                    released: episode.released
+                    released: episode.released,
+                    seriesHasDatedEpisodes: EpisodeReleasePolicy.hasDatedEpisodes(in: episodes)
                 )
             }
     }
@@ -2443,10 +2636,21 @@ class PlayerViewModel: ObservableObject {
               !isAwaitingStreamStart,
               currentEpisodeVideo?.id != next.id,
               lastAdvancedEpisodeId != next.id,
-              (EpisodeReleasePolicy.hasAired(next.released) || EpisodeReleasePolicy.isAiringToday(next.released)),
+              (EpisodeReleasePolicy.hasAired(next.released, in: seriesEpisodes) || EpisodeReleasePolicy.isAiringToday(next.released)),
               let resolver = resolveNextStream else { return }
+        // The on-device P2P torrent engine plays one torrent at a time: starting the next
+        // episode's torrent ahead would stop the one playing now (a rewind then found no source
+        // and the player switched to another). While a P2P torrent plays, the next episode is
+        // resolved when it actually begins.
+        let currentStreamURL = activeStreamURL.flatMap { URL(string: $0) }
+        guard currentStreamURL == nil || TorrentEngineManager.shared.activeStreamURL != currentStreamURL else { return }
 
         guard preResolvedNextEpisodeId != next.id, preResolvedNextEpisodeTask == nil else { return }
+        // The Usenet engine plays one stream at a time: starting the next episode's Usenet
+        // stream ahead would stop the one playing now. While Usenet plays, a Usenet stream for
+        // the next episode is only got ready (NZB, file, release check, over the playing
+        // stream's connections) and started when the episode begins.
+        let preparesUsenetAhead = UsenetStreamServer.isStreamURL(currentStreamURL)
 
         let episodeId = next.id
         preResolvedNextEpisodeId = episodeId
@@ -2454,14 +2658,17 @@ class PlayerViewModel: ObservableObject {
 
         preResolvedNextEpisodeTask = Task { @MainActor [weak self] in
             guard let self else { return nil }
-            let prepared = await resolver(next, nil)
+            let prepared = preparesUsenetAhead
+                ? await UsenetPreparation.$isAhead.withValue(true) { await resolver(next, nil) }
+                : await resolver(next, nil)
             guard !Task.isCancelled,
                   self.preResolvedNextEpisodeId == episodeId,
                   self.nextEpisode?.id == episodeId else {
                 return nil
             }
             self.preResolvedNextStream = prepared
-            if let prepared {
+            // A Usenet stream got ready ahead has no local URL to warm until it starts.
+            if let prepared, UsenetStreamSpec(url: prepared.url) == nil {
                 let token = UUID()
                 self.preResolvedStreamWarmToken = token
                 let profileID = ProfileSettings.activeProfileID ?? ""
@@ -2557,6 +2764,31 @@ class PlayerViewModel: ObservableObject {
                 }
                 self.updateSkipIntervalState()
             }
+        }
+    }
+
+    private func loadPlexSkipIntervals(meta: NuvioMeta) {
+        plexSkipIntervalLoadTask?.cancel()
+        guard !isStandalonePlaybackSession else { return }
+        let streamURL = activeStreamURL
+        let isMovie = !meta.isSeries && activeEpisodeNumbers == nil
+        plexSkipIntervalLoadTask = Task { [weak self] in
+            let intervals = await PlexSkipMarkers.intervals(forStreamURL: streamURL, isMovie: isMovie)
+            guard let self, !Task.isCancelled, self.activeStreamURL == streamURL, !intervals.isEmpty else { return }
+            // Markers that land after another source's segment of the same kind
+            // was skipped or dismissed keep that choice.
+            let replaced = self.effectiveSkipIntervals
+            for interval in intervals {
+                let sameKind = replaced.filter { PlexSkipMarkers.replaces(interval, $0) }
+                if sameKind.contains(where: { self.autoSkippedIntervalIds.contains($0.id) }) {
+                    self.autoSkippedIntervalIds.insert(interval.id)
+                }
+                if sameKind.contains(where: { self.dismissedSkipIntervalIds.contains($0.id) }) {
+                    self.dismissedSkipIntervalIds.insert(interval.id)
+                }
+            }
+            self.plexSkipIntervals = intervals
+            self.updateSkipIntervalState()
         }
     }
 
@@ -2697,7 +2929,7 @@ class PlayerViewModel: ObservableObject {
                 if activeSkipInterval?.id != interval.id {
                     activeSkipInterval = interval
                 }
-                skipSegmentCountdown = nil
+                if skipSegmentCountdown != nil { skipSegmentCountdown = nil }
                 skipSegmentAutoHideDeadline = nil
                 return
             }
@@ -2787,13 +3019,15 @@ class PlayerViewModel: ObservableObject {
         nextEpisodeAutoHideDeadline = nil
     }
 
-    func advance() {
+    @discardableResult
+    func advance() -> Bool {
         guard allowsManualEpisodeSelection, !isStandalonePlaybackSession, !isAdvanceInFlight,
               let next = nextEpisode,
               currentEpisodeVideo?.id != next.id,
               lastAdvancedEpisodeId != next.id,
-              (EpisodeReleasePolicy.hasAired(next.released) || EpisodeReleasePolicy.isAiringToday(next.released)),
-              let resolver = resolveNextStream else { return }
+              (EpisodeReleasePolicy.hasAired(next.released, in: seriesEpisodes) || EpisodeReleasePolicy.isAiringToday(next.released)),
+              let resolver = resolveNextStream else { return false }
+        rememberManualSourceIfReady(refreshTimestamp: true)
         lastAdvancedEpisodeId = next.id
         advanceGeneration &+= 1
         let gen = advanceGeneration
@@ -2883,10 +3117,35 @@ class PlayerViewModel: ObservableObject {
                 self.status = .ended
                 return
             }
+            // Got ready ahead while Usenet played: start it now (its NZB, file and check are
+            // done), or resolve the episode afresh when that fails.
+            var ready = prepared
+            if let spec = UsenetStreamSpec(url: ready.url) {
+                if let localURL = try? await UsenetEngineManager.shared.startStream(spec) {
+                    ready.url = localURL
+                } else if let fresh = await resolver(next, startupToken) {
+                    ready = fresh
+                } else {
+                    usenetLog.error("usenet: the next episode's stream got ready ahead didn't start")
+                }
+                guard !Task.isCancelled, self.advanceGeneration == gen,
+                      self.pendingAdvanceResolutionGeneration == gen,
+                      UsenetStreamSpec(url: ready.url) == nil else {
+                    if self.clearPendingAdvanceResolution(generation: gen) {
+                        self.isAdvanceInFlight = false
+                        self.isAdvancingEpisode = false
+                        self.isAwaitingStreamStart = false
+                        self.lastAdvancedEpisodeId = nil
+                        self.status = .ended
+                    }
+                    self.cancelStartupBenchmark(token: startupToken)
+                    return
+                }
+            }
             guard self.clearPendingAdvanceResolution(generation: gen) else { return }
             if self.watchPartyPlayerBridge != nil {
                 guard let transition = self.onWatchPartyEpisodeResolved,
-                      await transition(next, prepared) else {
+                      await transition(next, ready) else {
                     self.cancelStartupBenchmark(token: startupToken)
                     self.isAdvanceInFlight = false
                     self.isAdvancingEpisode = false
@@ -2899,8 +3158,9 @@ class PlayerViewModel: ObservableObject {
                 }
                 return
             }
-            self.replaceStream(prepared: prepared, episode: next, resumeFrom: nil)
+            self.replaceStream(prepared: ready, episode: next, resumeFrom: nil)
         }
+        return true
     }
 
     @discardableResult
@@ -2952,12 +3212,13 @@ class PlayerViewModel: ObservableObject {
         self.activeTrickplayURL = prepared.trickplayURL
         self.activeSourceID = prepared.sourceID
         didRememberManualSource = false
+        didRefreshManualSourceTimestamp = false
         if let bg = prepared.bingeGroup, !bg.isEmpty {
             self.activeBingeGroup = bg
         }
         if let episode {
             currentEpisodeVideo = episode
-            nextEpisode = Self.nextEpisode(after: episode, in: seriesEpisodes)
+            nextEpisode = resolvedNextEpisode(after: episode, in: seriesEpisodes)
             isAutoPlayCancelled = false
             fetchExternalSubtitles(
                 contentId: episode.id,
@@ -3033,6 +3294,16 @@ class PlayerViewModel: ObservableObject {
 
     // MARK: Load timeout watchdog
 
+    private func activeTorrentWatchdogStats(for urlString: String?) -> SwarmStats? {
+        if let provider = activeTorrentWatchdogStatsProvider {
+            return provider(urlString)
+        }
+        guard TorrentEngineManager.shared.isActiveStreamURL(urlString) else {
+            return nil
+        }
+        return TorrentEngineManager.shared.activeStats
+    }
+
     private func startLoadWatchdog() {
         loadWatchdogTask?.cancel()
         loadWatchdogTask = nil
@@ -3044,42 +3315,57 @@ class PlayerViewModel: ObservableObject {
         let targetGeneration = sessionCoordinator.loadGeneration
         if loadWatchdogGeneration != targetGeneration {
             loadWatchdogGeneration = targetGeneration
-            loadWatchdogDiscGraceGranted = false
+            loadWatchdogGraceGranted = false
         }
         let timeoutSeconds = loadTimeoutSeconds
+        let sleepNanoseconds = loadWatchdogSleepNanosecondsOverride ?? (timeoutSeconds * 1_000_000_000)
+        let torrentTracker = activeTorrentWatchdogStats(for: targetURL).map {
+            TorrentStartupWatchdogTracker(
+                initialDownloadedBytes: $0.downloadedBytes,
+                maxTotalTimeoutSeconds: loadWatchdogMaxTorrentTimeoutSeconds
+            )
+        }
         loadWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
-            guard !Task.isCancelled, let self,
-                  self.sessionCoordinator.loadGeneration == targetGeneration,
-                  self.sessionCoordinator.lastLoadError == nil,
-                  !self.currentLoadStarted,
-                  !self.hasRenderedFirstFrame,
-                  !self.livePlaybackHasStarted,
-                  !self.hasProducedMidFilePosition,
-                  !self.didShutdown,
-                  !self.isFailingOver,
-                  self.activeStreamURL == targetURL
-            else { return }
+            @MainActor func isStillPending(_ vm: PlayerViewModel) -> Bool {
+                !Task.isCancelled
+                    && vm.sessionCoordinator.loadGeneration == targetGeneration
+                    && vm.sessionCoordinator.lastLoadError == nil
+                    && !vm.currentLoadStarted
+                    && !vm.hasRenderedFirstFrame
+                    && !vm.livePlaybackHasStarted
+                    && !vm.hasProducedMidFilePosition
+                    && !vm.didShutdown
+                    && !vm.isFailingOver
+                    && vm.activeStreamURL == targetURL
+            }
+
+            try? await Task.sleep(nanoseconds: sleepNanoseconds)
+            guard let self, isStillPending(self) else { return }
             var elapsedTimeout = timeoutSeconds
-            if self.sessionCoordinator.shouldGrantDiscStartupWatchdogGrace(
+
+            if var tracker = torrentTracker {
+                var keepWaiting = true
+                while keepWaiting, let torrentStats = self.activeTorrentWatchdogStats(for: targetURL) {
+                    switch tracker.evaluateWindow(windowSeconds: timeoutSeconds, stats: torrentStats) {
+                    case .waitAnotherWindow(let reason):
+                        elapsedTimeout += timeoutSeconds
+                        print("[TVTrace] ⏳ [LOAD_WATCHDOG_GRACE] P2P torrent startup is still in progress (\(reason)). Allowing an additional \(timeoutSeconds)s (\(elapsedTimeout)s total).")
+                        try? await Task.sleep(nanoseconds: sleepNanoseconds)
+                        guard isStillPending(self) else { return }
+                    case .timeOut:
+                        keepWaiting = false
+                    }
+                }
+            } else if self.sessionCoordinator.shouldGrantStartupWatchdogGrace(
                 generation: targetGeneration,
-                graceAlreadyGranted: self.loadWatchdogDiscGraceGranted
+                graceAlreadyGranted: self.loadWatchdogGraceGranted
             ) {
-                self.loadWatchdogDiscGraceGranted = true
+                self.loadWatchdogGraceGranted = true
                 elapsedTimeout += timeoutSeconds
-                print("[TVTrace] ⏳ [LOAD_WATCHDOG_GRACE] Remote disc-image hint reached Aether sourceOpened; allowing one additional \(timeoutSeconds)s startup window (\(elapsedTimeout)s total).")
-                try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
-                guard !Task.isCancelled,
-                      self.sessionCoordinator.loadGeneration == targetGeneration,
-                      self.sessionCoordinator.lastLoadError == nil,
-                      !self.currentLoadStarted,
-                      !self.hasRenderedFirstFrame,
-                      !self.livePlaybackHasStarted,
-                      !self.hasProducedMidFilePosition,
-                      !self.didShutdown,
-                      !self.isFailingOver,
-                      self.activeStreamURL == targetURL
-                else { return }
+                let backend = self.sessionCoordinator.activeBackend.rawValue
+                print("[TVTrace] ⏳ [LOAD_WATCHDOG_GRACE] Remote \(backend) startup is still in progress. Allowing an additional \(timeoutSeconds)s (\(elapsedTimeout)s total).")
+                try? await Task.sleep(nanoseconds: sleepNanoseconds)
+                guard isStillPending(self) else { return }
             }
             let memReport = TVMemoryDiagnostic.detailedReport(label: "LOAD_WATCHDOG_TIMEOUT")
             let diagnosticURL = targetURL.flatMap { URL(string: $0) }.map {
@@ -3113,6 +3399,33 @@ class PlayerViewModel: ObservableObject {
                 toast: nil
             )
         }
+    }
+
+    /// What counts as "this load started" for the load watchdog: a frame, or a position that moves.
+    nonisolated static func loadHasStarted(firstFrameReady: Bool, renderedFirstFrame: Bool,
+                                           positionAdvanced: Bool, pausedWithDuration: Bool) -> Bool {
+        firstFrameReady || renderedFirstFrame || positionAdvanced || pausedWithDuration
+    }
+
+    /// One "has the position moved" step. A jump of more than 5 s from the previous sample is a
+    /// seek (a resume lands on its start position before anything plays), not progress, so it
+    /// moves the anchor; playback has advanced once the position is more than 1 s past the anchor.
+    nonisolated static func loadPositionStep(anchor: Double, last: Double, current: Double)
+        -> (anchor: Double, advanced: Bool) {
+        guard current.isFinite else { return (anchor, false) }
+        let newAnchor = abs(current - last) > 5 ? current : anchor
+        return (newAnchor, current - newAnchor > 1.0)
+    }
+
+    /// Records this tick's position for `generation` and says whether playback has moved.
+    private func noteLoadPosition(_ seconds: Double, generation: UInt64) -> Bool {
+        guard let sample = loadStartPositionSample, sample.generation == generation else {
+            loadStartPositionSample = (generation, seconds, seconds)
+            return false
+        }
+        let step = Self.loadPositionStep(anchor: sample.anchor, last: sample.last, current: seconds)
+        loadStartPositionSample = (generation, step.anchor, seconds)
+        return step.advanced
     }
 
     /// Playback has demonstrably begun for the current load — disarm the
@@ -3261,8 +3574,11 @@ class PlayerViewModel: ObservableObject {
             }
             guard let prepared = result else {
                 self.cancelStartupBenchmark(token: startupToken)
+                self.isFailingOver = false
                 self.isReloadingStream = false
                 self.isSwitchingSource = false
+                self.isAwaitingStreamStart = false
+                self.reloadAttempts = Self.maxReloadAttempts
                 self.status = .error(reason)
                 return
             }
@@ -3352,59 +3668,69 @@ class PlayerViewModel: ObservableObject {
         let newValue = !current
         ProfileSettings.current.set(newValue, forKey: SettingsKey.playbackDebug)
         isPlaybackDebugEnabled = newValue
+        lastPlaybackDebugHUDRefreshUptime = 0
         if newValue {
-            isPlaybackDebugHUDVisible = true
-            updatePlaybackDebugHUD(from: engine)
+            updatePlaybackDebugHUD(from: engine, force: true)
         } else {
-            isPlaybackDebugHUDVisible = false
-            playbackDebugInfo = nil
-            playbackDebugReason = ""
+            debugHUDStore.update(info: nil, reason: "", isVisible: false)
         }
     }
 
-    private func updatePlaybackDebugHUD(from controller: PlaybackEngineControlling) {
+    private func updatePlaybackDebugHUD(from controller: PlaybackEngineControlling, force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let backendChanged = playbackDebugHUDBackend != activeEngineKind
+        if !force && !backendChanged && isPlaybackDebugEnabled {
+            guard now - lastPlaybackDebugHUDRefreshUptime >= Self.playbackDebugHUDRefreshInterval else {
+                return
+            }
+        }
+
         let enabled = ProfileSettings.current.bool(forKey: SettingsKey.playbackDebug)
         if isPlaybackDebugEnabled != enabled {
             isPlaybackDebugEnabled = enabled
             if !enabled {
-                isPlaybackDebugHUDVisible = false
-                playbackDebugInfo = nil
-                playbackDebugReason = ""
+                lastPlaybackDebugHUDRefreshUptime = 0
+                debugHUDStore.update(info: nil, reason: "", isVisible: false)
                 return
             }
         }
         guard isPlaybackDebugEnabled else { return }
 
+        lastPlaybackDebugHUDRefreshUptime = now
         var info = controller.playbackDebugInfo
         enrichDebugInfoWithSource(&info)
-        if playbackDebugInfo != info {
-            playbackDebugInfo = info
-        }
-        playbackDebugReason = sessionCoordinator.lastPolicyReason
-        isPlaybackDebugHUDVisible = true
+        let reason = sessionCoordinator.lastPolicyReason
+        debugHUDStore.update(info: info, reason: reason, isVisible: true)
 
         let playbackStarted = controller.isPlayerPlaying
             || controller.hasCoherentTimeSample
             || (status == .paused && !controller.isPlayerLoading)
         guard playbackStarted else { return }
 
-        let backendChanged = playbackDebugHUDBackend != activeEngineKind
         guard backendChanged || !didShowPlaybackDebugHUDForStream else { return }
 
         playbackDebugHUDBackend = activeEngineKind
         didShowPlaybackDebugHUDForStream = true
-        playbackDebugReason = sessionCoordinator.lastPolicyReason
-        isPlaybackDebugHUDVisible = true
+        debugHUDStore.update(info: info, reason: reason, isVisible: true)
 
-        print("[PlaybackDebug] \(([info.screenLines, ["POLICY   \(playbackDebugReason)"]].flatMap { $0 }).joined(separator: " | "))")
+        print("[PlaybackDebug] \(([info.screenLines, ["POLICY   \(reason)"]].flatMap { $0 }).joined(separator: " | "))")
     }
 
     private func enrichDebugInfoWithSource(_ info: inout PlaybackDebugInfo) {
         if isTrailerPlaybackSession {
-            info.addon = "YouTube Trailer"
-            info.provider = trailerQualityLabel.map { "YouTube (\($0))" } ?? "YouTube"
-            info.server = "Google Video CDN"
-            info.fileExtension = "HLS"
+            let snapshot = TrailerPlaybackDiagnostics.shared.currentSnapshot
+            let kind = trailerProviderKind ?? snapshot?.providerKind
+            let ytId = trailerYouTubeId ?? snapshot?.youtubeVideoId
+            let detail = trailerQualityLabel ?? snapshot?.providerDetail
+            info.addon = kind?.rawValue ?? "Trailer"
+            if let ytId, !ytId.isEmpty {
+                info.provider = detail.map { "\($0) (yt:\(ytId))" } ?? "yt:\(ytId)"
+            } else {
+                info.provider = detail ?? kind?.rawValue ?? "Trailer"
+            }
+            info.server = Self.detectServerHost(url: activeStreamURL)
+            let (ext, _) = Self.detectFileInfo(filename: activeFilename, url: activeStreamURL, title: title)
+            info.fileExtension = ext
             info.fileName = "\(activeMeta?.name ?? title) (Preview)"
             if let diag = trailerDiagnostics, !diag.isEmpty {
                 if !info.diagnostics.contains(diag) {
@@ -3796,8 +4122,24 @@ class PlayerViewModel: ObservableObject {
             // even when paused or when the settings HUD is open.
             if clock.position != latestTime.current { clock.position = latestTime.current }
             if clock.duration != latestTime.duration { clock.duration = latestTime.duration }
+            // Tracking add-on events from before the duration was known (status
+            // turns .playing as soon as the engine starts) go out now, in order.
+            trackingAddonReporter.durationAvailable(
+                item: trackingAddonItem, currentTime: latestTime.current, duration: latestTime.duration
+            )
             let engineBufferedSeconds = Double(c.bufferedMs) / 1000.0
-            let effectiveBuffered = max(engineBufferedSeconds, diskCachedBufferedPosition)
+            // A Usenet stream's own read-ahead continues where the player's buffer ends (at
+            // the playhead while a seek empties that buffer).
+            let usenetAheadSeconds = Self.usenetBufferedAheadSeconds(
+                UsenetEngineManager.shared, playbackURL: activeStreamURL
+            )
+            let playerBuffered = usenetAheadSeconds > 0
+                ? max(engineBufferedSeconds, latestTime.current) + usenetAheadSeconds
+                : engineBufferedSeconds
+            let effectiveBuffered = min(
+                latestTime.duration,
+                max(playerBuffered, diskCachedBufferedPosition)
+            )
             if clock.buffered != effectiveBuffered { clock.buffered = effectiveBuffered }
 
             if diskCachePollTask == nil, latestTime.duration > 0 {
@@ -3925,14 +4267,29 @@ class PlayerViewModel: ObservableObject {
         if isLiveStream {
             if c.isPlayerPlaying, !c.isPlayerLoading {
                 livePlaybackHasStarted = true
+                if liveStreamStartedAt == nil {
+                    liveStreamStartedAt = Date()
+                }
             }
             if !c.isPlayerLoading {
                 liveBufferingBeganAt = nil
             }
+            if hasPresentedCurrentLoad {
+                let livePos = latestTime.current.isFinite ? max(0, latestTime.current) : 0
+                let liveDur = latestTime.duration.isFinite ? max(0, latestTime.duration) : 0
+                let liveBuf = max(livePos, Double(max(0, c.bufferedMs)) / 1000.0)
+                if clock.livePosition != livePos { clock.livePosition = livePos }
+                if clock.liveDuration != liveDur { clock.liveDuration = liveDur }
+                if clock.liveBuffered != liveBuf { clock.liveBuffered = liveBuf }
+            }
         }
 
-        let isPresentingFrames = hasPresentedCurrentLoad
-            && (c.hasFirstFrameReadyForDisplay || (c.isPlayerPlaying && !c.isPlayerLoading && (c.videoFrameSize != .zero || c.durationMs > 0)))
+        let positionAdvanced = c.hasCoherentTimeSample
+            && noteLoadPosition(latestTime.current, generation: sampledLoadGeneration)
+        let isPresentingFrames = sessionCoordinator.hasDispatchedCurrentLoad(generation: sampledLoadGeneration)
+            && (hasPresentedCurrentLoad || c.isPlayerPlaying || hasRenderedFirstFrame || time.current > 0.5)
+            && (c.hasFirstFrameReadyForDisplay || (c.isPlayerPlaying && !c.isPlayerLoading && positionAdvanced
+                && (c.videoFrameSize != .zero || c.durationMs > 0)))
         if isPresentingFrames {
             if !hasRenderedFirstFrame {
                 hasRenderedFirstFrame = true
@@ -3940,9 +4297,13 @@ class PlayerViewModel: ObservableObject {
                     prewarmSceneIfNeeded(meta: meta, isTrailerPlayback: subtitle == PlaybackMarkers.trailerSubtitle)
                 }
             }
-            isAwaitingStreamStart = false
+            // Assign only on a change. These are `@Published` on a model the whole player screen
+            // observes, and this branch runs on every tick of steady playback: writing the value
+            // they already hold still fired `objectWillChange`, which rebuilt every player layer
+            // (the hidden transport controls included) four times a second.
+            if isAwaitingStreamStart { isAwaitingStreamStart = false }
             isAdvanceInFlight = false
-            isAdvancingEpisode = false
+            if isAdvancingEpisode { isAdvancingEpisode = false }
             markLoadStarted()
         }
         tryPresentContentWarningsIfReady()
@@ -3976,10 +4337,18 @@ class PlayerViewModel: ObservableObject {
         }
         // First real frames/audio — disarm the load watchdog. Keyed off the raw
         // engine status so the mapping below can't hide the start.
-        let engineHasStarted = engineStatus == .playing
-            || (engineStatus == .paused && time.duration > 0 && !c.isPlayerLoading)
-        if hasPresentedCurrentLoad && engineHasStarted {
-            isAwaitingStreamStart = false
+        // A frame or a moving position only: "playing" and a resume's start position both
+        // come before the first frame (`loadStartPositionSample`).
+        let engineHasStarted = Self.loadHasStarted(
+            firstFrameReady: c.hasFirstFrameReadyForDisplay,
+            renderedFirstFrame: hasRenderedFirstFrame,
+            positionAdvanced: positionAdvanced,
+            pausedWithDuration: engineStatus == .paused && time.duration > 0 && !c.isPlayerLoading)
+        if sessionCoordinator.hasDispatchedCurrentLoad(generation: sampledLoadGeneration)
+            && (hasPresentedCurrentLoad || hasRenderedFirstFrame || engineStatus == .playing || time.current > 0.5)
+            && engineHasStarted {
+            if isAwaitingStreamStart { isAwaitingStreamStart = false }
+            if !hasRenderedFirstFrame { hasRenderedFirstFrame = true }
             markLoadStarted()
         }
 
@@ -3987,11 +4356,14 @@ class PlayerViewModel: ObservableObject {
         // idle pipeline reads as paused. Keep reporting `.buffering` until it
         // really starts, so a source/episode switch shows the spinner over the
         // black frame instead of parked transport controls.
+        let isStartingPlayback = engineStatus == .paused || engineStatus == .playing
         let isAwaitingCurrentLoadDispatch = !sessionCoordinator.hasDispatchedCurrentLoad(
             generation: sampledLoadGeneration
         )
-        let isAwaitingAetherPresentation = sampledEngineKind == .aether && !hasPresentedCurrentLoad
+        let isAwaitingAetherPresentation = sampledEngineKind == .aether && !hasPresentedCurrentLoad && !hasRenderedFirstFrame
         let latestStatus = (isAwaitingStreamStart
+            && !hasRenderedFirstFrame
+            && isStartingPlayback
             && (engineStatus == .paused || isAwaitingCurrentLoadDispatch || isAwaitingAetherPresentation))
             ? .buffering
             : engineStatus
@@ -4004,7 +4376,7 @@ class PlayerViewModel: ObservableObject {
         )
         if latestStatus == .playing {
             cancelPauseOverlaySchedule()
-            showPauseOverlay = false
+            if showPauseOverlay { showPauseOverlay = false }
         }
         if status != latestStatus {
             status = latestStatus
@@ -4157,7 +4529,7 @@ class PlayerViewModel: ObservableObject {
                 duration: time.duration,
                 isEnded: c.isPlayerEnded || status == .ended,
                 isNextEpisodeResolved: isNextEpisodeMetadataResolved,
-                nextEpisodeHasAired: nextEpisode.map { EpisodeReleasePolicy.hasAired($0.released) },
+                nextEpisodeHasAired: nextEpisode.map { EpisodeReleasePolicy.hasAired($0.released, in: seriesEpisodes) },
                 endingStartTime: endingStartTime,
                 hasBlockingOverlay: hasBlockingOverlay,
                 enabled: postPlayEnabled
@@ -4212,7 +4584,8 @@ class PlayerViewModel: ObservableObject {
                 isSelected: track.selected,
                 externalFilename: track.externalFilename,
                 isForced: track.isForced || Self.isForcedSubtitleLabel(title),
-                isNativelyRenderedSubtitle: track.isNativelyRenderedSubtitle
+                isNativelyRenderedSubtitle: track.isNativelyRenderedSubtitle,
+                codec: track.detail
             )
         }
         subs = SubtitleAutoSyncTracks.present(
@@ -4312,6 +4685,8 @@ class PlayerViewModel: ObservableObject {
         screensaverDebugLog("[ScreensaverDebug][PlayerVM] pause(forBackground=\(forBackground)) called: currentStatus=\(status), time=\(time.current)/\(time.duration)")
         cancelControlsHideTimer()
         engine.pausePlayback()
+        isAwaitingStreamStart = false
+        hasRenderedFirstFrame = true
         status = .paused
         saveProgress(force: true, eventAction: .pause)
         cancelPauseOverlaySchedule()
@@ -4749,6 +5124,9 @@ class PlayerViewModel: ObservableObject {
             cancelPauseOverlaySchedule()
             return
         }
+        trackingAddonReporter.stop(timingFor: trackingAddonItem, currentTime: time.current, duration: time.duration)
+        PlexPlaybackSync.shared.report(.stopped, url: activeStreamURL, currentTime: time.current, duration: time.duration)
+        rememberManualSourceIfReady(refreshTimestamp: true)
         detachWatchPartyPlayerBridge()
         cancelPendingAdvanceResolution()
         didShutdown = true
@@ -4816,6 +5194,7 @@ class PlayerViewModel: ObservableObject {
             // Never invalidate another playback's PiP. Also releases this coordinator's cache/wake lock.
             sessionCoordinator.stopAll()
         }
+        pausedForPostPlayTrailer = false
         postPlayController.stop()
         sceneCoordinator.resetSession()
         status = .idle
@@ -4826,22 +5205,57 @@ class PlayerViewModel: ObservableObject {
 
     func showPreviousRecommendation() {
         postPlayController.showPreviousRecommendation()
+        if !postPlayController.uiState.isTrailerPlaying {
+            resumeFromPostPlayTrailerIfNeeded()
+        }
     }
 
     func showNextRecommendation() {
         postPlayController.showNextRecommendation()
+        if !postPlayController.uiState.isTrailerPlaying {
+            resumeFromPostPlayTrailerIfNeeded()
+        }
     }
 
     func playPostPlayTrailer() {
+        guard postPlayController.uiState.isVisible,
+              postPlayController.uiState.recommendation?.hasTrailer == true,
+              !postPlayController.uiState.isTrailerPlaying else {
+            return
+        }
+        if status != .ended && (status == .playing || engine.isTransportPlaying) {
+            pausedForPostPlayTrailer = true
+            pauseForPostPlayTrailer()
+        }
         postPlayController.startTrailer()
     }
 
     func stopPostPlayTrailer() {
         postPlayController.stopTrailer()
+        resumeFromPostPlayTrailerIfNeeded()
     }
 
     func returnToPlayerFromPostPlay() {
         postPlayController.returnToPlayer()
+        resumeFromPostPlayTrailerIfNeeded()
+    }
+
+    private func pauseForPostPlayTrailer() {
+        cancelControlsHideTimer()
+        cancelPauseOverlaySchedule()
+        showPauseOverlay = false
+        engine.pausePlayback()
+        isAwaitingStreamStart = false
+        hasRenderedFirstFrame = true
+        status = .paused
+        saveProgress(force: true, eventAction: .pause)
+    }
+
+    private func resumeFromPostPlayTrailerIfNeeded() {
+        guard pausedForPostPlayTrailer else { return }
+        pausedForPostPlayTrailer = false
+        guard status != .ended else { return }
+        play()
     }
 
     func togglePlayPause() {
@@ -4882,7 +5296,7 @@ class PlayerViewModel: ObservableObject {
     /// Loads every chapter's still, on its own a while into playback or when the Chapters tab
     /// first opens, a few seconds into each chapter: the chapter under the focus first (the
     /// playing one until the panel reports focus), then outward. While the panel is open nothing holds it back; closed, it carries on
-    /// only while paused or with a healthy buffer, so playback keeps its bandwidth. Scrubbing
+    /// only while paused, so playback keeps its connection and its decoder to itself. Scrubbing
     /// pauses it, a chapter that fails is tried again a little later, and it runs until every
     /// chapter has its still.
     func startChapterThumbnails() {
@@ -4903,6 +5317,10 @@ class PlayerViewModel: ObservableObject {
                 guard !Task.isCancelled, let self, let provider,
                       PlaybackChapters.isSameList(self.chapters, chapters),
                       self.scrubThumbnailProvider === provider, self.canShowChapterThumbnails else { return }
+                if provider.chapterThumbnailsUnavailableForCurrentSource {
+                    self.publishChapterThumbnailStatus("unavailable")
+                    return
+                }
                 guard !self.isChaptersTabHidden else {
                     // Chapters switched off in Settings meanwhile: stop, and start again on
                     // their own if they are switched back on.
@@ -4946,6 +5364,9 @@ class PlayerViewModel: ObservableObject {
                     store.set(image, for: chapter.id)
                     retryAfter[index] = nil
                     consecutiveMisses = 0
+                } else if provider.chapterThumbnailsUnavailableForCurrentSource {
+                    self.publishChapterThumbnailStatus("unavailable")
+                    return
                 } else {
                     // Back off further while nothing comes at all (no network for a while).
                     consecutiveMisses += 1
@@ -4958,8 +5379,8 @@ class PlayerViewModel: ObservableObject {
     }
 
     /// Chapter stills load without the panel, so it opens with them: once playback has run
-    /// 10 s, and then only while paused or with a healthy buffer (the loader's own rule), not
-    /// while scrubbing. Not when seek previews are off or the Chapters tab is hidden.
+    /// 10 s, and then only while paused (the loader's own rule), not while scrubbing. Not when
+    /// seek previews are off or the Chapters tab is hidden.
     private func autoStartChapterThumbnailsIfReady() {
         guard !chapterThumbnailsAutoStarted, chapterThumbnailTask == nil, !chapters.isEmpty else { return }
         guard status == .playing || status == .paused else {
@@ -4992,10 +5413,24 @@ class PlayerViewModel: ObservableObject {
         chapterThumbnailFocusIndex = id.flatMap { id in chapters.firstIndex { $0.id == id } }
     }
 
-    /// With the panel closed, stills load only while they cannot cost playback its bandwidth.
+    func installExternalTrickplayProvider(_ provider: any TrickplayProviding) {
+        sessionCoordinator.setExternalTrickplayProvider(provider)
+        if chapterThumbnailTask == nil, !chapters.isEmpty, !isChaptersTabHidden,
+           canShowChapterThumbnails, isChaptersTabOpen || chapterThumbnailsAutoStarted {
+            startChapterThumbnails()
+        }
+    }
+
+    /// With the panel closed, stills load only while paused.
+    ///
+    /// A still is a second demuxer and a second hardware decode on a connection of its own.
+    /// Playing with a healthy buffer used to qualify too, and with the forward buffer it holds
+    /// that was nearly always: ten seconds into any file with chapters a second request opened
+    /// against an origin Aether is told to treat as one-request-only (`maxConcurrentSourceRequests`),
+    /// and a second 4K decode ran beside the one on screen, one chapter after another, retried
+    /// for the length of the film. Opening the Chapters panel still loads them while playing.
     private var chapterThumbnailsMayLoadInBackground: Bool {
-        if status == .paused { return true }
-        return clock.buffered - clock.position >= SeekPreviewNetworkPolicy.minimumForwardBufferSeconds
+        status == .paused
     }
 
     private func publishChapterThumbnailStatus(_ state: String) {
@@ -5032,6 +5467,8 @@ class PlayerViewModel: ObservableObject {
             ? min(max(seconds, 0), max(duration - 0.25, 0))
             : max(seconds, 0)
         let prevCurrent = time.current
+        trackingAddonReporter.seeked(trackingAddonItem, to: target, duration: duration)
+        PlexPlaybackSync.shared.seeked(url: activeStreamURL, to: target, duration: duration)
         seekWatchdogLog("[SeekWatchdog][PlayerVM] 👆 User seek to \(String(format: "%.3f", seconds))s (target: \(String(format: "%.3f", target))s, current: \(String(format: "%.3f", time.current))s, duration: \(String(format: "%.3f", duration))s, exact: \(exact))")
         screensaverDebugLog("[ScreensaverDebug][PlayerVM] seek(to: \(seconds), exact: \(exact)) called: target=\(target), prevCurrent=\(time.current), duration=\(duration)")
         engine.seekToMs(Int64(target * 1000), exact: exact)
@@ -5123,11 +5560,28 @@ class PlayerViewModel: ObservableObject {
         }
         activeSkipTargetsPostCredits = false
         let postCredits = interval.followingPostCreditsScene(intervals: effectiveSkipIntervals, duration: time.duration)
-        if interval.isEnding && postCredits == nil {
+        let skipsToEnd = interval.isEnding && postCredits == nil
+        // With auto-play on, skipping the ending is playing the next episode:
+        // start it directly instead of seeking to the end of the file.
+        if skipsToEnd, autoPlayNextEnabled, !isAutoPlayCancelled, advance() {
+            showControls = false
+            return
+        }
+        if skipsToEnd {
             postPlayController.showImmediately()
         }
         let targetTime = postCredits?.startTime ?? interval.endTime
-        seek(to: min(targetTime + 0.25, max(time.duration - 0.5, targetTime)), exact: true)
+        let wasPlaying = status == .playing
+        // Stay inside the file: a segment can end on the last frame (Plex's
+        // credits and IntroDB outros do) or a hair past it, and a seek at or
+        // beyond the end restarts some engines from the beginning. Half a
+        // second was not enough for an ending, so it stops 3 s short.
+        let endMargin = interval.isEnding ? 3.0 : 0.5
+        let lastSafePosition = time.duration > endMargin ? time.duration - endMargin : Double.infinity
+        seek(to: min(targetTime + 0.25, max(lastSafePosition, interval.startTime)), exact: true)
+        if wasPlaying {
+            play()
+        }
         showControls = false
         scheduleControlsHide()
     }
@@ -5353,6 +5807,14 @@ class PlayerViewModel: ObservableObject {
         suppressMoveUntil = max(suppressMoveUntil, Date().addingTimeInterval(duration))
     }
 
+    func suppressTimelineDownBriefly(_ duration: TimeInterval = 0.35) {
+        suppressTimelineDownUntil = max(suppressTimelineDownUntil, Date().addingTimeInterval(duration))
+    }
+
+    func suppressTransportUpBriefly(_ duration: TimeInterval = 0.35) {
+        suppressTransportUpUntil = max(suppressTransportUpUntil, Date().addingTimeInterval(duration))
+    }
+
     private func publishScrub(_ value: Double) {
         scrubValue = value
         let now = Date()
@@ -5400,6 +5862,8 @@ class PlayerViewModel: ObservableObject {
             } else {
                 nextMessage = L10n.string("player_torrent_starting_engine", fallback: "Starting P2P engine…")
             }
+        } else if engine.isAwaitingDisplaySwitch {
+            nextMessage = L10n.string("player_matching_display_mode", fallback: "Matching display mode…")
         } else if isLoadingExternalSubtitles && !hasRenderedFirstFrame {
             nextMessage = L10n.string("player_loading_subtitles", fallback: "Fetching subtitles…")
         } else if let engineMessage = engine.loadingStepMessage, !engineMessage.isEmpty {
@@ -5830,9 +6294,10 @@ class PlayerViewModel: ObservableObject {
             _ = routeWatchPartyControl(andPlay ? .seekAndPlay(milliseconds) : .seek(milliseconds))
             return
         }
+        let shouldPlay = andPlay || status == .playing
         seek(to: target)
         resetScrubSession()
-        if andPlay || status == .playing {
+        if shouldPlay {
             play()
         } else if status == .paused,
            !isStandalonePlaybackSession,
@@ -5845,6 +6310,7 @@ class PlayerViewModel: ObservableObject {
     }
 
     func cancelScrub() {
+        suppressMoveBriefly(0.35)
         resetScrubSession()
         showControls = true
         if status == .paused,
@@ -5924,6 +6390,10 @@ class PlayerViewModel: ObservableObject {
                     touchIntent = .consumed
                     revealControls()
                 } else if dy > 0 {
+                    if showControls && isTimelineFocused && isTimelineDownSuppressed {
+                        touchIntent = .consumed
+                        return
+                    }
                     suppressMoveBriefly()
                     touchIntent = .consumed
                     if isSceneEnabled {
@@ -6338,7 +6808,11 @@ class PlayerViewModel: ObservableObject {
         if showPauseOverlay {
             dismissPauseOverlay()
         }
+        let wasPlaying = status == .playing
         seek(to: playbackPosition + delta)
+        if wasPlaying {
+            play()
+        }
         if !isScrubbing {
             resetScrubThumbnailState()
         }
@@ -6378,6 +6852,12 @@ class PlayerViewModel: ObservableObject {
         playbackSpeed = speed
         sessionCoordinator.updatePlaybackRate(speed.rawValue)
         engine.setSpeed(speed.rawValue)
+    }
+
+    func cycleSpeed() {
+        let next = playbackSpeed.nextQuickSpeed
+        setSpeed(next)
+        showPlayerToast("Speed \(next.label)")
     }
 
     func applySubtitleStyle() {
@@ -6475,6 +6955,11 @@ class PlayerViewModel: ObservableObject {
         engine.setAudioProcessing(dialogue: enhanceDialogueMode, reduceLoud: isReduceLoudSoundsActive)
     }
 
+    func updateLoudnessTarget() {
+        guard engine.supportsAudioProcessing else { return }
+        engine.setAudioProcessing(dialogue: enhanceDialogueMode, reduceLoud: isReduceLoudSoundsActive)
+    }
+
     // MARK: - AutoSubSync
 
     /// A new file: forget the last one's Auto Sync, and start reading this one's subtitle index
@@ -6516,7 +7001,11 @@ class PlayerViewModel: ObservableObject {
 
     /// Lines the add-on subtitle up once per file, when AutoSubSync is on. `force` (the
     /// AutoSubSync tab's button) runs it anyway; pressed again, without the remembered answer.
-    private func startSubtitleAutoSyncIfNeeded(for subtitle: NuvioSubtitle, force: Bool = false) {
+    private func startSubtitleAutoSyncIfNeeded(
+        for subtitle: NuvioSubtitle,
+        force: Bool = false,
+        huntAlternatives: Bool = true
+    ) {
         guard subtitleAutoSyncCopies[subtitle.url] == nil, !subtitle.url.hasPrefix("file:") else { return }
         if !force {
             guard SubtitleAutoSyncSettings.isEnabled(in: ProfileSettings.current),
@@ -6530,10 +7019,29 @@ class PlayerViewModel: ObservableObject {
         let generation = sessionCoordinator.loadGeneration
         let tolerance = SubtitleAutoSyncSettings.toleranceMs(in: ProfileSettings.current)
         subtitleAutoSyncTasks[subtitle.url] = Task { @MainActor [weak self] in
-            let run: SubtitleAutoSyncRun
+            var run: SubtitleAutoSyncRun
             if let source = await sourceTask.value {
                 run = await SubtitleAutoSync.shared.sync(
                     subtitle: subtitle, source: source, toleranceMs: tolerance, useCache: useCache, force: force)
+
+                // If the selected subtitle failed to match, search for candidate alternatives in the same language.
+                if huntAlternatives, case .kept(let issue) = run.outcome, Self.canHuntAlternatives(for: issue) {
+                    guard let self, !Task.isCancelled, self.sessionCoordinator.loadGeneration == generation else { return }
+                    let alternatives = self.availableAlternativeSubtitles(for: subtitle)
+                    if !alternatives.isEmpty {
+                        SeekPreviewDiagnostics.shared.updateSync("hunting alternatives…")
+                        if let match = await SubtitleAutoSync.shared.findBestAlternative(
+                            candidates: alternatives, source: source, toleranceMs: tolerance) {
+                            guard !Task.isCancelled, self.sessionCoordinator.loadGeneration == generation else { return }
+                            self.applyAlternativeSubtitleMatch(
+                                originalSubtitle: subtitle,
+                                matchedSubtitle: match.subtitle,
+                                run: match.run,
+                                announce: true)
+                            return
+                        }
+                    }
+                }
             } else {
                 run = SubtitleAutoSyncRun(
                     outcome: .kept(.unsupportedSource),
@@ -6542,6 +7050,75 @@ class PlayerViewModel: ObservableObject {
             }
             guard !Task.isCancelled, let self, self.sessionCoordinator.loadGeneration == generation else { return }
             self.finishSubtitleAutoSync(subtitle, run: run, announce: force)
+        }
+    }
+
+    /// Same-language external subtitles that can be tried as alternatives when the selected one fails.
+    func availableAlternativeSubtitles(for subtitle: NuvioSubtitle) -> [NuvioSubtitle] {
+        availableExternalSubtitles.filter { candidate in
+            candidate.url != subtitle.url &&
+            !candidate.url.hasPrefix("file:") &&
+            Self.isSameSubtitleLanguage(candidate.language, subtitle.language)
+        }
+    }
+
+    /// Matches subtitle language codes or names (e.g. "en", "eng", "en-US", "English").
+    nonisolated static func isSameSubtitleLanguage(_ a: String, _ b: String) -> Bool {
+        let cleanA = a.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanB = b.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleanA.isEmpty || cleanB.isEmpty { return false }
+        if cleanA == cleanB { return true }
+        let prefixA = cleanA.components(separatedBy: CharacterSet(charactersIn: "-_")).first ?? cleanA
+        let prefixB = cleanB.components(separatedBy: CharacterSet(charactersIn: "-_")).first ?? cleanB
+        if prefixA == prefixB && !prefixA.isEmpty { return true }
+        let normA = SubtitleLanguagePreferences.humanLanguageName(from: cleanA).lowercased()
+        let normB = SubtitleLanguagePreferences.humanLanguageName(from: cleanB).lowercased()
+        if !normA.isEmpty && normA == normB { return true }
+        return SubtitleLanguagePreferences.matches(cleanA, target: cleanB) ||
+               SubtitleLanguagePreferences.matches(cleanB, target: cleanA)
+    }
+
+    /// Whether an auto-sync issue warrants searching alternative subtitles from add-on providers.
+    nonisolated static func canHuntAlternatives(for issue: SubtitleAutoSyncIssue) -> Bool {
+        switch issue {
+        case .noMatch, .ambiguous, .tooFewLines, .downloadFailed:
+            return true
+        case .inSync, .unsupportedSource, .unsupportedFormat, .notMatroska, .noIndex, .noEmbeddedSubtitles, .indexFailed:
+            return false
+        }
+    }
+
+    /// When an alternative candidate matches the video, records the switch and applies it.
+    private func applyAlternativeSubtitleMatch(
+        originalSubtitle: NuvioSubtitle,
+        matchedSubtitle: NuvioSubtitle,
+        run: SubtitleAutoSyncRun,
+        announce: Bool
+    ) {
+        subtitleAutoSyncStates[originalSubtitle.url] = .kept(.noMatch)
+        var originalReport = subtitleAutoSyncReports[originalSubtitle.url] ?? SubtitleAutoSyncReport()
+        let matchedName = matchedSubtitle.label ?? matchedSubtitle.source ?? matchedSubtitle.language
+        originalReport.notes.append("AutoSubSync switched to alternative: \(matchedName)")
+        subtitleAutoSyncReports[originalSubtitle.url] = originalReport
+
+        let isOriginalSelected = isExternalSubtitleSelected(originalSubtitle) || activeAddonSubtitle?.url == originalSubtitle.url
+        finishSubtitleAutoSync(matchedSubtitle, run: run, announce: false)
+
+        if isOriginalSelected {
+            selectExternalSubtitle(matchedSubtitle)
+            let shift: String
+            if case .synced(_, let res) = run.outcome {
+                shift = " (\(res.shortLabel))"
+            } else {
+                shift = ""
+            }
+            if announce {
+                showPlayerToast(L10n.format(
+                    "subtitle_autosync_switched_toast",
+                    fallback: "AutoSubSync: Switched to matching %@%@",
+                    matchedName,
+                    shift))
+            }
         }
     }
 
@@ -6719,41 +7296,77 @@ class PlayerViewModel: ObservableObject {
 
     /// The best-matching full external subtitle worth auto-loading into the player:
     /// at most one non-forced subtitle matching the highest-priority preference.
-    static func smartMatchedSubtitles(in subtitles: [NuvioSubtitle]) -> [NuvioSubtitle] {
+    static func smartMatchedSubtitles(
+        in subtitles: [NuvioSubtitle],
+        excluding failedURLs: Set<String> = [],
+        preferredFormat: SubtitleFormatPreference? = nil
+    ) -> [NuvioSubtitle] {
         guard !subtitles.isEmpty,
               SubtitleLanguagePreferences.smartMatchingEnabled() else {
             return []
         }
+        let format = preferredFormat ?? preferredSubtitleFormat
         for language in SubtitleLanguagePreferences.orderedFromDefaults() {
-            if let match = subtitles.first(where: { subtitle in
+            let candidates = subtitles.filter { subtitle in
+                !failedURLs.contains(subtitle.url) &&
                 !isForcedSubtitleLabel(subtitle.label) &&
                 (SubtitleLanguagePreferences.matches(subtitle.language, target: language) ||
                  SubtitleLanguagePreferences.matches(subtitle.label, target: language))
-            }) {
+            }
+            if let match = (format == .auto
+                ? candidates.first
+                : candidates.first(where: { format.matches($0) }) ?? candidates.first) {
                 return [match]
             }
         }
         return []
     }
 
+    private func queueExternalSubtitleForSelection(_ subtitle: NuvioSubtitle) {
+        guard !failedExternalSubtitleURLs.contains(subtitle.url) else { return }
+        if !pendingExternalSubtitles.contains(where: { $0.url == subtitle.url }) {
+            pendingExternalSubtitles.append(subtitle)
+        }
+        pendingSelectedExternalSubtitleURL = subtitle.url
+        didAddExternalSubtitles = false
+        addPendingExternalSubtitlesIfNeeded()
+    }
+
+    func handleExternalSubtitleLoadFailed(_ url: String) {
+        guard !url.isEmpty else { return }
+        failedExternalSubtitleURLs.insert(url)
+        pendingExternalSubtitles.removeAll { $0.url == url }
+        if pendingSelectedExternalSubtitleURL == url {
+            pendingSelectedExternalSubtitleURL = nil
+        }
+        guard !hasExplicitSubtitleSelection,
+              pendingTrackSelection?.subtitle == nil,
+              SubtitleLanguagePreferences.smartMatchingEnabled() else { return }
+        didApplySubtitlePreference = false
+        applySubtitlePreferenceIfNeeded()
+    }
+
     private func addPendingExternalSubtitlesIfNeeded() {
         guard !didAddExternalSubtitles, !pendingExternalSubtitles.isEmpty else { return }
         guard !engine.isPlayerLoading else { return }
         var subtitlesToAdd = pendingExternalSubtitles.filter {
-            !addedExternalSubtitleURLs.contains($0.url)
+            !addedExternalSubtitleURLs.contains($0.url) &&
+            !failedExternalSubtitleURLs.contains($0.url)
         }
         if let selectedURL = pendingSelectedExternalSubtitleURL,
            let index = subtitlesToAdd.firstIndex(where: { $0.url == selectedURL }) {
             let selected = subtitlesToAdd.remove(at: index)
             subtitlesToAdd.append(selected)
         }
+        didAddExternalSubtitles = true
         subtitlesToAdd.forEach { subtitle in
             let selects = subtitle.url == pendingSelectedExternalSubtitleURL
-            engine.addSubtitle(subtitle, select: selects)
             addedExternalSubtitleURLs.insert(subtitle.url)
-            if selects { startSubtitleAutoSyncIfNeeded(for: subtitle) }
+            engine.addSubtitle(subtitle, select: selects)
+            if selects, !failedExternalSubtitleURLs.contains(subtitle.url) {
+                startSubtitleAutoSyncIfNeeded(for: subtitle)
+            }
         }
-        didAddExternalSubtitles = true
     }
 
     private func applySavedTrackSelectionsIfNeeded() {
@@ -6798,12 +7411,13 @@ class PlayerViewModel: ObservableObject {
             if let matchingTrack = subtitles.first(where: { $0.externalFilename == url }) {
                 didApplySavedSubtitleSelection = true
                 selectSubtitle(matchingTrack, persist: false)
-            } else if let available = availableExternalSubtitles.first(where: { $0.url == url }) {
+            } else if let available = availableExternalSubtitles.first(where: { $0.url == url }),
+                      !failedExternalSubtitleURLs.contains(available.url) {
                 if !addedExternalSubtitleURLs.contains(available.url) {
-                    engine.addSubtitle(available, select: true)
-                    addedExternalSubtitleURLs.insert(available.url)
+                    queueExternalSubtitleForSelection(available)
+                } else {
+                    pendingSelectedExternalSubtitleURL = available.url
                 }
-                pendingSelectedExternalSubtitleURL = available.url
             }
         }
     }
@@ -6816,27 +7430,62 @@ class PlayerViewModel: ObservableObject {
         }
         guard let matchingTrack = audioTracks.first(where: { audioTrack($0, matches: preferred) }) else { return }
         didApplyAudioPreference = true
+        let wasDifferent = audioTracks.first(where: { $0.isSelected })?.id != matchingTrack.id
         selectAudio(matchingTrack, persist: false)
+        if wasDifferent {
+            didApplySubtitlePreference = false
+        }
     }
 
     static func automaticSubtitlePolicy(
         selectedAudio: AudioTrack?,
         preferredAudioLanguage: String?,
         preferredSubtitleLanguages: [String],
-        allowForcedSubtitles: Bool
+        allowForcedSubtitles: Bool,
+        contentLanguage: String? = nil
     ) -> AutomaticSubtitlePolicy? {
-        if let selectedAudio,
-           let preferredAudioLanguage,
-           selectedAudioTrack(selectedAudio, matches: preferredAudioLanguage) {
+        let matchesAudioLanguage: (String) -> Bool = { language in
+            if let selectedAudio {
+                if selectedAudioTrack(selectedAudio, matches: language) {
+                    return true
+                }
+                if !audioTrackHasKnownLanguage(selectedAudio),
+                   let contentLanguage,
+                   SubtitleLanguagePreferences.matches(contentLanguage, target: language) {
+                    return true
+                }
+                return false
+            }
+            if let preferredAudioLanguage {
+                return SubtitleLanguagePreferences.matches(preferredAudioLanguage, target: language)
+            }
+            return false
+        }
+
+        if !preferredSubtitleLanguages.isEmpty {
+            if allowForcedSubtitles,
+               let primaryLanguage = preferredSubtitleLanguages.first,
+               matchesAudioLanguage(primaryLanguage) {
+                return .forced(language: primaryLanguage)
+            }
+            return .preferredLanguages(preferredSubtitleLanguages)
+        }
+
+        if let preferredAudioLanguage, matchesAudioLanguage(preferredAudioLanguage) {
             if allowForcedSubtitles {
                 return .forced(language: preferredAudioLanguage)
             }
-            if preferredSubtitleLanguages.isEmpty {
-                return .off
-            }
+            return .off
         }
-        guard !preferredSubtitleLanguages.isEmpty else { return nil }
-        return .preferredLanguages(preferredSubtitleLanguages)
+        return nil
+    }
+
+    private static func audioTrackHasKnownLanguage(_ track: AudioTrack) -> Bool {
+        let code = track.language.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !code.isEmpty && code.lowercased() != "und" {
+            return true
+        }
+        return detectedLanguage(for: track) != nil
     }
 
     private static func selectedAudioTrack(_ track: AudioTrack, matches language: String) -> Bool {
@@ -6845,139 +7494,242 @@ class PlayerViewModel: ObservableObject {
         SubtitleLanguagePreferences.matches(track.name, target: language)
     }
 
+    private func selectFallbackTrackWhileWaitingForExternal(
+        _ pendingURL: String,
+        selectedTrack: SubtitleTrack?,
+        preferredLanguages: [String],
+        preferredFormat: SubtitleFormatPreference,
+        startingAt rank: Int
+    ) {
+        let needsFallback = selectedTrack == nil
+            || selectedTrack?.id == "off"
+            || (selectedTrack.map(Self.isForcedSubtitle) ?? false)
+        if needsFallback,
+           let fallbackTrack = preferredLanguages[rank...].lazy.compactMap({
+               Self.matchingPreferredFullSubtitle(in: self.subtitles, language: $0, preferredFormat: preferredFormat)
+           }).first {
+            selectSubtitle(fallbackTrack, persist: false)
+            pendingSelectedExternalSubtitleURL = pendingURL
+        } else if let selectedTrack,
+                  Self.isForcedSubtitle(selectedTrack),
+                  let off = subtitles.first(where: { $0.id == "off" }) {
+            selectOffPreservingPendingExternal(pendingURL, off: off)
+        }
+    }
+
+    private func selectOffPreservingPendingExternal(_ pendingURL: String?, off: SubtitleTrack) {
+        pendingSelectedExternalSubtitleURL = pendingURL
+        if !off.isSelected {
+            selectSubtitle(off, persist: false)
+            pendingSelectedExternalSubtitleURL = pendingURL
+        }
+    }
+
+    private func pendingOrAvailableExternalMatch(
+        language: String,
+        forcedOnly: Bool,
+        preferredFormat: SubtitleFormatPreference,
+        loadedExternalURLs: Set<String>
+    ) -> (pending: NuvioSubtitle?, available: NuvioSubtitle?) {
+        let matchesCandidate: (NuvioSubtitle) -> Bool = { subtitle in
+            !self.failedExternalSubtitleURLs.contains(subtitle.url) &&
+            (forcedOnly ? Self.isForcedSubtitleLabel(subtitle.label) : !Self.isForcedSubtitleLabel(subtitle.label)) &&
+            (SubtitleLanguagePreferences.matches(subtitle.language, target: language) ||
+             SubtitleLanguagePreferences.matches(subtitle.label, target: language))
+        }
+        let pickBest: ([NuvioSubtitle]) -> NuvioSubtitle? = { list in
+            guard preferredFormat != .auto else { return list.first }
+            return list.first(where: { preferredFormat.matches($0) }) ?? list.first
+        }
+        let pending = pickBest(pendingExternalSubtitles.filter {
+            !loadedExternalURLs.contains($0.url) && matchesCandidate($0)
+        })
+        let available = pickBest(availableExternalSubtitles.filter {
+            !loadedExternalURLs.contains($0.url) &&
+            !addedExternalSubtitleURLs.contains($0.url) &&
+            matchesCandidate($0)
+        })
+        return (pending, available)
+    }
+
     private func applySubtitlePreferenceIfNeeded() {
         guard !didApplySubtitlePreference else { return }
         guard pendingTrackSelection?.subtitle == nil else { return }
         guard SubtitleLanguagePreferences.smartMatchingEnabled() else { return }
+        // Do not lock subtitle preference before audio tracks arrive from the demuxer
+        guard !audioTracks.isEmpty else { return }
+        let effectiveAudio = audioTracks.first(where: { $0.isSelected }) ?? audioTracks.first
         let allowForcedSubtitles = Self.allowsAutomaticForcedSubtitles
+        let preferExternal = Self.prefersExternalSubtitles
+        let preferredFormat = Self.preferredSubtitleFormat
         let preferredLanguages = SubtitleLanguagePreferences.orderedFromDefaults()
         guard let policy = Self.automaticSubtitlePolicy(
-            selectedAudio: audioTracks.first(where: { $0.isSelected }),
+            selectedAudio: effectiveAudio,
             preferredAudioLanguage: SubtitleLanguagePreferences.preferredAudioLanguage(meta: activeMeta),
             preferredSubtitleLanguages: preferredLanguages,
-            allowForcedSubtitles: allowForcedSubtitles
+            allowForcedSubtitles: allowForcedSubtitles,
+            contentLanguage: activeMeta?.language
         ) else {
             didApplySubtitlePreference = true
             return
         }
+
+        let loadedExternalURLs = Set(subtitles.map(\.externalFilename).filter { !$0.isEmpty })
 
         switch policy {
         case .off:
             guard let off = subtitles.first(where: { $0.id == "off" }) else { return }
             pendingSelectedExternalSubtitleURL = nil
             didApplySubtitlePreference = true
-            if !off.isSelected { selectSubtitle(off, persist: false) }
+            // Always send the off selection to the backend so Aether marks
+            // hostExplicitSubtitleAction and MPV locks sid=no before load
+            // completes its own auto-selection pass.
+            selectSubtitle(off, persist: false)
             return
 
         case .forced(let language):
             let selectedTrack = subtitles.first(where: { $0.isSelected })
-            if Self.shouldPreserveBackendSubtitleSelection(
+            let selectedMatchesFormat = preferredFormat == .auto
+                || (selectedTrack.map { preferredFormat.matches($0) } ?? false)
+            let shouldPreserveSelected = Self.shouldPreserveBackendSubtitleSelection(
                 selectedTrack,
                 preferredLanguages: [language],
                 allowForcedSubtitles: true,
                 requireForcedSubtitle: true
-            ) {
+            ) && (!preferExternal || !(selectedTrack?.externalFilename.isEmpty ?? true)) && selectedMatchesFormat
+            if shouldPreserveSelected {
                 didApplySubtitlePreference = true
                 return
             }
 
-            if let forcedTrack = Self.matchingForcedSubtitle(in: subtitles, language: language) {
+            if preferExternal,
+               let forcedExternal = Self.matchingForcedExternalSubtitle(in: subtitles, language: language, preferredFormat: preferredFormat) {
+                didApplySubtitlePreference = true
+                selectSubtitle(forcedExternal, persist: false)
+                return
+            }
+
+            if !preferExternal,
+               let forcedTrack = Self.matchingForcedSubtitle(in: subtitles, language: language, preferredFormat: preferredFormat) {
                 didApplySubtitlePreference = true
                 selectSubtitle(forcedTrack, persist: false)
                 return
             }
 
-            let loadedExternalURLs = Set(subtitles.map(\.externalFilename).filter { !$0.isEmpty })
-            if let pendingForced = pendingExternalSubtitles.first(where: { subtitle in
-                !loadedExternalURLs.contains(subtitle.url) && Self.externalSubtitle(subtitle, matches: language, forcedOnly: true)
-            }) {
-                pendingSelectedExternalSubtitleURL = pendingForced.url
-                if let off = subtitles.first(where: { $0.id == "off" }), !off.isSelected {
-                    selectSubtitle(off, persist: false)
+            let externalMatch = pendingOrAvailableExternalMatch(
+                language: language,
+                forcedOnly: true,
+                preferredFormat: preferredFormat,
+                loadedExternalURLs: loadedExternalURLs
+            )
+            if let pendingForced = externalMatch.pending {
+                if let off = subtitles.first(where: { $0.id == "off" }) {
+                    selectOffPreservingPendingExternal(pendingForced.url, off: off)
+                } else {
                     pendingSelectedExternalSubtitleURL = pendingForced.url
                 }
                 return
             }
 
-            if let external = availableExternalSubtitles.first(where: {
-                Self.externalSubtitle($0, matches: language, forcedOnly: true)
-            }) {
-                if addedExternalSubtitleURLs.contains(external.url) {
-                    pendingSelectedExternalSubtitleURL = external.url
-                    if let off = subtitles.first(where: { $0.id == "off" }), !off.isSelected {
-                        selectSubtitle(off, persist: false)
-                        pendingSelectedExternalSubtitleURL = external.url
-                    }
-                    return
+            if let external = externalMatch.available {
+                if let off = subtitles.first(where: { $0.id == "off" }) {
+                    selectOffPreservingPendingExternal(external.url, off: off)
                 }
-                if !pendingExternalSubtitles.contains(where: { $0.url == external.url }) {
-                    pendingExternalSubtitles.append(external)
-                }
-                pendingSelectedExternalSubtitleURL = external.url
-                if let off = subtitles.first(where: { $0.id == "off" }), !off.isSelected {
-                    selectSubtitle(off, persist: false)
-                    pendingSelectedExternalSubtitleURL = external.url
-                }
-                didAddExternalSubtitles = false
-                addPendingExternalSubtitlesIfNeeded()
+                queueExternalSubtitleForSelection(external)
                 return
             }
+
+            if preferExternal,
+               let forcedTrack = Self.matchingForcedSubtitle(in: subtitles, language: language, preferredFormat: preferredFormat) {
+                didApplySubtitlePreference = true
+                selectSubtitle(forcedTrack, persist: false)
+                return
+            }
+
+            guard subtitles.contains(where: { $0.id != "off" }) else { return }
 
             guard let off = subtitles.first(where: { $0.id == "off" }) else { return }
             pendingSelectedExternalSubtitleURL = nil
             didApplySubtitlePreference = true
-            if !off.isSelected { selectSubtitle(off, persist: false) }
+            // Always send the off selection to the backend even when Off appears
+            // selected mid-load; otherwise Aether's end-of-load preferred-subtitle
+            // pass (or MPV slang/sub-add) later activates a full subtitle track.
+            selectSubtitle(off, persist: false)
             return
 
         case .preferredLanguages(let preferredLanguages):
             // Both playback backends can resolve the preference during load. Keep
-            // that selection instead of replacing it with the first matching row.
-            if Self.shouldPreserveBackendSubtitleSelection(
-                subtitles.first(where: { $0.isSelected }),
-                preferredLanguages: preferredLanguages,
-                allowForcedSubtitles: false
-            ) {
-                didApplySubtitlePreference = true
-                return
-            }
+            // that selection instead of replacing it with the first matching row,
+            // unless a language ranked above it is loaded or still loading, an
+            // external subtitle of the same rank is preferred, or a preferred
+            // subtitle format matches another track of the same rank.
+            let selectedTrack = subtitles.first(where: { $0.isSelected })
+            let keptRank = Self.preferredSubtitleRank(
+                of: selectedTrack,
+                in: preferredLanguages
+            )
+            let keptIsExternal = !(selectedTrack?.externalFilename.isEmpty ?? true)
+            let keptMatchesFormat = preferredFormat == .auto
+                || (selectedTrack.map { preferredFormat.matches($0) } ?? false)
 
-            let loadedExternalURLs = Set(subtitles.map(\.externalFilename).filter { !$0.isEmpty })
-            for language in preferredLanguages {
-                if let matchingTrack = Self.matchingPreferredFullSubtitle(in: subtitles, language: language) {
+            for (rank, language) in preferredLanguages.enumerated() {
+                if let keptRank {
+                    if rank > keptRank {
+                        didApplySubtitlePreference = true
+                        return
+                    }
+                    if rank == keptRank && keptMatchesFormat && (!preferExternal || keptIsExternal) {
+                        didApplySubtitlePreference = true
+                        return
+                    }
+                }
+
+                if preferExternal,
+                   let externalTrack = Self.matchingPreferredFullExternalSubtitle(in: subtitles, language: language, preferredFormat: preferredFormat) {
+                    didApplySubtitlePreference = true
+                    selectSubtitle(externalTrack, persist: false)
+                    return
+                }
+                if !preferExternal,
+                   let matchingTrack = Self.matchingPreferredFullSubtitle(in: subtitles, language: language, preferredFormat: preferredFormat) {
                     didApplySubtitlePreference = true
                     selectSubtitle(matchingTrack, persist: false)
                     return
                 }
 
-                let hasPendingMatch = pendingExternalSubtitles.contains { subtitle in
-                    !loadedExternalURLs.contains(subtitle.url) &&
-                    !Self.isForcedSubtitleLabel(subtitle.label) &&
-                    (SubtitleLanguagePreferences.matches(subtitle.language, target: language) ||
-                     SubtitleLanguagePreferences.matches(subtitle.label, target: language))
+                let externalMatch = pendingOrAvailableExternalMatch(
+                    language: language,
+                    forcedOnly: false,
+                    preferredFormat: preferredFormat,
+                    loadedExternalURLs: loadedExternalURLs
+                )
+                if let queuedExternal = externalMatch.pending ?? externalMatch.available {
+                    if externalMatch.pending == nil {
+                        queueExternalSubtitleForSelection(queuedExternal)
+                    }
+                    selectFallbackTrackWhileWaitingForExternal(
+                        queuedExternal.url,
+                        selectedTrack: selectedTrack,
+                        preferredLanguages: preferredLanguages,
+                        preferredFormat: preferredFormat,
+                        startingAt: rank
+                    )
+                    return
                 }
-                if hasPendingMatch {
-                    let selectedTrack = subtitles.first(where: { $0.isSelected })
-                    if let selectedTrack,
-                       Self.isForcedSubtitle(selectedTrack),
-                       let off = subtitles.first(where: { $0.id == "off" }) {
-                        let pendingFull = pendingExternalSubtitles.first {
-                            !loadedExternalURLs.contains($0.url) &&
-                            !Self.isForcedSubtitleLabel($0.label) &&
-                            (SubtitleLanguagePreferences.matches($0.language, target: language) ||
-                             SubtitleLanguagePreferences.matches($0.label, target: language))
-                        }
-                        pendingSelectedExternalSubtitleURL = pendingFull?.url
-                        if !off.isSelected {
-                            selectSubtitle(off, persist: false)
-                            pendingSelectedExternalSubtitleURL = pendingFull?.url
-                        }
+
+                if preferExternal,
+                   let matchingTrack = Self.matchingPreferredFullSubtitle(in: subtitles, language: language, preferredFormat: preferredFormat) {
+                    didApplySubtitlePreference = true
+                    if selectedTrack?.id != matchingTrack.id {
+                        selectSubtitle(matchingTrack, persist: false)
                     }
                     return
                 }
             }
 
             let pendingPreferredURLs = Set(pendingExternalSubtitles.filter {
-                !Self.isForcedSubtitleLabel($0.label)
+                !Self.isForcedSubtitleLabel($0.label) &&
+                !failedExternalSubtitleURLs.contains($0.url)
             }.map(\.url))
             guard pendingPreferredURLs.isSubset(of: loadedExternalURLs) else { return }
             guard subtitles.contains(where: { $0.id != "off" }) else { return }
@@ -7284,22 +8036,137 @@ class PlayerViewModel: ObservableObject {
         track.isForced || isForcedSubtitleLabel(track.name)
     }
 
-    static func matchingPreferredFullSubtitle(in tracks: [SubtitleTrack], language: String) -> SubtitleTrack? {
-        tracks.first { track in
+    /// Where a subtitle track's language is in the preferred languages (0 = the first); nil
+    /// for Off, a forced track or a language not in the list.
+    static func preferredSubtitleRank(of track: SubtitleTrack?, in languages: [String]) -> Int? {
+        guard let track, track.id != "off", !isForcedSubtitle(track) else { return nil }
+        return languages.firstIndex { language in
+            SubtitleLanguagePreferences.matches(track.language, target: language) ||
+            SubtitleLanguagePreferences.matches(track.name, target: language)
+        }
+    }
+
+    /// The same for an add-on's subtitle.
+    static func preferredSubtitleRank(of subtitle: NuvioSubtitle, in languages: [String]) -> Int? {
+        guard !isForcedSubtitleLabel(subtitle.label) else { return nil }
+        return languages.firstIndex { language in
+            SubtitleLanguagePreferences.matches(subtitle.language, target: language) ||
+            SubtitleLanguagePreferences.matches(subtitle.label, target: language)
+        }
+    }
+
+    /// The add-on subtitle that replaces an automatic choice when add-on subtitles arrive: the
+    /// first full one in the best-ranked preferred language, if that language ranks above the
+    /// selected track's (or the selected track is in none of them) and no subtitle as good is
+    /// already on its way. Nil keeps the choice.
+    static func betterRankedAddonSubtitle(
+        selected: SubtitleTrack?,
+        available: [NuvioSubtitle],
+        onTheirWay: [NuvioSubtitle],
+        preferredLanguages: [String],
+        preferExternal: Bool = false,
+        preferredFormat: SubtitleFormatPreference = .auto,
+        excluding failedURLs: Set<String> = []
+    ) -> NuvioSubtitle? {
+        var best: (subtitle: NuvioSubtitle, rank: Int, matchesFormat: Bool)?
+        for subtitle in available {
+            guard !failedURLs.contains(subtitle.url) else { continue }
+            guard let rank = preferredSubtitleRank(of: subtitle, in: preferredLanguages) else { continue }
+            let matchesFormat = preferredFormat != .auto && preferredFormat.matches(subtitle)
+            if let current = best {
+                if current.rank < rank { continue }
+                if current.rank == rank && (current.matchesFormat || !matchesFormat) { continue }
+            }
+            best = (subtitle, rank, matchesFormat)
+        }
+        guard let best else { return nil }
+        if let selectedRank = preferredSubtitleRank(of: selected, in: preferredLanguages) {
+            let selectedMatchesFormat = preferredFormat != .auto
+                && (selected.map { preferredFormat.matches($0) } ?? false)
+            let selectedIsExternal = !(selected?.externalFilename.isEmpty ?? true)
+            let selectedScore = (
+                selectedRank,
+                preferredFormat == .auto ? 0 : (selectedMatchesFormat ? 0 : 1),
+                preferExternal ? (selectedIsExternal ? 0 : 1) : 0
+            )
+            let bestScore = (
+                best.rank,
+                preferredFormat == .auto ? 0 : (best.matchesFormat ? 0 : 1),
+                0
+            )
+            if selectedScore <= bestScore {
+                return nil
+            }
+        }
+        let betterOnItsWay = onTheirWay.contains { subtitle in
+            guard !failedURLs.contains(subtitle.url),
+                  let rank = preferredSubtitleRank(of: subtitle, in: preferredLanguages) else { return false }
+            if rank < best.rank { return true }
+            if rank > best.rank { return false }
+            let matchesFormat = preferredFormat != .auto && preferredFormat.matches(subtitle)
+            return !best.matchesFormat || matchesFormat
+        }
+        return betterOnItsWay ? nil : best.subtitle
+    }
+
+    static func matchingPreferredFullSubtitle(
+        in tracks: [SubtitleTrack],
+        language: String,
+        preferredFormat: SubtitleFormatPreference = .auto
+    ) -> SubtitleTrack? {
+        let matching = tracks.filter { track in
             track.id != "off" &&
             !isForcedSubtitle(track) &&
             (SubtitleLanguagePreferences.matches(track.language, target: language) ||
              SubtitleLanguagePreferences.matches(track.name, target: language))
         }
+        if preferredFormat != .auto,
+           let formatMatch = matching.first(where: { preferredFormat.matches($0) }) {
+            return formatMatch
+        }
+        return matching.first
     }
 
-    static func matchingForcedSubtitle(in tracks: [SubtitleTrack], language: String) -> SubtitleTrack? {
-        tracks.first { track in
+    static func matchingPreferredFullExternalSubtitle(
+        in tracks: [SubtitleTrack],
+        language: String,
+        preferredFormat: SubtitleFormatPreference = .auto
+    ) -> SubtitleTrack? {
+        matchingPreferredFullSubtitle(
+            in: tracks.filter { !$0.externalFilename.isEmpty },
+            language: language,
+            preferredFormat: preferredFormat
+        )
+    }
+
+    static func matchingForcedSubtitle(
+        in tracks: [SubtitleTrack],
+        language: String,
+        preferredFormat: SubtitleFormatPreference = .auto
+    ) -> SubtitleTrack? {
+        let matching = tracks.filter { track in
             track.id != "off" &&
             isForcedSubtitle(track) &&
             (SubtitleLanguagePreferences.matches(track.language, target: language) ||
              SubtitleLanguagePreferences.matches(track.name, target: language))
         }
+        if preferredFormat != .auto,
+           let formatMatch = matching.first(where: { preferredFormat.matches($0) }) {
+            return formatMatch
+        }
+        return matching.first
+    }
+
+    static func matchingForcedExternalSubtitle(
+        in tracks: [SubtitleTrack],
+        language: String,
+        preferredFormat: SubtitleFormatPreference = .auto
+    ) -> SubtitleTrack? {
+        matchingForcedSubtitle(
+            in: tracks.filter { !$0.externalFilename.isEmpty },
+            language: language,
+            preferredFormat: preferredFormat
+        )
     }
 
     private static func externalSubtitle(
@@ -7312,15 +8179,39 @@ class PlayerViewModel: ObservableObject {
          SubtitleLanguagePreferences.matches(subtitle.label, target: language))
     }
 
-    private static var allowsAutomaticForcedSubtitles: Bool {
+    static var allowsAutomaticForcedSubtitles: Bool {
         ProfileSettings.current.object(forKey: SettingsKey.forcedSubtitles) as? Bool ?? true
     }
 
+    static var prefersExternalSubtitles: Bool {
+        ProfileSettings.current.object(forKey: SettingsKey.preferExternalSubtitles) as? Bool ?? false
+    }
+
+    static var preferredSubtitleFormat: SubtitleFormatPreference {
+        SubtitleFormatPreference.fromStored(
+            ProfileSettings.current.string(forKey: SettingsKey.preferredSubtitleFormat)
+        )
+    }
+
     static func isForcedSubtitleLabel(_ label: String?) -> Bool {
-        let words = (label ?? "")
-            .lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-        return words.contains("forced") || words.contains("forzado") || words.contains("forzados")
+        guard let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty else { return false }
+        let lower = label.lowercased()
+        let words = lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        guard !words.isEmpty else { return false }
+
+        if words.contains("unforced") || words.contains("nonforced") { return false }
+        for i in 0..<(words.count - 1) {
+            if (words[i] == "not" || words[i] == "non") && words[i + 1] == "forced" {
+                return false
+            }
+        }
+
+        let forcedMarkers: Set<String> = [
+            "forced", "forzado", "forzados", "forzate", "forzati",
+            "force", "forcee", "forcees", "forces", "forcé", "forcée", "forcés", "forcées",
+            "erzwungen", "erzwungene"
+        ]
+        return !forcedMarkers.isDisjoint(with: words)
     }
 
     private static func sameTrackText(_ lhs: String?, _ rhs: String?) -> Bool {
@@ -7424,6 +8315,19 @@ class PlayerViewModel: ObservableObject {
         currentEpisodeVideo?.id
     }
 
+    /// Full series guide for spoiler decisions; the side panel can display only
+    /// the current season while the eligibility rule still handles rollovers.
+    var spoilerEpisodeGuide: [NuvioVideo] {
+        seriesEpisodes
+    }
+
+    func isEpisodeWatched(_ episode: NuvioVideo) -> Bool {
+        guard let meta = activeMeta else { return false }
+        let key = "\(episode.season):\(episode.episode)"
+        return WatchedStore.catalogWatchedEpisodeKeys(meta: meta).contains(key)
+            || WatchedStore.episodeWatchCount(meta: meta, season: episode.season, episode: episode.episode) > 0
+    }
+
     func openSidePanel(_ panel: PlayerSidePanel) {
         cancelPauseOverlaySchedule()
         showPauseOverlay = false
@@ -7452,7 +8356,10 @@ class PlayerViewModel: ObservableObject {
     }
 
     private var panelSourceContentId: String? {
-        currentEpisodeVideo?.id ?? activeMeta?.id
+        if let episode = currentEpisodeVideo {
+            return activeMeta?.canonicalEpisodeStreamId(for: episode) ?? episode.id
+        }
+        return activeMeta?.id
     }
 
     private var panelSourceContentType: String {
@@ -7476,7 +8383,14 @@ class PlayerViewModel: ObservableObject {
         let generation = sourcesLoadGeneration
         isLoadingSources = true
         let type = panelSourceContentType
-        let updates = fetchPlaybackSources(contentId, type)
+        let episodeTarget: StreamEpisodeTarget? = resolvedEpisodeNumbers.map {
+            StreamEpisodeTarget(
+                season: $0.season,
+                episode: $0.episode,
+                allowsMismatch: !(activeMeta?.isAnime ?? false)
+            )
+        }
+        let updates = fetchPlaybackSources(contentId, type, episodeTarget)
         sourcesFetchTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
@@ -7524,6 +8438,7 @@ class PlayerViewModel: ObservableObject {
             closeSidePanel()
             return
         }
+        rememberManualSourceIfReady(refreshTimestamp: true)
         let resume = lastStablePlaybackTime?.current
             ?? (time.current > 10 ? time.current : nil)
         let subtitleLine = panelSourceSubtitleLine
@@ -7617,6 +8532,7 @@ class PlayerViewModel: ObservableObject {
             closeSidePanel()
             return
         }
+        rememberManualSourceIfReady(refreshTimestamp: true)
         isAdvanceInFlight = false
         lastAdvancedEpisodeId = nil
         let startupToken = beginSourceSwitch(message: "Loading episode…")
@@ -7821,7 +8737,7 @@ class PlayerViewModel: ObservableObject {
     }
 
     private func prewarmSceneIfNeeded(meta: NuvioMeta, isTrailerPlayback: Bool) {
-        guard isSceneEnabled, !isTrailerPlayback else { return }
+        guard isSceneEnabled, !isTrailerPlayback, !isLiveStream else { return }
         let context = buildSceneContext(meta: meta)
         sceneCoordinator.prewarm(context: context)
         if !availableExternalSubtitles.isEmpty {
@@ -8074,12 +8990,15 @@ class PlayerViewModel: ObservableObject {
         let audioSpatialFormat = audioPresentation.spatialFormat
         let audioDecoder = audioPresentation.pipeline
 
+        let upscaling = reportedValue([debug?.videoUpscaling])
+
         return ScenePlaybackInfo(
             engine: engineName,
             version: engineVer,
             videoCodec: videoCodec,
             resolution: resolution,
             frameRate: frameRate,
+            upscaling: upscaling,
             dynamicRange: dynamicRange,
             dolbyVisionProfile: dvProfile,
             videoBitrate: videoBitrate,
@@ -8192,11 +9111,13 @@ class PlayerViewModel: ObservableObject {
             setControlsAutoHideSuspended(true)
         }
         
-        let context = buildSceneContext()
-        sceneAudioTapBroker.updateEngine(aetherController?.engine)
-        sceneCoordinator.updateContext(context)
-        if !availableExternalSubtitles.isEmpty {
-            sceneCoordinator.updateAvailableSubtitles(availableExternalSubtitles)
+        if !isLiveStream {
+            let context = buildSceneContext()
+            sceneAudioTapBroker.updateEngine(aetherController?.engine)
+            sceneCoordinator.updateContext(context)
+            if !availableExternalSubtitles.isEmpty {
+                sceneCoordinator.updateAvailableSubtitles(availableExternalSubtitles)
+            }
         }
         let playbackInfo = buildScenePlaybackInfo()
         sceneViewModel.setMetadata(
@@ -8205,9 +9126,11 @@ class PlayerViewModel: ObservableObject {
             overview: activeMeta?.description,
             runtime: activeMeta?.runtime,
             nextEpisode: nextEpisode,
+            isNextEpisodePlayable: hasPlayableNextEpisode,
             playbackInfo: playbackInfo,
             hasChapters: !chapters.isEmpty,
-            hasAutoSync: !availableExternalSubtitles.isEmpty && !isLiveStream && !isTrailerPlaybackSession
+            hasAutoSync: !availableExternalSubtitles.isEmpty && !isLiveStream && !isTrailerPlaybackSession,
+            includeSceneTab: !isLiveStream
         )
         sceneViewModel.open()
     }
@@ -8247,10 +9170,10 @@ class PlayerViewModel: ObservableObject {
         seek(to: target, exact: true)
     }
 
-    private func rememberManualSourceIfReady() {
+    private func rememberManualSourceIfReady(refreshTimestamp: Bool = false) {
         guard isTrackablePlayback,
-              ProfileSettings.current.bool(forKey: SettingsKey.rememberLastSourceFocus),
-              !didRememberManualSource, !isLiveStream, !isTrailerPlaybackSession,
+              (!didRememberManualSource || (refreshTimestamp && !didRefreshManualSourceTimestamp)),
+              !isLiveStream, !isTrailerPlaybackSession,
               hasRenderedFirstFrame, !isAwaitingStreamStart,
               !isSwitchingSource, !isReloadingStream, !isFailingOver,
               !sessionCoordinator.isProgressSaveSuspended,
@@ -8264,20 +9187,37 @@ class PlayerViewModel: ObservableObject {
               let meta = activeMeta, let sourceID = activeSourceID else { return }
         let numbers = resolvedEpisodeNumbers
         LastManualSourceStore.remember(
-            sourceID: sourceID, profileID: profileID, metaID: meta.id, type: meta.type,
+            sourceID: sourceID, profileID: profileID, metaID: meta.id,
+            type: LastManualSourceStore.contentType(for: meta),
             season: numbers?.season, episode: numbers?.episode
         )
         didRememberManualSource = true
+        if refreshTimestamp { didRefreshManualSourceTimestamp = true }
     }
 
+    /// Seconds between periodic progress saves during steady playback.
+    static let progressHeartbeatSeconds: TimeInterval = 10
+
     private func saveProgressIfNeeded() {
+        if status == .playing {
+            PlexPlaybackSync.shared.report(.playing, url: activeStreamURL, currentTime: time.current, duration: time.duration)
+        }
         guard isTrackablePlayback else { return }
         guard status == .playing else { return }
+        didRefreshManualSourceTimestamp = false
         rememberManualSourceIfReady()
         // Start a Trakt scrobble promptly so its remote Continue Watching feed
         // has an entry before the user leaves the player. Subsequent saves keep
         // the normal cadence (and Trakt's separate 30-second report cadence).
-        let interval: TimeInterval = (usesTraktProgress || hasActiveScrobbleServices) && !didStartTraktScrobble ? 1 : 5
+        //
+        // Each periodic save runs on the main thread: it re-encodes and rewrites the progress
+        // ledger and the resume points, then notifies Home, Details and the player, which each
+        // rescan the ledger. Pausing, leaving the player and backgrounding the app each save at
+        // once on their own (`saveProgress(force: true)`), and the end of a title is recorded
+        // where it is detected, so the heartbeat only bounds what a crash or a power cut can lose.
+        let interval: TimeInterval = (usesTraktProgress || hasActiveScrobbleServices) && !didStartTraktScrobble
+            ? 1
+            : Self.progressHeartbeatSeconds
         guard Date().timeIntervalSince(lastProgressSave) >= interval else { return }
         saveProgress(force: false, isPeriodicHeartbeat: true)
     }
@@ -8403,7 +9343,8 @@ class PlayerViewModel: ObservableObject {
             LastPlaybackStreamStore.save(
                 metaId: activeMeta.id,
                 url: activeStreamURL,
-                httpHeaders: activeHTTPHeaders,
+                httpHeaders: PlexPlaybackSync.shared.headersForStorage(url: activeStreamURL, headers: activeHTTPHeaders),
+                sourceID: activeSourceID,
                 season: season,
                 episode: episode,
                 meta: activeMeta,
@@ -8508,7 +9449,7 @@ class PlayerViewModel: ObservableObject {
 
     private var hasActiveScrobbleServices: Bool {
         let store = ProfileSettings.current
-        return !RemoteTrackingState.activeScrobbleSources(in: store).isEmpty
+        return !RemoteTrackingState.playbackScrobbleSources(in: store).isEmpty
     }
 
     static func shouldReportPlaybackProgress(
@@ -8575,7 +9516,7 @@ class PlayerViewModel: ObservableObject {
         guard ProfileSettings.isActiveStore(store),
               Self.isCurrentPlaybackProfile(profileID) else { return }
 
-        let activeSources = RemoteTrackingState.activeScrobbleSources(in: store)
+        let activeSources = RemoteTrackingState.playbackScrobbleSources(in: store)
         guard !activeSources.isEmpty else { return }
 
         guard Self.shouldReportPlaybackProgress(
@@ -8596,6 +9537,18 @@ class PlayerViewModel: ObservableObject {
             scrobbleSources: activeSources,
             notify: force && primarySource != .nuvioSync
         )
+        // Note what's playing, so a session cut off by a kill or crash gets its pause on the next launch.
+        if activeSources.contains(.trakt), action != .pause, action != .stop {
+            TraktOpenPlaybackRecovery.update(
+                meta: meta,
+                position: playbackTime.current,
+                duration: playbackTime.duration,
+                season: episodeNumbers?.season,
+                episode: episodeNumbers?.episode,
+                profileID: profileID,
+                force: action == .start
+            )
+        }
 
         if activeSources == [.simkl],
            didStartTraktScrobble,
@@ -8628,7 +9581,7 @@ class PlayerViewModel: ObservableObject {
             guard !Task.isCancelled else { return }
             guard ProfileSettings.isActiveStore(store),
                   Self.isCurrentPlaybackProfile(profileID) else { return }
-            _ = await TraktProgressService.reportPlayback(
+            let sent = await TraktProgressService.reportPlayback(
                 meta: meta,
                 position: playbackTime.current,
                 duration: playbackTime.duration,
@@ -8642,6 +9595,9 @@ class PlayerViewModel: ObservableObject {
                 profileId: profileID,
                 isPeriodicHeartbeat: reportPolicy.isPeriodicHeartbeat
             )
+            if sent, reportPolicy.action == .pause || reportPolicy.action == .stop {
+                TraktOpenPlaybackRecovery.clear(metaID: meta.id)
+            }
         }
     }
 
@@ -8842,6 +9798,8 @@ class PlayerViewModel: ObservableObject {
             completionAccounts: tracker.completionAccounts
         )
         guard accepted else { return }
+        // Settings → Integrations → AniList: how far the viewer watched, to their AniList list.
+        AniListScrobbler.recordPlayback(meta: activeMeta, video: currentEpisodeVideo, season: season, episode: episode)
         sessionCoordinator.markPlaybackCompletionRecorded(completionID: completionID)
         finishPlaybackCompletion(
             meta: activeMeta,
@@ -8891,11 +9849,8 @@ class PlayerViewModel: ObservableObject {
 
     // MARK: - Expired-link / replacement-stream detection
 
-    /// True when the file mpv actually opened can't be the title we set out to
-    /// play. Stream hosts can answer an expired link with a short "slate" clip
-    /// that decodes cleanly (no mpv error), so compare its length with the
-    /// expected title duration and resume point — you can't be 40 min into a
-    /// 2 min file. A short duration alone is not enough to identify a slate.
+    /// Recognizes a short expired-link clip using a mismatch with the expected
+    /// runtime or resume point. These values can be stale for a playable source.
     static func streamLooksLikeReplacement(
         loadedDuration: Double,
         pendingResumeSeconds: Double?,
@@ -8904,6 +9859,8 @@ class PlayerViewModel: ObservableObject {
         isLiveStream _: Bool
     ) -> Bool {
         guard !isStandalonePlaybackSession, loadedDuration > 0 else { return false }
+        let maximumSlateDuration: Double = 5 * 60
+        guard loadedDuration <= maximumSlateDuration else { return false }
         if let resume = pendingResumeSeconds, resume > loadedDuration + 60 {
             return true
         }
@@ -8958,11 +9915,39 @@ class PlayerViewModel: ObservableObject {
         return true
     }
 
-    private static func expectedDuration(for meta: NuvioMeta) -> Double? {
-        if let stored = (ContinueWatchingStore.item(for: meta) ?? ContinueWatchingStore.item(for: meta.id))?.duration, stored >= 60 {
-            return stored
+    private static func expectedDuration(for meta: NuvioMeta, episode: (season: Int, episode: Int)?) -> Double? {
+        let progressItem = ContinueWatchingStore.item(for: meta) ?? ContinueWatchingStore.item(for: meta.id)
+        return expectedDuration(for: meta, progressItem: progressItem, episode: episode)
+    }
+
+    /// The length the file about to play should have: the one recorded for
+    /// this same episode, else the title's runtime.
+    ///
+    /// A series has one Continue Watching entry, for the episode last played.
+    /// Its length says nothing about another episode: sources differ, and one
+    /// may serve three episodes in a single 70-minute file where another
+    /// serves each on its own. Using it for a different episode made a
+    /// normal file look like an expired-link slate.
+    static func expectedDuration(
+        for meta: NuvioMeta,
+        progressItem: ContinueWatchingItem?,
+        episode: (season: Int, episode: Int)? = nil
+    ) -> Double? {
+        if let progressItem, !progressItem.isUpNextEntry, progressItem.duration >= 60,
+           progressItemIsForEpisode(progressItem, episode: episode) {
+            return progressItem.duration
         }
         return runtimeSeconds(from: meta.runtime)
+    }
+
+    /// With no episode on either side (a movie, or an entry saved without
+    /// numbers) the entry is taken as it was before.
+    private static func progressItemIsForEpisode(
+        _ item: ContinueWatchingItem,
+        episode: (season: Int, episode: Int)?
+    ) -> Bool {
+        guard let episode, let season = item.season, let number = item.episode else { return true }
+        return season == episode.season && number == episode.episode
     }
 
     /// Parses a Stremio/Cinemeta runtime string ("115 min", "1h 55min", "120")
@@ -8996,39 +9981,7 @@ class PlayerViewModel: ObservableObject {
     }
 
     private static func youtubeVideoId(from url: URL) -> String? {
-        let host = (url.host ?? "").lowercased().replacingOccurrences(of: "www.", with: "")
-
-        if host == "youtu.be" {
-            let id = url.pathComponents.dropFirst().first ?? ""
-            return isYouTubeVideoId(id) ? id : nil
-        }
-
-        guard host == "youtube.com" || host.hasSuffix(".youtube.com") else {
-            return nil
-        }
-
-        if let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?
-            .first(where: { $0.name == "v" })?
-            .value,
-           isYouTubeVideoId(id) {
-            return id
-        }
-
-        let components = url.pathComponents.filter { $0 != "/" }
-        guard components.count >= 2,
-              ["embed", "shorts", "live"].contains(components[0]),
-              isYouTubeVideoId(components[1]) else {
-            return nil
-        }
-
-        return components[1]
-    }
-
-    private static func isYouTubeVideoId(_ value: String) -> Bool {
-        value.count == 11 && value.allSatisfy { char in
-            char.isLetter || char.isNumber || char == "_" || char == "-"
-        }
+        YouTubeTrailerResolver.youtubeVideoId(from: url)
     }
 
     // MARK: - Picture in Picture Methods

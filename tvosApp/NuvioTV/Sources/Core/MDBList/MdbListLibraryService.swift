@@ -23,7 +23,8 @@ enum MdbListLibraryService {
         store: UserDefaults = ProfileSettings.current,
         client: MdbListAPIClient = MdbListAPIClient(),
         tokenStorage: MdbListTokenStorage = MdbListKeychainTokenStorage(),
-        profileScope: String? = nil
+        profileScope: String? = nil,
+        requireCompleteSnapshot: Bool = false
     ) async -> [LibraryStoreItem]? {
         let scope = profileScope ?? MdbListRuntimeSession.profileScope()
         let service = MdbListAuthService(
@@ -48,6 +49,7 @@ enum MdbListLibraryService {
                 do {
                     let response = try await service.authorizedRequest(path: path, method: .get, queryItems: query)
                     guard (200..<300).contains(response.statusCode) else {
+                        if requireCompleteSnapshot { return nil }
                         return receivedResponse
                             ? await resolve(
                                 Array(deduplicated(seeds).prefix(maxLibraryItems)),
@@ -56,19 +58,26 @@ enum MdbListLibraryService {
                             : nil
                     }
                     receivedResponse = true
-                    guard let object = try JSONSerialization.jsonObject(with: response.data) as? [String: Any] else { break }
+                    guard let object = try JSONSerialization.jsonObject(with: response.data) as? [String: Any] else {
+                        if requireCompleteSnapshot { return nil }
+                        break
+                    }
                     seeds.append(contentsOf: parseSeeds(object, source: path))
-                    guard let next = nextCursor(in: object),
-                          !next.isEmpty,
-                          seenCursors.insert(next).inserted else { break }
+                    guard let next = nextCursor(in: object), !next.isEmpty else { break }
+                    guard seenCursors.insert(next).inserted else {
+                        if requireCompleteSnapshot { return nil }
+                        break
+                    }
                     cursor = next
                 } catch {
+                    if requireCompleteSnapshot { return nil }
                     if !receivedResponse { return nil }
                     break
                 }
             }
         }
 
+        guard !requireCompleteSnapshot || !Task.isCancelled else { return nil }
         guard receivedResponse else { return nil }
         return await resolve(
             Array(deduplicated(seeds).prefix(maxLibraryItems)),
@@ -91,27 +100,47 @@ enum MdbListLibraryService {
         guard JSONSerialization.isValidJSONObject(body),
               let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
 
+        let scope = profileScope ?? MdbListRuntimeSession.profileScope()
         let service = MdbListAuthService(
             client: client,
             store: store,
-            profileScope: profileScope ?? MdbListRuntimeSession.profileScope(),
+            profileScope: scope,
             tokenStorage: tokenStorage
         )
+        // The account this write is for (an OAuth link, or the API key). Its
+        // answer only updates the UI if the same account is still linked.
+        let owner = accountOwner(in: store, tokenStorage: tokenStorage, profileScope: scope)
         do {
             let response = try await service.authorizedRequest(
                 path: isInWatchlist ? "/watchlist/items/add" : "/watchlist/items/remove",
                 method: .post,
                 body: data
             )
-            guard (200..<300).contains(response.statusCode), ProfileSettings.isActiveStore(store) else { return false }
-            NotificationCenter.default.post(
-                name: mutationNotification,
-                object: MdbListLibraryMutation(meta: meta, isInWatchlist: isInWatchlist)
-            )
+            guard (200..<300).contains(response.statusCode) else { return false }
+            // MDBList applied it: that's the result, even if the profile switched or
+            // the account was relinked while the request was out. Only the active
+            // UI is left alone then.
+            if ProfileSettings.isActiveStore(store),
+               accountOwner(in: store, tokenStorage: tokenStorage, profileScope: scope) == owner {
+                NotificationCenter.default.post(
+                    name: mutationNotification,
+                    object: MdbListLibraryMutation(meta: meta, isInWatchlist: isInWatchlist)
+                )
+            }
             return true
         } catch {
             return false
         }
+    }
+
+    /// Identifies the linked account: the OAuth link's binding, or the API key
+    /// when there is no OAuth link. In memory only.
+    static func accountOwner(in store: UserDefaults, tokenStorage: MdbListTokenStorage, profileScope: String) -> String {
+        if tokenStorage.tokens(for: profileScope) != nil {
+            return "oauth:\(MdbListAuthStore.accountBindingID(in: store))"
+        }
+        let key = ProviderCredentialStore.string(forKey: SettingsKey.mdbListApiKey, in: store)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return "key:\(key)"
     }
 
     static func isInWatchlist(
@@ -237,7 +266,8 @@ enum MdbListLibraryService {
         let first = meta.id.split(separator: ":", maxSplits: 1).first.map(String.init)?.lowercased()
         let value = meta.id.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init)
         var ids: [String: Any] = [:]
-        if let imdb = NuvioMeta.canonicalImdbID(from: meta.imdbId ?? (first == "imdb" ? value ?? meta.id : meta.id)) { ids["imdb"] = imdb }
+        if let imdb = NuvioMeta.canonicalImdbID(from: meta.imdbId ?? (first == "imdb" ? value ?? meta.id : meta.id))
+            ?? NuvioMeta.imdbIDAfterAddonPrefix(in: meta.id) { ids["imdb"] = imdb }
         if let tmdb = meta.tmdbId ?? (first == "tmdb" ? Int(value ?? "") : nil) { ids["tmdb"] = tmdb }
         if let trakt = first == "trakt" ? Int(value ?? "") : nil { ids["trakt"] = trakt }
         if let tvdb = first == "tvdb" ? Int(value ?? "") : nil { ids["tvdb"] = tvdb }

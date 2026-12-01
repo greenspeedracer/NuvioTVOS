@@ -17,11 +17,50 @@ struct MetaCompany: Identifiable, Equatable, Hashable {
 }
 
 struct TmdbPersonMetadata: Identifiable, Equatable, Hashable {
+    /// What kind of credit this person has. Separate from `role`, which for
+    /// cast is the character's name and so can be any text, "Creator" included.
+    enum Credit: Hashable {
+        case creator
+        case director
+        case cast
+    }
+
+    /// The role shown for a series' creators (TMDB's "created by").
+    static let creatorRole = "Creator"
+
     var id: String { tmdbId.map(String.init) ?? name }
     let name: String
+    /// Shown under the name: "Creator", "Director", or a cast member's character.
     let role: String?
     let profileURL: String?
     let tmdbId: Int?
+    /// Nil when the source doesn't say (AniList, fallbacks).
+    var credit: Credit? = nil
+    /// An AniList title's cast card is a character (`name`, `profileURL`) with its Japanese
+    /// voice actor (`role`): the ids and the actor's photo open their AniList page.
+    var aniListCharacterID: Int? = nil
+    var aniListStaffID: Int? = nil
+    var aniListStaffImage: String? = nil
+    /// "mal" when the ids above are MyAnimeList's (a MAL title's cast, `MALSource`).
+    var peopleSource: String? = nil
+
+    /// Whether a click opens an AniList voice actor's or character's page.
+    var hasAniListPage: Bool { aniListStaffID != nil || aniListCharacterID != nil }
+
+    /// The role to show under the name: "Creator" and "Director" in the app's
+    /// language, decided by the credit type; a cast member's character name,
+    /// or any role from a source without a credit type, exactly as given.
+    var displayRole: String? {
+        switch credit {
+        case .creator:
+            return L10n.string("details_person_creator", fallback: "Creator")
+        case .director:
+            return L10n.string("details_director", fallback: "Director")
+        case .cast, nil:
+            let trimmed = role?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed?.isEmpty == false ? trimmed : nil
+        }
+    }
 }
 
 struct TmdbCreditMetadata {
@@ -60,6 +99,7 @@ struct TmdbCreditMetadata {
             status: meta.status,
             videos: meta.videos,
             trailerYtIds: meta.trailerYtIds,
+            trailerStreams: meta.trailerStreams,
             externalRatings: meta.externalRatings,
             posterShape: meta.posterShape,
             isFromAddon: meta.isFromAddon,
@@ -77,6 +117,9 @@ struct RelatedTitle: Identifiable, Equatable {
     let rating: Double?
     let overview: String?
     let backdropURL: String?
+    /// Shown under the name in place of the type and year: an AniList role
+    /// ("Tanjiro Kamado · 2019").
+    let caption: String?
 
     init(
         id: String,
@@ -86,7 +129,8 @@ struct RelatedTitle: Identifiable, Equatable {
         year: String?,
         rating: Double?,
         overview: String?,
-        backdropURL: String? = nil
+        backdropURL: String? = nil,
+        caption: String? = nil
     ) {
         self.id = id
         self.type = type
@@ -96,6 +140,7 @@ struct RelatedTitle: Identifiable, Equatable {
         self.rating = rating
         self.overview = overview
         self.backdropURL = backdropURL
+        self.caption = caption
     }
 
     var asMeta: NuvioMeta {
@@ -172,6 +217,7 @@ enum TmdbDetailsService {
     private static let apiBase = URL(string: "https://api.themoviedb.org/3")!
     private static let imageBase = "https://image.tmdb.org/t/p/"
     private static let localizedDetailsCache = TmdbLocalizedDetailsCache()
+    private static let movieCollectionCache = TmdbMovieCollectionCache()
     private static let findCache = TmdbFindCache()
     private static let detailsCache = TmdbDetailsCache()
 
@@ -192,7 +238,7 @@ enum TmdbDetailsService {
     ) async -> T {
         if requestContext != nil { return await operation() }
         let store = defaults ?? ProfileSettings.current
-        let rawKey = store.string(forKey: SettingsKey.tmdbApiKey)?
+        let rawKey = ProviderCredentialStore.string(forKey: SettingsKey.tmdbApiKey, in: store)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let keys = [
             SettingsKey.tmdbUseTrailers, SettingsKey.tmdbUseArtwork,
@@ -222,7 +268,7 @@ enum TmdbDetailsService {
         config.waitsForConnectivity = false
         config.requestCachePolicy = .useProtocolCachePolicy
         let totalRam = ProcessInfo.processInfo.physicalMemory
-        let isLegacyDevice = totalRam <= 2_500_000_000 // <= 2.5 GB (Apple TV HD)
+        let isLegacyDevice = totalRam <= 2_500_000_000 || !AppleTVCapability.current.supportsLiquidGlass
         config.urlCache = URLCache(
             memoryCapacity: isLegacyDevice ? (10 * 1024 * 1024) : (30 * 1024 * 1024),
             diskCapacity: isLegacyDevice ? (50 * 1024 * 1024) : (150 * 1024 * 1024),
@@ -234,6 +280,7 @@ enum TmdbDetailsService {
     static func clearCache() async {
         await findCache.clear()
         await localizedDetailsCache.clear()
+        await movieCollectionCache.clear()
         await detailsCache.clear()
         session.configuration.urlCache?.removeAllCachedResponses()
     }
@@ -247,7 +294,7 @@ enum TmdbDetailsService {
     static var currentApiKey: String? { apiKey }
     private static var apiKey: String? {
         if let requestContext { return requestContext.apiKey }
-        let key = ProfileSettings.current.string(forKey: SettingsKey.tmdbApiKey)?
+        let key = ProviderCredentialStore.string(forKey: SettingsKey.tmdbApiKey, in: ProfileSettings.current)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return key.isEmpty ? nil : key
     }
@@ -314,6 +361,16 @@ enum TmdbDetailsService {
         return nil
     }
 
+    /// The TMDB id a plugin's `getStreams` receives for an IMDb title, as on
+    /// Android: any configured TMDB key is used, nil without one or a match.
+    static func pluginTmdbId(forImdb imdbId: String, mediaType: String) async -> Int? {
+        if requestContext == nil {
+            return await withRequestContext { await pluginTmdbId(forImdb: imdbId, mediaType: mediaType) }
+        }
+        guard apiKey != nil, imdbId.hasPrefix("tt") else { return nil }
+        return await findByImdb(imdbId, mediaTypeHint: mediaType)?.id
+    }
+
     static func fetchCompanies(for meta: NuvioMeta) async -> [MetaCompany] {
         if requestContext == nil {
             return await withRequestContext { await fetchCompanies(for: meta) }
@@ -323,31 +380,32 @@ enum TmdbDetailsService {
         return await fetchCompanies(tmdbId: resolved.id, mediaType: resolved.mediaType)
     }
 
-    static func fetchTrailerYouTubeId(for meta: NuvioMeta) async -> String? {
+    static func fetchTrailerYouTubeId(for meta: NuvioMeta, language: String? = nil) async -> String? {
         if requestContext == nil {
-            return await withRequestContext { await fetchTrailerYouTubeId(for: meta) }
+            return await withRequestContext { await fetchTrailerYouTubeId(for: meta, language: language) }
         }
         guard useTrailers,
               apiKey != nil,
               let resolved = await resolveTmdbId(for: meta) else {
             return nil
         }
-        return await fetchTrailerYouTubeId(tmdbId: resolved.id, mediaType: resolved.mediaType)
+        return await fetchTrailerYouTubeId(tmdbId: resolved.id, mediaType: resolved.mediaType, language: language)
     }
 
-    static func fetchTrailerYouTubeId(tmdbId: Int, mediaType: String) async -> String? {
+    static func fetchTrailerYouTubeId(tmdbId: Int, mediaType: String, language: String? = nil) async -> String? {
         if requestContext == nil {
-            return await withRequestContext { await fetchTrailerYouTubeId(tmdbId: tmdbId, mediaType: mediaType) }
+            return await withRequestContext { await fetchTrailerYouTubeId(tmdbId: tmdbId, mediaType: mediaType, language: language) }
         }
         guard let apiKey else { return nil }
+        let targetLanguage = TmdbMetadataLanguage.normalized(language ?? preferredLanguage)
 
-        // 1. Try preferred language first
-        if let key = await fetchVideosKey(tmdbId: tmdbId, mediaType: mediaType, language: preferredLanguage, apiKey: apiKey) {
+        // 1. Try target language first
+        if let key = await fetchVideosKey(tmdbId: tmdbId, mediaType: mediaType, language: targetLanguage, apiKey: apiKey) {
             return key
         }
 
-        // 2. Fallback to en-US if preferred language differs
-        if preferredLanguage.caseInsensitiveCompare("en-US") != .orderedSame {
+        // 2. Fallback to en-US if target language differs
+        if targetLanguage.caseInsensitiveCompare("en-US") != .orderedSame {
             if let key = await fetchVideosKey(tmdbId: tmdbId, mediaType: mediaType, language: "en-US", apiKey: apiKey) {
                 return key
             }
@@ -447,7 +505,8 @@ enum TmdbDetailsService {
                     name: name,
                     role: "Director",
                     profileURL: imageURL(person.profilePath, size: "w500"),
-                    tmdbId: person.id
+                    tmdbId: person.id,
+                    credit: .director
                 )
             }
         let castPeople = (decoded.cast ?? [])
@@ -458,7 +517,8 @@ enum TmdbDetailsService {
                     name: name,
                     role: nonEmpty(person.character),
                     profileURL: imageURL(person.profilePath, size: "w500"),
-                    tmdbId: person.id
+                    tmdbId: person.id,
+                    credit: .cast
                 )
             }
 
@@ -486,9 +546,10 @@ enum TmdbDetailsService {
             guard let name = nonEmpty(creator.name) else { return nil }
             return TmdbPersonMetadata(
                 name: name,
-                role: "Creator",
+                role: TmdbPersonMetadata.creatorRole,
                 profileURL: imageURL(creator.profilePath, size: "w500"),
-                tmdbId: creator.id
+                tmdbId: creator.id,
+                credit: .creator
             )
         }
     }
@@ -504,6 +565,81 @@ enum TmdbDetailsService {
             mediaType: resolved.mediaType,
             limit: limit
         )
+    }
+
+    /// Fetches the TMDB movie collection franchise that this title belongs to,
+    /// sorted in chronological release order.
+    static func fetchCollection(for meta: NuvioMeta) async -> TmdbMovieCollection? {
+        if requestContext == nil {
+            return await withRequestContext { await fetchCollection(for: meta) }
+        }
+        guard useCollections, isEnabled, apiKey != nil else { return nil }
+        let isSeries = meta.isSeries || isSeries(meta.type)
+        guard !isSeries else { return nil }
+        guard let resolved = await resolveTmdbId(for: meta), resolved.mediaType == "movie" else { return nil }
+        guard let details = await fetchLocalizedDetails(tmdbId: resolved.id, mediaType: "movie"),
+              let belongs = details.belongsToCollection,
+              belongs.id > 0 else {
+            return nil
+        }
+        return await fetchCollectionDetails(collectionId: belongs.id, fallbackName: belongs.name)
+    }
+
+    private static func fetchCollectionDetails(
+        collectionId: Int,
+        fallbackName: String?
+    ) async -> TmdbMovieCollection? {
+        guard let apiKey else { return nil }
+        let cacheKey = "\(collectionId):\(preferredLanguage)"
+        let cacheGeneration = await movieCollectionCache.snapshotGeneration()
+        if let cached = await movieCollectionCache.value(for: cacheKey) {
+            return cached
+        }
+        var components = URLComponents(
+            url: apiBase.appendingPathComponent("collection/\(collectionId)"),
+            resolvingAgainstBaseURL: false
+        )!
+        components.queryItems = [
+            URLQueryItem(name: "api_key", value: apiKey),
+            URLQueryItem(name: "language", value: preferredLanguage)
+        ]
+        guard let url = components.url,
+              let (data, response) = try? await data(for: url),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(TmdbMovieCollectionResponse.self, from: data) else {
+            return nil
+        }
+
+        let sortedParts = (decoded.parts ?? []).sorted { a, b in
+            let dateA = a.releaseDate ?? ""
+            let dateB = b.releaseDate ?? ""
+            if dateA.isEmpty && dateB.isEmpty { return a.id < b.id }
+            if dateA.isEmpty { return false }
+            if dateB.isEmpty { return true }
+            return dateA < dateB
+        }
+
+        let items = sortedParts.compactMap { mapDiscoverItemFast($0, defaultType: "movie") }
+        guard !items.isEmpty else { return nil }
+
+        let name = (decoded.name ?? fallbackName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let collectionName = (name?.isEmpty == false)
+            ? name!
+            : L10n.string("settings_tmdb_module_collections", fallback: "Collections")
+
+        let result = TmdbMovieCollection(
+            id: decoded.id,
+            name: collectionName,
+            overview: decoded.overview?.trimmingCharacters(in: .whitespacesAndNewlines),
+            posterURL: imageURL(decoded.posterPath, size: "w500"),
+            backdropURL: imageURL(decoded.backdropPath, size: "w1280"),
+            items: items
+        )
+
+        await movieCollectionCache.insert(result, for: cacheKey, ifGeneration: cacheGeneration)
+        return result
     }
 
     /// Fetches full season and episode listings from TMDB, enabling unreleased/TBD episodes
@@ -679,7 +815,7 @@ enum TmdbDetailsService {
             return cached
         }
 
-        let key = defaults.string(forKey: SettingsKey.tmdbApiKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = ProviderCredentialStore.string(forKey: SettingsKey.tmdbApiKey, in: defaults)?.trimmingCharacters(in: .whitespacesAndNewlines)
             ?? apiKey ?? ""
         guard !key.isEmpty else { return nil }
 
@@ -810,11 +946,27 @@ enum TmdbDetailsService {
             status: meta.status,
             videos: meta.videos,
             trailerYtIds: meta.trailerYtIds,
+            trailerStreams: meta.trailerStreams,
             externalRatings: meta.externalRatings,
             posterShape: meta.posterShape,
             isFromAddon: meta.isFromAddon,
             landscapePosterUrl: nonEmpty(meta.landscapePosterUrl)
         )
+    }
+
+    /// The backdrop and title logo of a TMDB title, by id and nothing else
+    /// (no titles or descriptions). Used for AniList films that TheTVDB has
+    /// no pictures of. nil without TMDB, its key, or TMDB artwork turned on.
+    static func artwork(tmdbId: Int, mediaType: String) async -> (background: String?, logo: String?)? {
+        if requestContext == nil {
+            return await withRequestContext { await artwork(tmdbId: tmdbId, mediaType: mediaType) }
+        }
+        guard isEnabled, apiKey != nil, useArtwork, tmdbId > 0,
+              let details = await fetchLocalizedDetails(tmdbId: tmdbId, mediaType: mediaType) else { return nil }
+        let background = imageURL(details.backdropPath, size: "w1280")
+        let logo = imageURL(preferredLogoPath(from: details.images?.logos), size: "w500")
+        guard background != nil || logo != nil else { return nil }
+        return (background, logo)
     }
 
     /// Applies the lightweight TMDB title/description/artwork enrichment to
@@ -1745,6 +1897,33 @@ private actor TmdbFindCache {
     }
 }
 
+private actor TmdbMovieCollectionCache {
+    private var values = TmdbResponseCache<TmdbMovieCollection>(capacity: 128)
+    private var generation: UInt64 = 0
+
+    func snapshotGeneration() -> UInt64 {
+        generation
+    }
+
+    func value(for key: String) -> TmdbMovieCollection? {
+        values.value(for: key)
+    }
+
+    func insert(
+        _ value: TmdbMovieCollection,
+        for key: String,
+        ifGeneration expectedGeneration: UInt64
+    ) {
+        guard generation == expectedGeneration else { return }
+        values.insert(value, for: key)
+    }
+
+    func clear() {
+        generation &+= 1
+        values.removeAll()
+    }
+}
+
 private actor TmdbLocalizedDetailsCache {
     private var values = TmdbResponseCache<TmdbLocalizedDetailsResponse>(capacity: 256)
     private var generation: UInt64 = 0
@@ -1772,6 +1951,34 @@ private actor TmdbLocalizedDetailsCache {
     }
 }
 
+private struct TmdbBelongsToCollectionDTO: Decodable {
+    let id: Int
+    let name: String?
+    let posterPath: String?
+    let backdropPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case posterPath = "poster_path"
+        case backdropPath = "backdrop_path"
+    }
+}
+
+private struct TmdbMovieCollectionResponse: Decodable {
+    let id: Int
+    let name: String?
+    let overview: String?
+    let posterPath: String?
+    let backdropPath: String?
+    let parts: [TmdbListItem]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, overview, parts
+        case posterPath = "poster_path"
+        case backdropPath = "backdrop_path"
+    }
+}
+
 private struct TmdbLocalizedDetailsResponse: Decodable {
     let title: String?
     let name: String?
@@ -1786,6 +1993,7 @@ private struct TmdbLocalizedDetailsResponse: Decodable {
     let genres: [TmdbGenreDTO]?
     let contentRatings: TmdbTvContentRatingsContainer?
     let releaseDates: TmdbMovieReleaseDatesContainer?
+    let belongsToCollection: TmdbBelongsToCollectionDTO?
 
     enum CodingKeys: String, CodingKey {
         case title, name, overview, genres, translations
@@ -1797,6 +2005,7 @@ private struct TmdbLocalizedDetailsResponse: Decodable {
         case images
         case contentRatings = "content_ratings"
         case releaseDates = "release_dates"
+        case belongsToCollection = "belongs_to_collection"
     }
 }
 
@@ -1883,6 +2092,149 @@ private struct TmdbCompanyDTO: Decodable {
     }
 }
 
+// MARK: - Surprise Me
+
+extension TmdbDetailsService {
+    /// TMDB's movie genre ids, with the English names Nuvio's catalogs use.
+    static let surpriseMeMovieGenres: [Int: String] = [
+        28: "Action", 12: "Adventure", 16: "Animation", 35: "Comedy", 80: "Crime",
+        99: "Documentary", 18: "Drama", 10751: "Family", 14: "Fantasy", 36: "History",
+        27: "Horror", 10402: "Music", 9648: "Mystery", 10749: "Romance", 878: "Sci-Fi",
+        10770: "TV Movie", 53: "Thriller", 10752: "War", 37: "Western",
+    ]
+
+    static func surpriseMeGenreID(for name: String, series: Bool = false) -> Int? {
+        let key = TasteProfile.normalized(name)
+        // TMDB joins some genres for TV: "Action & Adventure", "Sci-Fi & Fantasy", "War & Politics".
+        if series, let joined = ["adventure": 10759, "fantasy": 10765, "politics": 10768][key] { return joined }
+        let genres = series ? surpriseMeTVGenres : surpriseMeMovieGenres
+        return genres.first { TasteProfile.normalized($0.value) == key }?.key
+    }
+
+    /// Whether TMDB is turned on with a key in Settings > Integrations.
+    static var isAvailableForSurpriseMe: Bool { isEnabled && apiKey != nil }
+
+    /// Movies or series TMDB recommends to people who liked `meta`, of the same kind.
+    static func surpriseMeRecommendations(for meta: NuvioMeta) async -> [NuvioMeta] {
+        guard isEnabled, let apiKey, let resolved = await resolveTmdbId(for: meta) else { return [] }
+        if resolved.mediaType == "tv" {
+            return await surpriseMeTitles(
+                path: "tv/\(resolved.id)/recommendations", query: [:], apiKey: apiKey, type: "series"
+            )
+        }
+        return await surpriseMeMovies(path: "movie/\(resolved.id)/recommendations", query: [:], apiKey: apiKey)
+    }
+
+    /// The movie TMDB finds for a title the AI suggested, or nil when there is
+    /// no match. With a year, the release year must be within one year of it.
+    static func surpriseMeFindMovie(title: String, year: Int?) async -> NuvioMeta? {
+        guard isEnabled, let apiKey else { return nil }
+        var query = ["query": title, "include_adult": "false"]
+        if let year { query["year"] = String(year) }
+        var results = await surpriseMeMovies(path: "search/movie", query: query, apiKey: apiKey)
+        if results.isEmpty, year != nil {
+            // Release years differ between countries; try again without it.
+            query["year"] = nil
+            results = await surpriseMeMovies(path: "search/movie", query: query, apiKey: apiKey)
+        }
+        let wanted = title.lowercased().filter { $0.isLetter || $0.isNumber }
+        return results.first { meta in
+            let yearMatches = year == nil || meta.year.map { abs($0 - year!) <= 1 } == true
+            let name = meta.name.lowercased().filter { $0.isLetter || $0.isNumber }
+            return yearMatches && (name == wanted || results.count == 1)
+        } ?? results.first { meta in
+            year != nil && meta.year.map { abs($0 - year!) <= 1 } == true
+        }
+    }
+
+    /// Well-rated movies (or series) in any of `genres`, most popular first.
+    static func surpriseMeDiscover(genres: [String], page: Int = 1, series: Bool = false) async -> [NuvioMeta] {
+        guard isEnabled, let apiKey else { return [] }
+        let ids = Array(Set(genres.compactMap { surpriseMeGenreID(for: $0, series: series) })).sorted()
+        guard !ids.isEmpty else { return [] }
+        return await surpriseMeTitles(path: series ? "discover/tv" : "discover/movie", query: [
+            "with_genres": ids.map(String.init).joined(separator: "|"),
+            "sort_by": "popularity.desc",
+            "vote_average.gte": "6.5",
+            // Series get fewer votes than movies.
+            "vote_count.gte": series ? "150" : "300",
+            "page": String(max(1, page)),
+        ], apiKey: apiKey, type: series ? "series" : "movie")
+    }
+
+    /// TMDB's TV genre ids, with the names Nuvio's catalogs use.
+    static let surpriseMeTVGenres: [Int: String] = [
+        10759: "Action", 16: "Animation", 35: "Comedy", 80: "Crime", 99: "Documentary",
+        18: "Drama", 10751: "Family", 10762: "Kids", 9648: "Mystery", 10763: "News",
+        10764: "Reality", 10765: "Sci-Fi", 10766: "Soap", 10767: "Talk", 10768: "War", 37: "Western",
+    ]
+
+    /// The series TMDB finds for a title the AI suggested, or nil when there is
+    /// no match. With a year, the first air year must be within one year of it.
+    static func surpriseMeFindSeries(title: String, year: Int?) async -> NuvioMeta? {
+        guard isEnabled, let apiKey else { return nil }
+        var query = ["query": title, "include_adult": "false"]
+        if let year { query["first_air_date_year"] = String(year) }
+        var results = await surpriseMeTitles(path: "search/tv", query: query, apiKey: apiKey, type: "series")
+        if results.isEmpty, year != nil {
+            query["first_air_date_year"] = nil
+            results = await surpriseMeTitles(path: "search/tv", query: query, apiKey: apiKey, type: "series")
+        }
+        return bestMatch(in: results, title: title, year: year)
+    }
+
+    private static func bestMatch(in results: [NuvioMeta], title: String, year: Int?) -> NuvioMeta? {
+        let wanted = title.lowercased().filter { $0.isLetter || $0.isNumber }
+        func yearMatches(_ meta: NuvioMeta) -> Bool {
+            guard let year else { return true }
+            return meta.year.map { abs($0 - year) <= 1 } == true
+        }
+        return results.first { meta in
+            let name = meta.name.lowercased().filter { $0.isLetter || $0.isNumber }
+            return yearMatches(meta) && (name == wanted || results.count == 1)
+        } ?? results.first { year != nil && yearMatches($0) }
+    }
+
+    private static func surpriseMeMovies(path: String, query: [String: String], apiKey: String) async -> [NuvioMeta] {
+        await surpriseMeTitles(path: path, query: query, apiKey: apiKey, type: "movie")
+    }
+
+    private static func surpriseMeTitles(
+        path: String,
+        query: [String: String],
+        apiKey: String,
+        type: String
+    ) async -> [NuvioMeta] {
+        var components = URLComponents(url: apiBase.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "api_key", value: apiKey),
+            URLQueryItem(name: "language", value: preferredLanguage),
+        ] + query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        guard let url = components.url,
+              let (data, response) = try? await data(for: url),
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(TmdbPagedResults.self, from: data) else { return [] }
+        return decoded.results.compactMap { item in
+            let name = (item.title ?? item.name)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard item.id > 0, !name.isEmpty else { return nil }
+            return NuvioMeta(
+                id: "tmdb:\(item.id)",
+                name: name,
+                description: item.overview?.trimmingCharacters(in: .whitespacesAndNewlines),
+                posterUrl: imageURL(item.posterPath, size: "w500"),
+                backgroundUrl: imageURL(item.backdropPath, size: "w1280"),
+                tmdbId: item.id,
+                type: type,
+                year: (item.releaseDate ?? item.firstAirDate).flatMap { Int($0.prefix(4)) },
+                genres: (item.genreIds ?? []).compactMap {
+                    (type == "series" ? surpriseMeTVGenres : surpriseMeMovieGenres)[$0]
+                },
+                rating: item.voteAverage.flatMap { $0 > 0 ? $0 : nil }
+            )
+        }
+    }
+}
+
 private struct TmdbPagedResults: Decodable {
     let results: [TmdbListItem]
 }
@@ -1903,6 +2255,7 @@ private struct TmdbListItem: Decodable {
     let firstAirDate: String?
     let voteAverage: Double?
     let mediaType: String?
+    var genreIds: [Int]? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, name, overview
@@ -1912,6 +2265,7 @@ private struct TmdbListItem: Decodable {
         case firstAirDate = "first_air_date"
         case voteAverage = "vote_average"
         case mediaType = "media_type"
+        case genreIds = "genre_ids"
     }
 }
 
@@ -2021,6 +2375,53 @@ enum MdbListDetailsService {
         }
     }
 
+    private struct BatchRequest: Encodable {
+        let ids: [String]
+    }
+
+    private struct BatchItemIDs: Decodable {
+        let imdb: String?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            imdb = try? container.decodeIfPresent(String.self, forKey: .imdb)
+        }
+
+        private enum CodingKeys: String, CodingKey { case imdb }
+    }
+
+    private struct BatchItemResponse: Decodable {
+        let ratings: [TitleRating]?
+        let error: String?
+        let imdbIdSnake: String?
+        let imdbIdFlat: String?
+        let ids: BatchItemIDs?
+
+        var resolvedImdbID: String? {
+            for candidate in [imdbIdSnake, imdbIdFlat, ids?.imdb] {
+                if let match = MdbListDetailsService.extractImdbID(fromRaw: candidate) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            ratings = try? container.decodeIfPresent([TitleRating].self, forKey: .ratings)
+            error = try? container.decodeIfPresent(String.self, forKey: .error)
+            imdbIdSnake = try? container.decodeIfPresent(String.self, forKey: .imdbIdSnake)
+            imdbIdFlat = try? container.decodeIfPresent(String.self, forKey: .imdbIdFlat)
+            ids = try? container.decodeIfPresent(BatchItemIDs.self, forKey: .ids)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case ratings, error, ids
+            case imdbIdSnake = "imdb_id"
+            case imdbIdFlat = "imdbid"
+        }
+    }
+
     /// What one title request came back with.
     enum TitleResult: Equatable, Sendable {
         /// Every rating MDBList has for the title, by provider.
@@ -2033,23 +2434,19 @@ enum MdbListDetailsService {
         case failed
     }
 
-    /// Reads a title response. Unknown sources, missing values and values
-    /// off their provider's scale are left out; zero means "no rating".
-    static func titleResult(status: Int, data: Data) -> TitleResult {
-        let response = try? JSONDecoder().decode(TitleResponse.self, from: data)
-        let error = response?.error?.lowercased()
-        if status == 429 || error?.contains("limit") == true { return .limitReached }
-        guard status == 200 else {
-            // Only an error body is searched for the limit message; a title's
-            // own text (a description) never is.
-            let body = String(data: data.prefix(512), encoding: .utf8)?.lowercased() ?? ""
-            if body.contains("limit") { return .limitReached }
-            return status == 404 ? .notFound : .failed
-        }
-        guard let response else { return .failed }
-        if let error { return error.contains("not found") ? .notFound : .failed }
+    /// What a batch POST request (`/{provider}/{mediaType}/`) came back with.
+    enum BatchResult: Equatable, Sendable {
+        /// Ratings keyed by canonical `tt...` IMDb ID.
+        case items([String: [String: Double]])
+        /// The API key's daily request limit is used up.
+        case limitReached
+        /// A network or server error: try again later.
+        case failed
+    }
+
+    private static func mappedRatings(from rawRatings: [TitleRating]) -> [String: Double] {
         var values: [String: Double] = [:]
-        for rating in response.ratings ?? [] {
+        for rating in rawRatings {
             guard let source = rating.source, let mapped = Self.provider(forSource: source),
                   values[mapped] == nil else { continue }
             var candidate = rating.value
@@ -2058,12 +2455,76 @@ enum MdbListDetailsService {
                   value <= maximumValue(for: mapped) else { continue }
             values[mapped] = value
         }
-        return .ratings(values)
+        return values
+    }
+
+    private static func bodyIndicatesRateLimit(status: Int, data: Data, errorMessage: String?) -> Bool {
+        if status == 429 || errorMessage?.lowercased().contains("limit") == true {
+            return true
+        }
+        guard status != 200 else { return false }
+        let body = String(data: data.prefix(512), encoding: .utf8)?.lowercased() ?? ""
+        return body.contains("limit")
+    }
+
+    /// Reads a title response. Unknown sources, missing values and values
+    /// off their provider's scale are left out; zero means "no rating".
+    static func titleResult(status: Int, data: Data) -> TitleResult {
+        let response = try? JSONDecoder().decode(TitleResponse.self, from: data)
+        let error = response?.error?.lowercased()
+        if bodyIndicatesRateLimit(status: status, data: data, errorMessage: error) {
+            return .limitReached
+        }
+        guard status == 200 else {
+            return status == 404 ? .notFound : .failed
+        }
+        guard let response else { return .failed }
+        if let error { return error.contains("not found") ? .notFound : .failed }
+        return .ratings(mappedRatings(from: response.ratings ?? []))
+    }
+
+    /// Reads a batch POST response (`POST /imdb/{mediaType}/?apikey=...`).
+    static func batchResult(status: Int, data: Data) -> BatchResult {
+        if status == 429 { return .limitReached }
+        if status != 200 {
+            let error = (try? JSONDecoder().decode(TitleResponse.self, from: data))?.error
+            return bodyIndicatesRateLimit(status: status, data: data, errorMessage: error) ? .limitReached : .failed
+        }
+        guard let decodedItems = try? JSONDecoder().decode([BatchItemResponse].self, from: data) else {
+            let error = (try? JSONDecoder().decode(TitleResponse.self, from: data))?.error
+            if error?.lowercased().contains("limit") == true { return .limitReached }
+            return .failed
+        }
+        var mapped: [String: [String: Double]] = [:]
+        mapped.reserveCapacity(decodedItems.count)
+        for item in decodedItems {
+            if let error = item.error?.lowercased() {
+                if error.contains("limit") { return .limitReached }
+                if error.contains("not found") { continue }
+                return .failed
+            }
+            guard let imdbID = item.resolvedImdbID else { continue }
+            mapped[imdbID] = mappedRatings(from: item.ratings ?? [])
+        }
+        return .items(mapped)
     }
 
     /// One request for every rating of a title (the per-provider endpoint
     /// cost up to nine requests per title against the daily limit).
+    /// An empty `apiKey` asks with the connected MDBList account instead, as
+    /// the desktop app does: a key overrides the account when both exist.
     static func requestTitleRatings(imdbID: String, mediaType: String, apiKey: String) async -> TitleResult {
+        guard !apiKey.isEmpty else {
+            let service = MdbListAuthService(profileScope: MdbListRuntimeSession.profileScope())
+            guard service.hasOAuthAuthorization(),
+                  let response = try? await service.authorizedRequest(
+                    path: "/imdb/\(mediaType)/\(imdbID)",
+                    method: .get
+                  ) else {
+                return .failed
+            }
+            return titleResult(status: response.statusCode, data: response.data)
+        }
         var components = URLComponents()
         components.scheme = "https"
         components.host = "api.mdblist.com"
@@ -2081,12 +2542,88 @@ enum MdbListDetailsService {
         }
     }
 
-    static func fetchRatings(for meta: NuvioMeta) async -> [NuvioExternalRating] {
-        let defaults = ProfileSettings.current
+    /// Batch POST request (`POST /imdb/{mediaType}/`) fetching up to 200 titles
+    /// in a single HTTP request (matching Android TV's MdbListRatingsClient).
+    static func requestBatchRatings(imdbIDs: [String], mediaType: String, apiKey: String) async -> BatchResult {
+        guard !imdbIDs.isEmpty else { return .items([:]) }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "api.mdblist.com"
+        components.path = "/imdb/\(mediaType)/"
+        components.queryItems = [URLQueryItem(name: "apikey", value: apiKey)]
+        guard let url = components.url,
+              let body = try? JSONEncoder().encode(BatchRequest(ids: imdbIDs)) else { return .failed }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = body
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return batchResult(status: (response as? HTTPURLResponse)?.statusCode ?? 0, data: data)
+        } catch {
+            return .failed
+        }
+    }
+
+    /// Prefetches MDBList ratings for multiple catalog items via batch POST requests
+    /// without calling per-title Stremio rating add-ons.
+    static func prefetchBatchRatings(for metas: [NuvioMeta], defaults: UserDefaults = ProfileSettings.current) async {
         guard defaults.bool(forKey: SettingsKey.mdbListEnabled),
-              let apiKey = defaults.string(forKey: SettingsKey.mdbListApiKey)?
+              let apiKey = ProviderCredentialStore.string(forKey: SettingsKey.mdbListApiKey, in: defaults)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
               !apiKey.isEmpty else {
+            return
+        }
+        let hasEnabledProvider = providerPriorityOrder.contains { provider in
+            guard let key = providerSettings[provider] else { return false }
+            return defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
+        }
+        guard hasEnabledProvider else { return }
+
+        var seen = Set<String>()
+        var targets: [(imdbID: String, mediaType: String)] = []
+        targets.reserveCapacity(metas.count)
+        for meta in metas {
+            guard let imdbID = extractImdbID(from: meta) else { continue }
+            let mediaType = meta.isSeries ? "show" : "movie"
+            let dedupeKey = "\(mediaType):\(imdbID)"
+            if seen.insert(dedupeKey).inserted {
+                targets.append((imdbID, mediaType))
+            }
+        }
+        guard !targets.isEmpty else { return }
+        await MdbListRatingsStore.shared.prefetchBatch(titles: targets, apiKey: apiKey)
+    }
+
+    /// MDBList's ratings; with MyAnimeList on, the MAL score straight from MAL instead of
+    /// MDBList's copy (MDBList's stays when MAL has none to give).
+    static func fetchRatings(for meta: NuvioMeta) async -> [NuvioExternalRating] {
+        let defaults = ProfileSettings.current
+        let malKey = providerSettings[providerMyAnimeList] ?? ""
+        let showsMAL = defaults.object(forKey: malKey) == nil || defaults.bool(forKey: malKey)
+        async let ownMAL = ownMALScore(for: meta, shows: showsMAL)
+        var ratings = await mdbListRatings(for: meta)
+        guard let mal = await ownMAL else { return ratings }
+        ratings.removeAll { $0.source == providerMyAnimeList }
+        ratings.append(mal)
+        return ratings.sorted {
+            (providerPriorityOrder.firstIndex(of: $0.source) ?? Int.max) < (providerPriorityOrder.firstIndex(of: $1.source) ?? Int.max)
+        }
+    }
+
+    private static func ownMALScore(for meta: NuvioMeta, shows: Bool) async -> NuvioExternalRating? {
+        guard shows else { return nil }
+        return await MALCatalogs.seriesScore(for: meta)
+    }
+
+    private static func mdbListRatings(for meta: NuvioMeta) async -> [NuvioExternalRating] {
+        let defaults = ProfileSettings.current
+        let apiKey = ProviderCredentialStore.string(forKey: SettingsKey.mdbListApiKey, in: defaults)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard defaults.bool(forKey: SettingsKey.mdbListEnabled),
+              !apiKey.isEmpty || MdbListRuntimeSession.isAuthenticated(in: defaults) else {
             return []
         }
 
@@ -2110,11 +2647,23 @@ enum MdbListDetailsService {
         }
     }
 
+    /// `fetchRatings(for:)`, or nothing without a title to ask about.
+    static func fetchRatings(forOptional meta: NuvioMeta?) async -> [NuvioExternalRating] {
+        guard let meta else { return [] }
+        return await fetchRatings(for: meta)
+    }
+
+    private static func extractImdbID(fromRaw candidate: String?) -> String? {
+        guard let candidate,
+              let range = candidate.range(of: #"tt\d+"#, options: .regularExpression) else { return nil }
+        return String(candidate[range])
+    }
+
     private static func extractImdbID(from meta: NuvioMeta) -> String? {
-        let candidates = [meta.imdbId, meta.id].compactMap { $0 }
-        for candidate in candidates {
-            guard let range = candidate.range(of: #"tt\d+"#, options: .regularExpression) else { continue }
-            return String(candidate[range])
+        for candidate in [meta.imdbId, meta.id] {
+            if let match = extractImdbID(fromRaw: candidate) {
+                return match
+            }
         }
         return nil
     }
@@ -2123,7 +2672,8 @@ enum MdbListDetailsService {
 private let mdbListLog = Logger(subsystem: "com.pyksel.nuviotvos", category: "mdblist")
 
 /// MDBList ratings by title, shared by the hero and Details:
-/// - one request per title for every provider;
+/// - coalesces nearby lookups into one batch POST request (`POST /imdb/{mediaType}/`)
+///   for up to 200 titles at a time, falling back to a single GET for 1 title;
 /// - kept on disk for a day (a title MDBList doesn't know for six hours),
 ///   so browsing the same rows again costs nothing;
 /// - one request at a time per title;
@@ -2136,20 +2686,40 @@ actor MdbListRatingsStore {
     static let notFoundLifetime: TimeInterval = 6 * 60 * 60
     static let limitPause: TimeInterval = 60 * 60
     static let maxEntries = 4_000
+    static let maxBatchSize = 200
+    static let batchWindowNanoseconds: UInt64 = 50_000_000
 
     struct Entry: Codable, Equatable, Sendable {
         let storedAt: Date
         let ratings: [String: Double]
     }
 
+    private struct BatchGroupKey: Hashable, Sendable {
+        let mediaType: String
+        let apiKey: String
+    }
+
     private let fileURL: URL?
+    private let batchWindowNanoseconds: UInt64
+    private let customSingleRequest: (@Sendable (String, String, String) async -> MdbListDetailsService.TitleResult)?
+    private let customBatchRequest: (@Sendable ([String], String, String) async -> MdbListDetailsService.BatchResult)?
     private var entries: [String: Entry]?
     private var inflight: [String: Task<MdbListDetailsService.TitleResult, Never>] = [:]
+    private var pendingCoalesceIDs: [BatchGroupKey: [String]] = [:]
+    private var pendingCoalesceTasks: [BatchGroupKey: Task<[String: MdbListDetailsService.TitleResult], Never>] = [:]
     private var pausedUntil: Date?
     private var saveTask: Task<Void, Never>?
 
-    init(fileURL: URL? = MdbListRatingsStore.defaultFileURL) {
+    init(
+        fileURL: URL? = MdbListRatingsStore.defaultFileURL,
+        batchWindowNanoseconds: UInt64 = MdbListRatingsStore.batchWindowNanoseconds,
+        singleRequest: (@Sendable (String, String, String) async -> MdbListDetailsService.TitleResult)? = nil,
+        batchRequest: (@Sendable ([String], String, String) async -> MdbListDetailsService.BatchResult)? = nil
+    ) {
         self.fileURL = fileURL
+        self.batchWindowNanoseconds = batchWindowNanoseconds
+        self.customSingleRequest = singleRequest
+        self.customBatchRequest = batchRequest
     }
 
     static var defaultFileURL: URL? {
@@ -2167,26 +2737,196 @@ actor MdbListRatingsStore {
     /// can't be had right now.
     func ratings(imdbID: String, mediaType: String, apiKey: String,
                  request: (@Sendable () async -> MdbListDetailsService.TitleResult)? = nil) async -> [String: Double]? {
-        let key = "\(mediaType):\(imdbID)"
+        let cacheKey = "\(mediaType):\(imdbID)"
+        let inflightKey = "\(cacheKey):\(apiKey)"
         loadIfNeeded()
         let now = Date()
-        let stored = entries?[key]
+        let stored = entries?[cacheKey]
         if let stored, Self.isFresh(stored, now: now) { return stored.ratings }
         if let pausedUntil, pausedUntil > now { return stored?.ratings }
 
         let task: Task<MdbListDetailsService.TitleResult, Never>
-        if let running = inflight[key] {
+        if let running = inflight[inflightKey] {
             task = running
+        } else if let request {
+            task = Task { await request() }
+            inflight[inflightKey] = task
         } else {
-            let fetch: @Sendable () async -> MdbListDetailsService.TitleResult = request ?? {
-                await MdbListDetailsService.requestTitleRatings(imdbID: imdbID, mediaType: mediaType, apiKey: apiKey)
-            }
-            task = Task { await fetch() }
-            inflight[key] = task
+            task = enqueueCoalescedTask(imdbID: imdbID, mediaType: mediaType, apiKey: apiKey, inflightKey: inflightKey)
         }
         let result = await task.value
-        if inflight[key] == task { inflight[key] = nil }
+        if inflight[inflightKey] == task { inflight[inflightKey] = nil }
+        return applyTitleResult(result, for: cacheKey, fallbackStored: stored?.ratings)
+    }
 
+    /// Batch-prefetches uncached MDBList titles grouped by media type (up to 200
+    /// IDs per HTTP POST) and shares in-flight tasks with `ratings(...)`.
+    func prefetchBatch(
+        titles: [(imdbID: String, mediaType: String)],
+        apiKey: String
+    ) async {
+        loadIfNeeded()
+        let now = Date()
+        guard pausedUntil.map({ $0 <= now }) ?? true else { return }
+
+        var byMediaType: [String: [String]] = [:]
+        var seenKeys = Set<String>()
+        for (imdbID, mediaType) in titles {
+            let cacheKey = "\(mediaType):\(imdbID)"
+            let inflightKey = "\(cacheKey):\(apiKey)"
+            guard seenKeys.insert(cacheKey).inserted else { continue }
+            if let stored = entries?[cacheKey], Self.isFresh(stored, now: now) { continue }
+            if inflight[inflightKey] != nil { continue }
+            let groupKey = BatchGroupKey(mediaType: mediaType, apiKey: apiKey)
+            if pendingCoalesceIDs[groupKey]?.contains(imdbID) == true { continue }
+            byMediaType[mediaType, default: []].append(imdbID)
+        }
+        guard !byMediaType.isEmpty else { return }
+
+        let singleFetcher = resolvedSingleRequest
+        let batchFetcher = resolvedBatchRequest
+
+        for mediaType in byMediaType.keys.sorted() {
+            guard let ids = byMediaType[mediaType], !ids.isEmpty else { continue }
+            for start in stride(from: 0, to: ids.count, by: Self.maxBatchSize) {
+                guard !Task.isCancelled else { return }
+                if let pausedUntil, pausedUntil > Date() { return }
+                let end = min(ids.count, start + Self.maxBatchSize)
+                let chunk = Array(ids[start..<end])
+                let chunkTask = Task<[String: MdbListDetailsService.TitleResult], Never> {
+                    await Self.executeGroupRequest(
+                        ids: chunk,
+                        mediaType: mediaType,
+                        apiKey: apiKey,
+                        singleRequest: singleFetcher,
+                        batchRequest: batchFetcher
+                    )
+                }
+                var registeredTasks: [(imdbID: String, cacheKey: String, inflightKey: String, task: Task<MdbListDetailsService.TitleResult, Never>)] = []
+                registeredTasks.reserveCapacity(chunk.count)
+                for imdbID in chunk {
+                    let cacheKey = "\(mediaType):\(imdbID)"
+                    let inflightKey = "\(cacheKey):\(apiKey)"
+                    let perKeyTask = Task<MdbListDetailsService.TitleResult, Never> {
+                        let map = await chunkTask.value
+                        return map[imdbID] ?? .failed
+                    }
+                    inflight[inflightKey] = perKeyTask
+                    registeredTasks.append((imdbID, cacheKey, inflightKey, perKeyTask))
+                }
+                let results = await chunkTask.value
+                for (imdbID, cacheKey, inflightKey, perKeyTask) in registeredTasks {
+                    if inflight[inflightKey] == perKeyTask { inflight[inflightKey] = nil }
+                    _ = applyTitleResult(
+                        results[imdbID] ?? .failed,
+                        for: cacheKey,
+                        fallbackStored: entries?[cacheKey]?.ratings
+                    )
+                }
+            }
+        }
+    }
+
+    private func enqueueCoalescedTask(
+        imdbID: String,
+        mediaType: String,
+        apiKey: String,
+        inflightKey: String
+    ) -> Task<MdbListDetailsService.TitleResult, Never> {
+        let groupKey = BatchGroupKey(mediaType: mediaType, apiKey: apiKey)
+        var ids = pendingCoalesceIDs[groupKey] ?? []
+        if !ids.contains(imdbID) {
+            ids.append(imdbID)
+            pendingCoalesceIDs[groupKey] = ids
+        }
+
+        let groupTask: Task<[String: MdbListDetailsService.TitleResult], Never>
+        if let existing = pendingCoalesceTasks[groupKey] {
+            groupTask = existing
+        } else {
+            let delayNanoseconds = batchWindowNanoseconds
+            let task = Task<[String: MdbListDetailsService.TitleResult], Never> { [self] in
+                if delayNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: delayNanoseconds)
+                } else {
+                    await Task.yield()
+                }
+                return await self.flushCoalesceGroup(groupKey)
+            }
+            pendingCoalesceTasks[groupKey] = task
+            groupTask = task
+        }
+
+        let perKeyTask = Task<MdbListDetailsService.TitleResult, Never> {
+            let map = await groupTask.value
+            return map[imdbID] ?? .failed
+        }
+        inflight[inflightKey] = perKeyTask
+        return perKeyTask
+    }
+
+    private var resolvedSingleRequest: @Sendable (String, String, String) async -> MdbListDetailsService.TitleResult {
+        customSingleRequest ?? { imdbID, mediaType, apiKey in
+            await MdbListDetailsService.requestTitleRatings(imdbID: imdbID, mediaType: mediaType, apiKey: apiKey)
+        }
+    }
+
+    private var resolvedBatchRequest: @Sendable ([String], String, String) async -> MdbListDetailsService.BatchResult {
+        customBatchRequest ?? { imdbIDs, mediaType, apiKey in
+            await MdbListDetailsService.requestBatchRatings(imdbIDs: imdbIDs, mediaType: mediaType, apiKey: apiKey)
+        }
+    }
+
+    private func flushCoalesceGroup(_ groupKey: BatchGroupKey) async -> [String: MdbListDetailsService.TitleResult] {
+        let ids = pendingCoalesceIDs.removeValue(forKey: groupKey) ?? []
+        pendingCoalesceTasks[groupKey] = nil
+        guard !ids.isEmpty else { return [:] }
+        return await Self.executeGroupRequest(
+            ids: ids,
+            mediaType: groupKey.mediaType,
+            apiKey: groupKey.apiKey,
+            singleRequest: resolvedSingleRequest,
+            batchRequest: resolvedBatchRequest
+        )
+    }
+
+    private nonisolated static func executeGroupRequest(
+        ids: [String],
+        mediaType: String,
+        apiKey: String,
+        singleRequest: @Sendable (String, String, String) async -> MdbListDetailsService.TitleResult,
+        batchRequest: @Sendable ([String], String, String) async -> MdbListDetailsService.BatchResult
+    ) async -> [String: MdbListDetailsService.TitleResult] {
+        guard !ids.isEmpty else { return [:] }
+        if ids.count == 1 {
+            let id = ids[0]
+            return [id: await singleRequest(id, mediaType, apiKey)]
+        }
+        var combined: [String: MdbListDetailsService.TitleResult] = [:]
+        combined.reserveCapacity(ids.count)
+        for start in stride(from: 0, to: ids.count, by: maxBatchSize) {
+            let end = min(ids.count, start + maxBatchSize)
+            let chunk = Array(ids[start..<end])
+            let result = await batchRequest(chunk, mediaType, apiKey)
+            switch result {
+            case .items(let map):
+                for id in chunk {
+                    combined[id] = map[id].map { .ratings($0) } ?? .notFound
+                }
+            case .limitReached:
+                for id in chunk { combined[id] = .limitReached }
+            case .failed:
+                for id in chunk { combined[id] = .failed }
+            }
+        }
+        return combined
+    }
+
+    private func applyTitleResult(
+        _ result: MdbListDetailsService.TitleResult,
+        for key: String,
+        fallbackStored: [String: Double]?
+    ) -> [String: Double]? {
         switch result {
         case .ratings(let ratings):
             store(Entry(storedAt: Date(), ratings: ratings), for: key)
@@ -2199,9 +2939,9 @@ actor MdbListRatingsStore {
                 mdbListLog.notice("MDBList daily request limit reached; ratings paused for an hour")
             }
             pausedUntil = Date().addingTimeInterval(Self.limitPause)
-            return stored?.ratings
+            return fallbackStored
         case .failed:
-            return stored?.ratings
+            return fallbackStored
         }
     }
 

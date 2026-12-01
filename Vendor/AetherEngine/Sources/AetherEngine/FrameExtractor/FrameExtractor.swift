@@ -43,6 +43,10 @@ public actor FrameExtractor {
     /// Set by `shutdown()`. Once true, the extractor refuses further
     /// work instead of lazily reopening a closed context.
     private var isShutDown = false
+    /// Latched once opening the stream fails due to an unsupported codec or
+    /// missing/unusable video stream parameters so callers never repeatedly open
+    /// redundant remote demuxers on streams that cannot decode stills.
+    public private(set) var isDecodeUnsupported = false
     private var admissionGeneration: UInt64 = 0
     private var isClosingAuxiliaryContext = false
     private var contextCloseTask: Task<Void, Never>?
@@ -56,7 +60,35 @@ public actor FrameExtractor {
     var isClosingContextForTesting: Bool { isClosingAuxiliaryContext }
     var isContextOpenForTesting: Bool { context.isOpen }
 
-    private var idleInterval: Duration = .seconds(10)
+    private var idleInterval: Duration
+    /// Resident extractors close sooner: a scrub moves on within seconds, and each open 4K decoder
+    /// holds 100 to 160 MB (AE#1059). `releaseDecoder()` is the faster path the engine takes.
+    nonisolated static let residentIdleInterval: Duration = .seconds(3)
+    /// Coded pixel area of the decoder as of the last finished queue job, 0 while closed. Read by
+    /// the engine's scrub decoder budget.
+    private(set) var openDecoderPixelArea = 0
+    /// The area the source decoded at the last time it was open, kept across a close so the budget
+    /// can count a decoder before it reopens.
+    private(set) var knownDecoderPixelArea = 0
+    /// Queue jobs submitted but not yet reported back. While one runs the decoder may be opening,
+    /// and `openDecoderPixelArea` cannot say so yet.
+    private(set) var queueJobsInFlight = 0
+    /// Stamped on the queue, so a report that reenters the actor late never overwrites a newer one.
+    private final class QueueStamp: @unchecked Sendable { var value = 0 }
+    private let queueStamp = QueueStamp()
+    private var lastReportedStamp = 0
+    /// What the scrub decoder budget counts for this extractor: the open area, or the last known
+    /// one while a queue job may be opening the decoder. 0 when nothing is or may be open.
+    var budgetedDecoderPixelArea: Int {
+        queueJobsInFlight > 0 ? max(openDecoderPixelArea, knownDecoderPixelArea) : openDecoderPixelArea
+    }
+    var decoderMayBeOpen: Bool { openDecoderPixelArea > 0 || queueJobsInFlight > 0 }
+
+    /// Counts this extractor's decoder as possibly open from the moment a caller decides to decode,
+    /// before the job reaches the queue. Without it two concurrent budget passes each see the other's
+    /// incoming decoder as closed and both open it (AE#1059). Paired with `endDecodeReservation()`.
+    func reserveDecode() { queueJobsInFlight += 1 }
+    func endDecodeReservation() { queueJobsInFlight -= 1 }
     private var idleTask: Task<Void, Never>?
     private var residentApproximation: (width: Int, frame: ScrubFrame)?
     nonisolated let residentIdentity: String?
@@ -65,11 +97,22 @@ public actor FrameExtractor {
         residentApproximation = nil
     }
 
+    /// Closes the decoder and demuxer but keeps the cached stills, so a repeat request for this
+    /// segment still answers without a decode. The next decode reopens lazily. Queued behind any
+    /// decode in flight, which therefore finishes first.
+    func releaseDecoder() async {
+        guard !isShutDown, decoderMayBeOpen else { return }
+        idleTask?.cancel()
+        idleTask = nil
+        let context = self.context
+        await runOnQueue { context.close() }
+    }
+
     /// Only used with a one-segment DataIOReader. No URL or provider fallback.
     /// Refined results bypass the rendered-frame cache so they carry the actual decoded PTS.
     func residentPreview(rawTarget: Double, refined: Bool, maxWidth: Int,
                                 isCancelled: @escaping @Sendable () -> Bool) async -> ScrubFrame? {
-        guard !isShutDown, !isClosingAuxiliaryContext, rawTarget.isFinite,
+        guard !isShutDown, !isClosingAuxiliaryContext, !isDecodeUnsupported, rawTarget.isFinite,
               !Task.isCancelled, !isCancelled() else { return nil }
         guard maxWidth > 0 else { return nil }
         // A cached approximation is still the latest scrub intent; retire an older refinement
@@ -86,21 +129,23 @@ public actor FrameExtractor {
             return cached.frame
         }
         let context = self.context
-        let result: ScrubFrame? = await withTaskCancellationHandler {
+        let (result, unsupported): (ScrubFrame?, Bool) = await withTaskCancellationHandler {
             await runOnQueue {
-                guard !token.isCancelled, !isCancelled() else { return nil }
-                do { try context.ensureOpen() } catch { return nil }
+                guard !token.isCancelled, !isCancelled() else { return (nil, false) }
+                let outcome = Self.openContext(context)
+                guard outcome.opened else { return (nil, outcome.unsupported) }
                 var actual: Double?
                 var didRefine = false
                 let image = context.decodeFrame(at: 0, mode: refined ? .snapshot : .thumbnail,
                     targetWidth: width, maxSize: CGSize(width: CGFloat(width), height: CGFloat(width)),
                     isCancelled: { token.isCancelled || isCancelled() }, residentTarget: rawTarget,
                     reportResidentTime: { actual = $0; didRefine = $1 })
-                guard let image, let actual, !token.isCancelled, !isCancelled() else { return nil }
-                return ScrubFrame(image: image, actualSeconds: actual, refined: didRefine)
+                guard let image, let actual, !token.isCancelled, !isCancelled() else { return (nil, false) }
+                return (ScrubFrame(image: image, actualSeconds: actual, refined: didRefine), false)
             }
         } onCancel: { token.cancel() }
         guard generation == admissionGeneration, !Task.isCancelled, !isCancelled(), !token.isCancelled else { return nil }
+        if unsupported { isDecodeUnsupported = true }
         if !refined, let result, result.image.bytesPerRow * result.image.height <= 512 * 1_024 {
             residentApproximation = (width, result)
         }
@@ -108,8 +153,10 @@ public actor FrameExtractor {
     }
 
     private init(context: FrameDecodeContext, yieldWhile: (@Sendable () -> Bool)?, residentIdentity: String? = nil,
+                 idleInterval: Duration = .seconds(10),
                  beforeContextCloseForTesting: (@Sendable () -> Void)? = nil) {
         self.context = context
+        self.idleInterval = idleInterval
         self.residentIdentity = residentIdentity
         self.yieldWhile = yieldWhile
         self.beforeContextCloseForTesting = beforeContextCloseForTesting
@@ -157,7 +204,7 @@ public actor FrameExtractor {
          residentBudget: Duration = .milliseconds(750)) {
         self.init(context: FrameDecodeContext(reader: residentReader, formatHint: formatHint,
                                               residentBudget: residentBudget),
-                  yieldWhile: nil, residentIdentity: identity)
+                  yieldWhile: nil, residentIdentity: identity, idleInterval: Self.residentIdleInterval)
     }
 
     /// Test-only construction seam for holding the serial queue at context teardown.
@@ -206,20 +253,19 @@ public actor FrameExtractor {
     /// `snapshot`, uncached (the cache keys on stream time), and with the same Dolby Vision and HDR
     /// conversion as every still.
     func snapshot(afterFirstFrameBy offset: Double, maxSize: CGSize? = nil) async -> CGImage? {
-        guard !isShutDown, !isClosingAuxiliaryContext, offset.isFinite, !Task.isCancelled else { return nil }
+        guard !isShutDown, !isClosingAuxiliaryContext, !isDecodeUnsupported, offset.isFinite, !Task.isCancelled else { return nil }
         let generation = admissionGeneration
         let context = self.context
-        let image = await runOnQueue { () -> CGImage? in
-            do { try context.ensureOpen() } catch {
-                EngineLog.emit("[FrameExtractor] open failed: \(error)", category: .swPlayback)
-                return nil
-            }
-            return context.decodeFrame(at: 0, mode: .snapshot, targetWidth: 0, maxSize: maxSize,
-                                       afterFirstFrame: offset, isCancelled: { false })
+        let outcome = await runOnQueue { () -> FrameResult in
+            let openResult = Self.openContext(context, logFailure: true)
+            guard openResult.opened else { return FrameResult(unsupported: openResult.unsupported) }
+            return FrameResult(image: context.decodeFrame(at: 0, mode: .snapshot, targetWidth: 0, maxSize: maxSize,
+                                       afterFirstFrame: offset, isCancelled: { false }))
         }
         guard generation == admissionGeneration, !Task.isCancelled else { return nil }
+        if outcome.unsupported { isDecodeUnsupported = true }
         scheduleIdleClose()
-        return image
+        return outcome.image
     }
 
     /// A still for a scrub preview over a local file, with the contract of `scrubPreviewFrame`: the
@@ -231,7 +277,7 @@ public actor FrameExtractor {
     func boundedLocalStill(at seconds: Double, refined: Bool, maxWidth: Int,
                            isCancelled: @escaping @Sendable () -> Bool) async -> (image: CGImage, decodedSeconds: Double?)? {
         boundedLocalStillCallCountForTesting += 1
-        guard !isShutDown, !isClosingAuxiliaryContext, seconds.isFinite, seconds >= 0,
+        guard !isShutDown, !isClosingAuxiliaryContext, !isDecodeUnsupported, seconds.isFinite, seconds >= 0,
               maxWidth > 0, !Task.isCancelled, !isCancelled() else { return nil }
         currentToken?.cancel()
         boundedCancellation?.cancel()
@@ -241,26 +287,25 @@ public actor FrameExtractor {
         let context = self.context
         let mode: FrameMode = refined ? .snapshot : .thumbnail
         let size = CGSize(width: maxWidth, height: maxWidth)
-        let result = await withTaskCancellationHandler {
-            await runOnQueue { () -> (image: CGImage, decodedSeconds: Double?)? in
-                if token.isCancelled || isCancelled() { return nil }
-                do { try context.ensureOpen() } catch {
-                    EngineLog.emit("[FrameExtractor] open failed: \(error)", category: .swPlayback)
-                    return nil
-                }
+        let (result, unsupported) = await withTaskCancellationHandler {
+            await runOnQueue { () -> ((image: CGImage, decodedSeconds: Double?)?, Bool) in
+                if token.isCancelled || isCancelled() { return (nil, false) }
+                let openResult = Self.openContext(context, logFailure: true)
+                guard openResult.opened else { return (nil, openResult.unsupported) }
                 var decoded: Double?
                 guard let image = context.decodeFrame(
                     at: seconds, mode: mode, targetWidth: maxWidth, maxSize: refined ? size : nil,
                     isCancelled: { token.isCancelled || isCancelled() },
                     reportDecodedTime: { decoded = $0 }, bounded: true),
-                    !token.isCancelled, !isCancelled() else { return nil }
-                return (image, decoded)
+                    !token.isCancelled, !isCancelled() else { return (nil, false) }
+                return ((image, decoded), false)
             }
         } onCancel: {
             token.cancel()
         }
         guard generation == admissionGeneration, !isShutDown, !isClosingAuxiliaryContext,
               !Task.isCancelled, !isCancelled(), !token.isCancelled else { return nil }
+        if unsupported { isDecodeUnsupported = true }
         scheduleIdleClose()
         return result
     }
@@ -275,7 +320,7 @@ public actor FrameExtractor {
                                 firstFrameOffset: Double? = nil,
                                 requiredDolbyVisionReshaping: Bool = false) async -> BoundedStillFrame? {
         let yieldWhile = self.yieldWhile
-        guard !isShutDown, !isClosingAuxiliaryContext, seconds.isFinite, !Task.isCancelled, !cancellation.isCancelled,
+        guard !isShutDown, !isClosingAuxiliaryContext, !isDecodeUnsupported, seconds.isFinite, !Task.isCancelled, !cancellation.isCancelled,
               firstFrameOffset.map({ $0.isFinite && $0 >= 0 }) ?? true,
               yieldWhile?() != true,
               let control = try? ProbeControl(limits: limits, cancellation: cancellation) else { return nil }
@@ -285,14 +330,15 @@ public actor FrameExtractor {
         let token = CancelToken(); currentToken = token
         let generation = admissionGeneration
         let context = self.context
-        let result = await withTaskCancellationHandler {
-            await runOnQueue { () -> BoundedStillFrame? in
+        let (result, unsupported) = await withTaskCancellationHandler {
+            await runOnQueue { () -> (BoundedStillFrame?, Bool) in
                 // A previously opened demuxer was outside this budget. Reject
                 // it instead of letting its teardown extend this one-shot work.
-                guard !context.isOpen else { control.finish(); return nil }
+                guard !context.isOpen else { control.finish(); return (nil, false) }
                 defer { context.close(); control.finish() }
-                guard !token.isCancelled, !cancellation.isCancelled else { return nil }
-                do { try context.ensureOpen(control: control) } catch { return nil }
+                guard !token.isCancelled, !cancellation.isCancelled else { return (nil, false) }
+                let openResult = Self.openContext(context, control: control)
+                guard openResult.opened else { return (nil, openResult.unsupported) }
                 var actual: Double?
                 guard let image = context.decodeFrame(at: seconds, mode: .snapshot,
                     targetWidth: 0, maxSize: maxSize,
@@ -300,17 +346,20 @@ public actor FrameExtractor {
                     relativeToPresentationStart: relativeToPresentationStart,
                     requiredDolbyVisionReshaping: requiredDolbyVisionReshaping,
                     isCancelled: { token.isCancelled || cancellation.isCancelled || control.isStopped || yieldWhile?() == true },
-                    reportDecodedTime: { actual = $0 }),
-                    !token.isCancelled, !cancellation.isCancelled else { return nil }
-                do { try control.complete() } catch { return nil }
-                return BoundedStillFrame(image: image, actualSeconds: actual)
+                    reportDecodedTime: { actual = $0 },
+                    bounded: true),
+                    !token.isCancelled, !cancellation.isCancelled else { return (nil, false) }
+                do { try control.complete() } catch { return (nil, false) }
+                return (BoundedStillFrame(image: image, actualSeconds: actual), false)
             }
         } onCancel: {
             token.cancel()
             cancellation.cancel()
         }
         if boundedCancellation === cancellation { boundedCancellation = nil }
-        return generation == admissionGeneration && !Task.isCancelled && !cancellation.isCancelled && !token.isCancelled ? result : nil
+        guard generation == admissionGeneration, !Task.isCancelled, !cancellation.isCancelled, !token.isCancelled else { return nil }
+        if unsupported { isDecodeUnsupported = true }
+        return result
     }
 
     /// Decode a frame-accurate still at thumbnail dimensions.
@@ -333,11 +382,14 @@ public actor FrameExtractor {
     /// Open the decode context ahead of the first request to hide cold-start latency
     /// (e.g. at the start of a scrub gesture).
     public func prewarm() async {
-        guard !isShutDown, !isClosingAuxiliaryContext, !Task.isCancelled else { return }
+        guard !isShutDown, !isClosingAuxiliaryContext, !isDecodeUnsupported, !Task.isCancelled else { return }
         let generation = admissionGeneration
         let context = self.context
-        await runOnQueue { try? context.ensureOpen() }
+        let unsupported = await runOnQueue { () -> Bool in
+            Self.openContext(context).unsupported
+        }
         guard generation == admissionGeneration, !Task.isCancelled else { return }
+        if unsupported { isDecodeUnsupported = true }
         scheduleIdleClose()
     }
 
@@ -435,7 +487,7 @@ public actor FrameExtractor {
         relativeToFirstFrame: Bool = false
     ) async -> CGImage? {
         // Audit BIT-105: a 0/0 scrub fraction or `CMTime.indefinite.seconds` is a host bug, not a position.
-        guard !isShutDown, !isClosingAuxiliaryContext, !Task.isCancelled, seconds.isFinite, seconds >= 0 else { return nil }
+        guard !isShutDown, !isClosingAuxiliaryContext, !isDecodeUnsupported, !Task.isCancelled, seconds.isFinite, seconds >= 0 else { return nil }
         // A valid request owns the scrub intent even when its image is already cached or it
         // yields to playback. Retire the preceding decode before either early return.
         currentToken?.cancel()
@@ -464,11 +516,9 @@ public actor FrameExtractor {
                 let start = DispatchTime.now()
                 let wasOpen = context.isOpen
                 let bytesBefore = context.bytesFetched
-                do {
-                    try context.ensureOpen()
-                } catch {
-                    EngineLog.emit("[FrameExtractor] open failed: \(error)", category: .swPlayback)
-                    return FrameResult(image: nil)
+                let openResult = Self.openContext(context, logFailure: true)
+                guard openResult.opened else {
+                    return FrameResult(image: nil, unsupported: openResult.unsupported)
                 }
                 let image = context.decodeFrame(
                     at: seconds, mode: mode,
@@ -495,19 +545,54 @@ public actor FrameExtractor {
         // Cancellation can win after the decode's last check, or while its result waits to
         // reenter this actor. Never publish/cache that result or reset a newer request's idle timer.
         guard generation == admissionGeneration, !isShutDown, !Task.isCancelled, !token.isCancelled else { return nil }
+        if result.unsupported { isDecodeUnsupported = true }
         if let image = result.image {
             cache.set(image, mode: mode, seconds: seconds, targetWidth: targetWidth, maxSize: maxSize)
         }
         return result.image
     }
 
+    private nonisolated static func openContext(
+        _ context: FrameDecodeContext,
+        control: ProbeControl? = nil,
+        logFailure: Bool = false
+    ) -> (opened: Bool, unsupported: Bool) {
+        do {
+            try context.ensureOpen(control: control)
+            return (true, false)
+        } catch {
+            let permanent = FrameDecodeContext.isPermanentOpenFailure(error)
+            if logFailure {
+                EngineLog.emit("[FrameExtractor] open failed: \(error)", category: .swPlayback,
+                    level: permanent ? .verbose : .info)
+            }
+            return (false, permanent)
+        }
+    }
+
     /// Run blocking work on the serial queue, awaiting the result without blocking the actor's executor.
     private func runOnQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
-        await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
+        let context = self.context
+        let stamp = queueStamp
+        queueJobsInFlight += 1
+        let (result, area, order) = await withCheckedContinuation {
+            (continuation: CheckedContinuation<(T, Int, Int), Never>) in
             decodeQueue.async {
-                continuation.resume(returning: work())
+                let result = work()
+                stamp.value += 1
+                continuation.resume(returning: (result, context.openDecoderPixelArea, stamp.value))
             }
         }
+        queueJobsInFlight -= 1
+        noteDecoderArea(area, order: order)
+        return result
+    }
+
+    private func noteDecoderArea(_ area: Int, order: Int) {
+        if area > 0 { knownDecoderPixelArea = area }
+        guard order > lastReportedStamp else { return }
+        lastReportedStamp = order
+        openDecoderPixelArea = area
     }
 
     /// Tests that wait for the idle close shorten it, so a starved runner does not spend the
@@ -535,9 +620,12 @@ public actor FrameExtractor {
     private func idleClose() {
         cache.clear()
         residentApproximation = nil
+        openDecoderPixelArea = 0
         let context = self.context
+        let stamp = queueStamp
         // Fire-and-forget: best-effort, no caller awaits it; runOnQueue would block the actor for nothing.
-        decodeQueue.async { context.close() }
+        // The stamp moves so an earlier job's late report cannot mark the closed decoder open again.
+        decodeQueue.async { context.close(); stamp.value += 1 }
     }
 }
 
@@ -545,4 +633,10 @@ public actor FrameExtractor {
 /// CGImage is immutable and already passed across domains here (see SubtitleImage).
 private struct FrameResult: @unchecked Sendable {
     let image: CGImage?
+    let unsupported: Bool
+
+    init(image: CGImage? = nil, unsupported: Bool = false) {
+        self.image = image
+        self.unsupported = unsupported
+    }
 }

@@ -6,8 +6,10 @@
 //
 
 import Combine
+import CoreText
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Languages available for the app UI, matching Android TV `locale_config` /
 /// ThemeSettingsScreen (plus System default).
@@ -47,6 +49,10 @@ enum AppLanguage: String, CaseIterable, Identifiable, Hashable {
     case hebrew = "he"
     case chineseSimplified = "zh-CN"
     case chineseTraditional = "zh-TW"
+    case bengali = "bn"
+    case croatian = "hr"
+    case albanian = "sq"
+    case serbianLatin = "sr-Latn"
 
     var id: String { rawValue.isEmpty ? "system" : rawValue }
 
@@ -101,6 +107,10 @@ enum AppLanguage: String, CaseIterable, Identifiable, Hashable {
         case .lithuanian: return "Lithuanian"
         case .hebrew: return "Hebrew"
         case .chineseSimplified, .chineseTraditional: return "Chinese"
+        case .bengali: return "Bengali"
+        case .croatian: return "Croatian"
+        case .albanian: return "Albanian"
+        case .serbianLatin: return "Serbian"
         }
     }
 
@@ -141,6 +151,9 @@ enum AppLanguage: String, CaseIterable, Identifiable, Hashable {
         if normalized.caseInsensitiveCompare("iw") == .orderedSame {
             return .hebrew
         }
+        if normalized.caseInsensitiveCompare("sr") == .orderedSame {
+            return .serbianLatin
+        }
         if let match = allCases.first(where: { $0.tag.caseInsensitiveCompare(normalized) == .orderedSame }) {
             return match
         }
@@ -159,10 +172,13 @@ enum AppLanguage: String, CaseIterable, Identifiable, Hashable {
 
     private static let legacyDisplayNameMap: [String: AppLanguage] = [
         "English": .english,
+        "Albanian": .albanian,
         "Arabic": .arabic,
+        "Bengali": .bengali,
+        "Bosnian": .bosnian,
         "Bulgarian": .bulgarian,
         "Chinese": .chineseSimplified,
-        "Croatian": .system, // not in Android TV app set; fall back to system
+        "Croatian": .croatian,
         "Czech": .czech,
         "Danish": .danish,
         "Dutch": .dutch,
@@ -177,13 +193,18 @@ enum AppLanguage: String, CaseIterable, Identifiable, Hashable {
         "Italian": .italian,
         "Japanese": .japanese,
         "Korean": .system,
+        "Lithuanian": .lithuanian,
         "Norwegian": .norwegian,
         "Polish": .polish,
         "Portuguese": .portuguesePortugal,
         "Romanian": .romanian,
         "Russian": .russian,
+        "Serbian": .serbianLatin,
+        "Slovak": .slovak,
+        "Slovenian": .slovenian,
         "Spanish": .spanish,
         "Swedish": .swedish,
+        "Tamil": .tamil,
         "Thai": .system,
         "Turkish": .turkish,
         "Ukrainian": .ukrainian,
@@ -270,6 +291,7 @@ enum L10n {
     private static var activeTable: [String: String] = [:]
 
     static func reload(languageTag: String?) {
+        formatTemplates.removeAllObjects()
         activeTag = languageTag
         let english = catalog["en"] ?? [:]
         let selected: [String: String]
@@ -306,6 +328,22 @@ enum L10n {
 
     /// Formats Android-style templates (`%1$s`, `%d`) with the active locale.
     static func format(_ key: String, fallback: String, _ args: CVarArg...) -> String {
+        String(format: formatTemplate(key, fallback: fallback), locale: AppLocaleManager.shared.locale, arguments: args)
+    }
+
+    /// Returns a resolved Objective-C/Foundation format string suitable for formatting off the main thread.
+    static func resolvedFormatTemplate(_ key: String, fallback: String) -> String {
+        formatTemplate(key, fallback: fallback)
+    }
+
+    /// Converted templates by key, for the active table. Cards format their labels ("12m left")
+    /// every time they redraw; the nine replacements per call showed up in main-thread samples
+    /// on an Apple TV.
+    private static let formatTemplates = NSCache<NSString, NSString>()
+
+    private static func formatTemplate(_ key: String, fallback: String) -> String {
+        let cacheKey = (key + "\u{1}" + fallback) as NSString
+        if let cached = formatTemplates.object(forKey: cacheKey) { return cached as String }
         var template = string(key, fallback: fallback)
         for index in 1...9 {
             // Keep positional indices so translators can reorder arguments for
@@ -314,7 +352,8 @@ enum L10n {
             // conversion specifier.
             template = template.replacingOccurrences(of: "%\(index)$s", with: "%\(index)$@")
         }
-        return String(format: template, locale: AppLocaleManager.shared.locale, arguments: args)
+        formatTemplates.setObject(template as NSString, forKey: cacheKey)
+        return template
     }
 
     /// Localized *display* label for stored settings option values.
@@ -393,6 +432,58 @@ enum L10n {
             return string("tvos_settings_option_size", fallback: "Size")
         case "Name":
             return string("tvos_settings_option_name", fallback: "Name")
+        case "Focused Only", "focused":
+            return string("tvos_settings_option_focused_only", fallback: "Focused Only")
+        case "Hidden", "hidden":
+            return string("tvos_settings_option_hidden", fallback: "Hidden")
+        case "Sharp (0pt)":
+            return string("tvos_settings_option_sharp", fallback: "Sharp (0pt)")
+        case "Subtle (8pt)":
+            return string("tvos_settings_option_subtle", fallback: "Subtle (8pt)")
+        case "Classic (16pt)":
+            return string("tvos_settings_option_classic", fallback: "Classic (16pt)")
+        case "Rounded (22pt)":
+            return string("tvos_settings_option_rounded", fallback: "Rounded (22pt)")
+        case "Pill (28pt)":
+            return string("tvos_settings_option_pill", fallback: "Pill (28pt)")
+        case "Small":
+            return string("tvos_settings_option_small", fallback: "Small")
+        case "Wide":
+            return string("tvos_settings_option_wide", fallback: "Wide")
+        case "Full":
+            return string("tvos_settings_option_full", fallback: "Full")
+        case "Tall":
+            return string("tvos_settings_option_tall", fallback: "Tall")
+        case "Tight":
+            return string("tvos_settings_option_tight", fallback: "Tight")
+        case "Loose":
+            return string("tvos_settings_option_loose", fallback: "Loose")
+        case "All":
+            return string("action_all", fallback: "All")
+        case "Software Host":
+            return string("tvos_settings_option_software_host", fallback: "Software Host")
+        case "Native Pipeline":
+            return string("tvos_settings_option_native_pipeline", fallback: "Native Pipeline")
+        case "Custom":
+            return string("subtitle_style_custom", fallback: "Custom")
+        case "Large Text":
+            return string("subtitle_style_large_text", fallback: "Large Text")
+        case "Outline Text":
+            return string("subtitle_style_outline_text", fallback: "Outline Text")
+        case "Solid Black":
+            return string("subtitle_style_solid_black", fallback: "Solid Black")
+        case "Transparent Background":
+            return string("subtitle_style_transparent_bg", fallback: "Transparent Background")
+        case "Yellow on Black":
+            return string("subtitle_style_yellow_on_black", fallback: "Yellow on Black")
+        case "Featured Card & Posters":
+            return string("tvos_settings_topshelf_style_featured_cards", fallback: "Featured Card & Posters")
+        case "Just Carousel":
+            return string("tvos_settings_topshelf_style_carousel_details", fallback: "Just Carousel")
+        case "Landscape Posters":
+            return string("tvos_settings_topshelf_style_rows", fallback: "Landscape Posters")
+        case "Posters":
+            return string("tvos_settings_topshelf_style_posters", fallback: "Posters")
         default:
             return stored
         }
@@ -427,6 +518,9 @@ enum L10n {
         }
         if lower.hasPrefix("he") || lower.hasPrefix("iw") {
             return "he"
+        }
+        if lower.hasPrefix("sr") {
+            return "sr-Latn"
         }
         let lang = String(preferred.split(separator: "-").first ?? Substring(preferred))
         if catalog[lang] != nil { return lang }
@@ -555,8 +649,7 @@ final class AppFontManager: ObservableObject {
     func font(size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> Font {
         switch currentFont {
         case .inter:
-            let fontName = Self.interFontName(for: weight)
-            return .custom(fontName, size: size)
+            return Self.inter(size: size, weight: weight)
         case .system:
             return .system(size: size, weight: weight, design: design == .default ? .default : design)
         case .rounded:
@@ -564,16 +657,43 @@ final class AppFontManager: ObservableObject {
         }
     }
 
-    private static func interFontName(for weight: Font.Weight) -> String {
+    /// Inter at `weight`. The bundled font is a single variable font whose only
+    /// PostScript name is "Inter-Regular"; its Medium, SemiBold and Bold styles
+    /// have no names of their own, so asking for "Inter-Bold" found nothing and
+    /// fell back to another font at regular weight. Set the weight axis instead.
+    private static func inter(size: CGFloat, weight: Font.Weight) -> Font {
+        let key = "\(size)|\(interWeight(for: weight))"
+        if let cached = interCache[key] { return cached }
+        let font = Font(interUIFont(size: size, weight: weight) as CTFont)
+        interCache[key] = font
+        return font
+    }
+
+    static func interUIFont(size: CGFloat, weight: Font.Weight) -> UIFont {
+        let descriptor = UIFontDescriptor(fontAttributes: [
+            .name: "Inter-Regular",
+            UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [wghtAxis: interWeight(for: weight)]
+        ])
+        return UIFont(descriptor: descriptor, size: size)
+    }
+
+    /// The weight axis of a variable font, 'wght'.
+    static let wghtAxis = 0x7767_6874
+
+    private static var interCache: [String: Font] = [:]
+
+    /// Inter's weight-axis value for a SwiftUI weight (100 Thin ... 900 Black).
+    static func interWeight(for weight: Font.Weight) -> CGFloat {
         switch weight {
-        case .bold, .heavy, .black:
-            return "Inter-Bold"
-        case .semibold:
-            return "Inter-SemiBold"
-        case .medium:
-            return "Inter-Medium"
-        default:
-            return "Inter-Regular"
+        case .ultraLight: return 200
+        case .thin: return 100
+        case .light: return 300
+        case .medium: return 500
+        case .semibold: return 600
+        case .bold: return 700
+        case .heavy: return 800
+        case .black: return 900
+        default: return 400
         }
     }
 }

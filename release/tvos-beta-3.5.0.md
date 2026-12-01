@@ -4,6 +4,8 @@
 
 > **New beta alerts:** [Manage notifications](https://github.com/bobsupra/NuvioTVOS/subscription) → choose **Custom → Releases** · [Report a bug or suggest an idea](https://github.com/bobsupra/NuvioTVOS/issues/new/choose)
 
+> **Join the community:** [NuvioTVOS Discord](https://discord.gg/2YnNr2xmnJ) — chat, get help, report bugs, and share ideas.
+
 > 🎉 **Thank you for 300+ GitHub Stars!** A huge thank you to everyone in the community for supporting NuvioTVOS and helping reach 300+ stars on GitHub! Your feedback, issue reports, and testing make this possible.
 
 ### AutoSubSync & Sync by Audio
@@ -14,7 +16,7 @@
 
 ### Siri Remote Custom Gestures & Expert Mode
 
-- **Ready-Made Remote Gestures:** Seamless gestures in the player (off by default, enabled in **InSight → Gestures**). Includes 8 non-interfering shortcuts: long swipe right/left for chapters, swipe right & back to skip intro/outro, swipe left & back for -30s, swipe up & back to toggle subtitles, swipe down & back for next audio track, tap-and-hold center for chapters, and circle clockwise for next episode.
+- **Ready-Made Remote Gestures:** Seamless gestures in the player (off by default, enabled in the player's **•••** settings panel under **Gestures**). Includes 8 non-interfering shortcuts: long swipe right/left for chapters, swipe right & back to skip intro/outro, swipe left & back for -30s, swipe up & back to toggle subtitles, swipe down & back for next audio track, tap-and-hold center for chapters, and circle clockwise for next episode.
 - **Expert Mode & Gesture Recording:** Record custom gestures for 11 distinct player actions, draw unique touchpad shapes, tune recognition sensitivity, and test with live visual finger feedback.
 - **Non-Swallowing Input Architecture:** Gestures without assigned actions preserve native tvOS remote navigation without conflict.
 

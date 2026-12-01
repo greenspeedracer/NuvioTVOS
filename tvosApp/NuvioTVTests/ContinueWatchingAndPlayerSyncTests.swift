@@ -527,6 +527,28 @@ final class ContinueWatchingAndPlayerSyncTests: XCTestCase {
         XCTAssertTrue(ContinueWatchingDismissStore.keys(profileId: dismissalTestProfileId).isEmpty)
     }
 
+    func testClearWithoutMatchingLocalDismissalDoesNotPostChangedNotification() {
+        ContinueWatchingDismissStore.dismiss(contentId: "tt-unrelated-dismissal")
+        var notifications = 0
+        let token = NotificationCenter.default.addObserver(
+            forName: ContinueWatchingDismissStore.changedNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            notifications += 1
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        // Repeating clear for an active playback title that has no local dismissal must not
+        // spam ContinueWatchingDismissStore.changedNotification (which triggers settings sync pushes).
+        ContinueWatchingDismissStore.clear(contentId: "tt-active-playback")
+        XCTAssertEqual(notifications, 0)
+
+        // Clearing a title that actually had a local dismissal still notifies immediately.
+        ContinueWatchingDismissStore.clear(contentId: "tt-unrelated-dismissal")
+        XCTAssertEqual(notifications, 1)
+    }
+
     // MARK: - Player Settings Sync Tests
 
     func testPlayerSettingsMergeIsMobileFirstAndPreservesUnknownKeys() {
@@ -741,7 +763,7 @@ final class ContinueWatchingAndPlayerSyncTests: XCTestCase {
     func testMdbListSettingsKeyMappingsCoverage() {
         let localKeys = MdbListSyncMapper.localToRemoteKeyMappings.map(\.local)
         XCTAssertTrue(localKeys.contains(SettingsKey.mdbListEnabled))
-        XCTAssertTrue(localKeys.contains(SettingsKey.mdbListApiKey))
+        XCTAssertFalse(localKeys.contains(SettingsKey.mdbListApiKey))
         XCTAssertTrue(localKeys.contains(SettingsKey.mdbListUseImdb))
         XCTAssertTrue(localKeys.contains(SettingsKey.mdbListUseTmdb))
         XCTAssertTrue(localKeys.contains(SettingsKey.mdbListUseTomatoes))
@@ -754,7 +776,7 @@ final class ContinueWatchingAndPlayerSyncTests: XCTestCase {
 
         let remoteKeys = MdbListSyncMapper.remoteToLocalKeyMappings.map(\.remote)
         XCTAssertTrue(remoteKeys.contains("mdblist_enabled"))
-        XCTAssertTrue(remoteKeys.contains("mdblist_api_key"))
+        XCTAssertFalse(remoteKeys.contains("mdblist_api_key"))
         XCTAssertTrue(remoteKeys.contains("mdblist_use_imdb"))
         XCTAssertTrue(remoteKeys.contains("mdblist_use_tmdb"))
         XCTAssertTrue(remoteKeys.contains("mdblist_use_tomatoes"))
@@ -3243,6 +3265,78 @@ final class NuvioSyncProfileSettingsTests: XCTestCase {
         defaults.removeObject(forKey: SettingsKey.nuvioSyncScrobbleEnabled)
         _ = try await client.pullProfileSettings(session: authSession, remoteProfileId: 7, localProfileId: profileId)
         XCTAssertTrue(defaults.bool(forKey: SettingsKey.nuvioSyncScrobbleEnabled))
+    }
+
+    func testLegacyTrailerSoundImportReplacesLocalFallbackOnlyOnce() async throws {
+        let defaults = ProfileSettings.store(for: profileId)
+        defaults.removeObject(forKey: SettingsKey.trailerSound)
+        defaults.set(false, forKey: SettingsKey.trailerPreviewSound)
+        ProfileSettings.migrateTrailerSoundIfNeeded(in: defaults)
+        XCTAssertFalse(defaults.bool(forKey: SettingsKey.trailerSound))
+        let oldSettings: [String: Any] = [
+            SettingsKey.trailerPreviewSound: ["type": "boolean", "value": true]
+        ]
+        ProfileSettingsSyncURLProtocol.install { request in
+            guard request.rpc == "sync_pull_profile_settings_blob" else { return self.response([]) }
+            return request.params["p_platform"] as? String == "tv"
+                ? self.settingsRow(["tvos_settings": oldSettings])
+                : self.response([])
+        }
+
+        let client = NuvioAPIClient(session: session)
+        _ = try await client.pullProfileSettings(
+            session: authSession,
+            remoteProfileId: 7,
+            localProfileId: profileId
+        )
+
+        XCTAssertTrue(defaults.bool(forKey: SettingsKey.trailerSound))
+        XCTAssertTrue(defaults.bool(forKey: SettingsKey.trailerPreviewSound))
+
+        defaults.set(false, forKey: SettingsKey.trailerSound)
+        _ = try await client.pullProfileSettings(
+            session: authSession,
+            remoteProfileId: 7,
+            localProfileId: profileId
+        )
+        XCTAssertFalse(defaults.bool(forKey: SettingsKey.trailerSound), "Repeated legacy sync must not replace the new preference")
+    }
+
+    func testModernSyncExportsCardAndGeneralTrailerSoundSeparately() async throws {
+        let defaults = ProfileSettings.store(for: profileId)
+        defaults.removeObject(forKey: SettingsKey.trailerSound)
+        ProfileSettings.migrateTrailerSoundIfNeeded(in: defaults)
+        defaults.set(true, forKey: SettingsKey.trailerPreviewSound)
+        XCTAssertFalse(defaults.bool(forKey: SettingsKey.trailerSound))
+
+        var tvDocument: [String: Any] = ["version": 1, "features": [:]]
+        ProfileSettingsSyncURLProtocol.install { request in
+            switch request.rpc {
+            case "sync_pull_profile_settings_blob":
+                return request.params["p_platform"] as? String == "tv"
+                    ? self.response([ ["settings_json": tvDocument] ]) : self.response([])
+            case "sync_push_profile_settings_blob":
+                if request.params["p_platform"] as? String == "tv" {
+                    tvDocument = request.params["p_settings_json"] as? [String: Any] ?? [:]
+                }
+                return self.response([])
+            default: return (404, Data("{}".utf8))
+            }
+        }
+
+        let client = NuvioAPIClient(session: session)
+        try await push(with: client)
+        let request = try XCTUnwrap(ProfileSettingsSyncURLProtocol.capturedRequests().first {
+            $0.rpc == "sync_push_profile_settings_blob" && $0.params["p_platform"] as? String == "tv"
+        })
+        let settings = try XCTUnwrap(request.params["p_settings_json"] as? [String: Any])
+        let features = try XCTUnwrap(settings["features"] as? [String: Any])
+        let trailerSettings = try XCTUnwrap(features["tvos_settings"] as? [String: Any])
+        let cardSound = try XCTUnwrap(trailerSettings[SettingsKey.trailerPreviewSound] as? [String: Any])
+        let trailerSound = try XCTUnwrap(trailerSettings[SettingsKey.trailerSound] as? [String: Any])
+
+        XCTAssertEqual(cardSound["value"] as? Bool, true)
+        XCTAssertEqual(trailerSound["value"] as? Bool, false)
     }
 
     @MainActor

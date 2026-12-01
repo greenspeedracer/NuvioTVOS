@@ -46,6 +46,7 @@ enum DetailsSavedPlaybackTargetResolver {
         profileID: String?,
         reuseEnabled: Bool,
         manualPicker: Bool,
+        allowsEpisodeMismatch: Bool = true,
         lookup: Lookup
     ) -> DetailsSavedPlaybackTarget? {
         guard reuseEnabled, !manualPicker,
@@ -54,6 +55,14 @@ enum DetailsSavedPlaybackTargetResolver {
               let scheme = url.scheme?.lowercased(), !scheme.isEmpty else { return nil }
         if scheme == "http" || scheme == "https" {
             guard url.host != nil else { return nil }
+        }
+        if let episode,
+           StreamEpisodeTarget(
+                season: episode.season,
+                episode: episode.episode,
+                allowsMismatch: allowsEpisodeMismatch
+           ).match(url: url) == .mismatch {
+            return nil
         }
         return DetailsSavedPlaybackTarget(url: url, httpHeaders: saved.httpHeaders)
     }
@@ -443,6 +452,7 @@ enum DetailsStreamDiscoveryMode: Equatable {
 class DetailsViewModel: ObservableObject {
     typealias AsyncDelay = () async throws -> Void
     typealias EnrichmentStarter = @MainActor (NuvioMeta, UInt64) -> Void
+    typealias ParentalGuideLoader = (NuvioMeta) async -> [PlayerContentWarning]
 
     @Published private(set) var uiState = DetailsUiState()
     private(set) var didLoadMetadataSuccessfully = false
@@ -451,6 +461,11 @@ class DetailsViewModel: ObservableObject {
     private(set) var prefetchedEpisode: NuvioVideo?
     private(set) var prefetchStartTime: Date?
     private(set) var requestedStreamId: String?
+    /// The stream id of what the viewer chose to play on this title. Once set,
+    /// pre-fetch may not load another episode's streams over it.
+    private(set) var chosenStreamId: String?
+    private(set) var requestedStreamEpisode: NuvioVideo?
+    private var requestedStreamIsBackgroundPrefetch = false
 
     private let repository: CatalogRepository
     private let streamDiscoveryMode: DetailsStreamDiscoveryMode
@@ -458,6 +473,14 @@ class DetailsViewModel: ObservableObject {
     private var streamObserveTask: Task<Void, Never>?
     private var enrichmentTask: Task<Void, Never>?
     private var deferredLoadTask: Task<Void, Never>?
+    /// The pictures a MyAnimeList title's Related row is waiting for (`fillMALRelatedPictures`).
+    private var relatedPicturesTask: Task<Void, Never>?
+    private var relatedPicturesRequest: String?
+    /// The anime reviews asked for this title (`loadAnimeReviews`).
+    private var animeReviewsRequest: String?
+    /// IMDb parental guide advisories asked for this title (`loadParentalGuide`).
+    private var parentalGuideTask: Task<Void, Never>?
+    private var parentalGuideRequest: String?
     private(set) var watchlistMutationTask: Task<Void, Never>?
     /// Invalidates every asynchronous completion from an older details load.
     /// This is intentionally separate from the content id: the same title can
@@ -469,8 +492,10 @@ class DetailsViewModel: ObservableObject {
     private var lastAppliedStreamsRevision: UInt64?
     private let deferredPreparationDelay: AsyncDelay
     private let injectedEnrichmentStarter: EnrichmentStarter?
+    private let isParentalGuideEnabled: @MainActor () -> Bool
+    private let parentalGuideLoader: ParentalGuideLoader
     private let watchlistContext: @MainActor () -> SelectedLibraryMutationContext?
-    private let remoteWatchlistMutation: @MainActor (NuvioMeta, Bool) async -> Bool
+    private let remoteWatchlistMutation: @MainActor (NuvioMeta, Bool, SelectedLibraryMutationContext) async -> Bool
 
     init(
         repository: CatalogRepository,
@@ -479,23 +504,39 @@ class DetailsViewModel: ObservableObject {
             try await Task.sleep(nanoseconds: 350_000_000)
         },
         enrichmentStarter: EnrichmentStarter? = nil,
+        isParentalGuideEnabled: @escaping @MainActor () -> Bool = {
+            DetailsParentalGuideSettings.isEnabled()
+        },
+        parentalGuideLoader: @escaping ParentalGuideLoader = { meta in
+            await ContentWarningsRepository.shared.warnings(for: meta)
+        },
         watchlistContext: @escaping @MainActor () -> SelectedLibraryMutationContext? = {
             SelectedLibraryMutationContext()
         },
-        remoteWatchlistMutation: @escaping @MainActor (NuvioMeta, Bool) async -> Bool = { meta, membership in
-            await SelectedLibraryService.setWatchlist(meta, isInWatchlist: membership)
+        remoteWatchlistMutation: @escaping @MainActor (NuvioMeta, Bool, SelectedLibraryMutationContext) async -> Bool = { meta, membership, context in
+            await SelectedLibraryService.setWatchlist(meta, isInWatchlist: membership, context: context)
         }
     ) {
         self.repository = repository
         self.streamDiscoveryMode = streamDiscoveryMode
         self.deferredPreparationDelay = deferredPreparationDelay
         self.injectedEnrichmentStarter = enrichmentStarter
+        self.isParentalGuideEnabled = isParentalGuideEnabled
+        self.parentalGuideLoader = parentalGuideLoader
         self.watchlistContext = watchlistContext
         self.remoteWatchlistMutation = remoteWatchlistMutation
     }
 
     @discardableResult
-    func loadDetails(id: String, type: String) -> Task<Void, Never> {
+    func loadDetails(
+        id: String,
+        type: String,
+        relatedItemsSnapshot: [RelatedTitle]? = nil,
+        collectionSnapshot: TmdbMovieCollection? = nil,
+        relatedPeopleSnapshot: [TmdbPersonMetadata]? = nil,
+        relatedCompaniesSnapshot: [MetaCompany]? = nil,
+        simklRatingsSnapshot: SimklTitleRatings? = nil
+    ) -> Task<Void, Never> {
         TVHomeDebugTrace.log("details.load.begin id=\(id) type=\(type)")
         didLoadMetadataSuccessfully = false
         metadataLoadError = nil
@@ -503,42 +544,94 @@ class DetailsViewModel: ObservableObject {
         deferredLoadTask?.cancel()
         streamObserveTask?.cancel()
         enrichmentTask?.cancel()
+        parentalGuideTask?.cancel()
+        parentalGuideTask = nil
+        parentalGuideRequest = nil
         uiState.isLoadingEnrichment = false
         prefetchedStreamId = nil
         prefetchedEpisode = nil
         prefetchStartTime = nil
-        requestedStreamId = nil
+        chosenStreamId = nil
+        if let requested = requestedStreamId {
+            let isSameTarget: Bool
+            if requestedStreamEpisode != nil {
+                isSameTarget = requested == id
+                    || requested.hasPrefix(id + ":")
+                    || uiState.meta?.matches(id: id) == true
+            } else {
+                isSameTarget = requested == id
+                    || (requested.hasPrefix("tmdb:") && id.hasPrefix("tmdb:"))
+                    || (requested.hasPrefix("tt") && id.hasPrefix("tt"))
+            }
+            if !isSameTarget {
+                requestedStreamId = nil
+                requestedStreamEpisode = nil
+                requestedStreamIsBackgroundPrefetch = false
+            }
+        } else if requestedStreamEpisode != nil {
+            requestedStreamEpisode = nil
+            requestedStreamIsBackgroundPrefetch = false
+        }
         detailsRequestGeneration &+= 1
         let requestGeneration = detailsRequestGeneration
+        let hasRelatedItemsSnapshot = relatedItemsSnapshot != nil
 
         // Check if metadata is already in memory so we can render frame 0 instantly without showing a spinner.
         // Any cached catalog entry already has the title, artwork, rating, and description needed for frame 0,
         // allowing the details screen to appear immediately while full details and episode guides load in the background.
         var cachedHadImdbId = false
+        var cachedSeedID: String?
         if let cached = repository.cachedMetadata(for: id),
            !cached.name.isEmpty {
+            cachedSeedID = cached.id
             cachedHadImdbId = NuvioMeta.canonicalImdbID(from: cached.imdbId ?? "") != nil
                 || NuvioMeta.canonicalImdbID(from: cached.id) != nil
             uiState = DetailsUiState(
                 isLoading: false,
                 meta: seedingCachedRatings(into: cached),
                 error: nil,
-                isInWatchlist: LibraryStore.contains(metaId: cached.id, type: cached.type),
-                isWatched: WatchedStore.contains(meta: cached)
+                isInWatchlist: SelectedLibraryService.isInLibrary(meta: cached),
+                isWatched: WatchedStore.contains(meta: cached),
+                moreLikeThis: relatedItemsSnapshot ?? [],
+                collection: collectionSnapshot,
+                companies: relatedCompaniesSnapshot ?? [],
+                people: relatedPeopleSnapshot ?? [],
+                simklRatings: simklRatingsSnapshot
             )
             if let enrichmentStarter = injectedEnrichmentStarter {
                 enrichmentStarter(cached, requestGeneration)
             } else {
-                loadEnrichment(for: cached, generation: requestGeneration)
+                loadEnrichment(
+                    for: cached,
+                    generation: requestGeneration,
+                    skipMoreLikeThisFetch: hasRelatedItemsSnapshot
+                )
             }
         } else if uiState.meta?.id != id {
-            uiState = DetailsUiState(isLoading: true, error: nil)
+            uiState = DetailsUiState(
+                isLoading: true,
+                error: nil,
+                moreLikeThis: relatedItemsSnapshot ?? [],
+                collection: collectionSnapshot,
+                companies: relatedCompaniesSnapshot ?? [],
+                people: relatedPeopleSnapshot ?? [],
+                simklRatings: simklRatingsSnapshot
+            )
+        } else {
+            if let relatedItemsSnapshot { uiState.moreLikeThis = relatedItemsSnapshot }
+            if let collectionSnapshot { uiState.collection = collectionSnapshot }
+            if let relatedCompaniesSnapshot { uiState.companies = relatedCompaniesSnapshot }
+            if let relatedPeopleSnapshot { uiState.people = relatedPeopleSnapshot }
+            if let simklRatingsSnapshot { uiState.simklRatings = simklRatingsSnapshot }
         }
 
         let task = Task { [weak self] in
             guard let self else { return }
             do {
-                let meta = try await repository.getMetadata(id: id, type: type)
+                // The viewer waits on it: AniList asks go ahead of Home rows and lists.
+                let meta = try await AniListClient.$isInteractive.withValue(true) {
+                    try await self.repository.getMetadata(id: id, type: type)
+                }
                 guard !Task.isCancelled,
                       self.detailsRequestGeneration == requestGeneration else { return }
                 self.didLoadMetadataSuccessfully = true
@@ -549,11 +642,39 @@ class DetailsViewModel: ObservableObject {
                 )
                 var primaryState = self.uiState
                 primaryState.meta = resolvedMeta
-                primaryState.isInWatchlist = LibraryStore.contains(metaId: resolvedMeta.id, type: resolvedMeta.type)
+                primaryState.isInWatchlist = SelectedLibraryService.isInLibrary(meta: resolvedMeta)
                 primaryState.isWatched = WatchedStore.contains(meta: resolvedMeta)
                 primaryState.isLoading = false
                 primaryState.error = nil
                 self.uiState = primaryState
+                // Built now, with its Related row: the pictures MAL's relations lack (the card it
+                // opened from had no row to fill yet).
+                self.fillMALRelatedPictures(for: resolvedMeta, generation: requestGeneration)
+                // And an anime's reviews by the full title's ids (a Cinemeta card may lack them).
+                self.loadAnimeReviews(for: resolvedMeta, generation: requestGeneration)
+                self.loadParentalGuide(for: resolvedMeta, generation: requestGeneration)
+
+                // If streams were previously requested or prefetched for a non-canonical id ("tmdb:..."),
+                // reload them immediately with the resolved canonical stream id.
+                if let episode = self.requestedStreamEpisode {
+                    let episodeStreamId = resolvedMeta.canonicalEpisodeStreamId(for: episode)
+                    if self.requestedStreamId != episodeStreamId {
+                        if self.chosenStreamId == self.requestedStreamId { self.chosenStreamId = episodeStreamId }
+                        self.prepareStreams(
+                            forId: episodeStreamId,
+                            type: "series",
+                            forceRefresh: true,
+                            episode: episode,
+                            isBackgroundPrefetch: self.requestedStreamIsBackgroundPrefetch
+                        )
+                    }
+                } else if let requested = self.requestedStreamId {
+                    let canonical = Self.streamIdAfterMetadataLoad(requested: requested, metaStreamId: resolvedMeta.streamId)
+                    if canonical != requested {
+                        if self.chosenStreamId == requested { self.chosenStreamId = canonical }
+                        self.prepareStreams(forId: canonical, type: resolvedMeta.type, forceRefresh: true)
+                    }
+                }
 
                 // Present primary metadata immediately for instant smooth transition.
                 // Defer streams & heavy secondary enrichment until the screen transition
@@ -575,11 +696,18 @@ class DetailsViewModel: ObservableObject {
                     let metaHasImdbId = NuvioMeta.canonicalImdbID(from: meta.imdbId ?? "") != nil
                         || NuvioMeta.canonicalImdbID(from: meta.id) != nil
                     let needsEnrichmentRetry = !cachedHadImdbId && metaHasImdbId
-                    if self.enrichmentTask == nil || needsEnrichmentRetry {
+                    // An AniList card of a later season loads as the whole series, under the
+                    // first season's id: enrich that title, not the card.
+                    let titleChanged = cachedSeedID.map { $0 != meta.id } ?? false
+                    if self.enrichmentTask == nil || needsEnrichmentRetry || titleChanged {
                         if let enrichmentStarter = self.injectedEnrichmentStarter {
                             enrichmentStarter(meta, requestGeneration)
                         } else {
-                            self.loadEnrichment(for: meta, generation: requestGeneration)
+                            self.loadEnrichment(
+                                for: meta,
+                                generation: requestGeneration,
+                                skipMoreLikeThisFetch: hasRelatedItemsSnapshot
+                            )
                         }
                     }
                 }
@@ -590,7 +718,9 @@ class DetailsViewModel: ObservableObject {
                       self.detailsRequestGeneration == requestGeneration else { return }
                 self.didLoadMetadataSuccessfully = false
                 self.metadataLoadError = error.localizedDescription
-                if self.uiState.meta == nil {
+                if let currentMeta = self.uiState.meta {
+                    self.triggerStreamPreFetch(for: currentMeta)
+                } else {
                     self.uiState.isLoading = false
                     self.uiState.error = error.localizedDescription
                 }
@@ -611,11 +741,21 @@ class DetailsViewModel: ObservableObject {
         streamObserveTask = nil
         enrichmentTask?.cancel()
         enrichmentTask = nil
+        relatedPicturesTask?.cancel()
+        relatedPicturesTask = nil
+        relatedPicturesRequest = nil
+        animeReviewsRequest = nil
+        parentalGuideTask?.cancel()
+        parentalGuideTask = nil
+        parentalGuideRequest = nil
         uiState.isLoadingEnrichment = false
         prefetchedStreamId = nil
         prefetchedEpisode = nil
         prefetchStartTime = nil
+        chosenStreamId = nil
         requestedStreamId = nil
+        requestedStreamEpisode = nil
+        requestedStreamIsBackgroundPrefetch = false
     }
 
     func resolveDefaultPlayTarget(for meta: NuvioMeta) -> (streamId: String, episode: NuvioVideo?)? {
@@ -645,14 +785,53 @@ class DetailsViewModel: ObservableObject {
         }
     }
 
+    static func isNonCanonicalStreamId(_ id: String) -> Bool {
+        id.hasPrefix("tmdb:") || id.hasPrefix("simkl:") || id.hasPrefix("trakt:") || id.hasPrefix("wetrakr:")
+    }
+
+    /// The id to ask add-ons by once the title's metadata has loaded, for
+    /// streams requested earlier as `requested`. An episode keeps its season
+    /// and episode: only the title part is replaced by the metadata's
+    /// canonical id. Asking by the series id alone returns streams for any
+    /// episode of the show.
+    static func streamIdAfterMetadataLoad(requested: String, metaStreamId: String) -> String {
+        let position = StreamsRepository.seasonEpisode(fromVideoId: requested)
+        if let season = position.season, let episode = position.episode {
+            guard !isNonCanonicalStreamId(metaStreamId) else { return requested }
+            let title = StreamsRepository.baseContentId(from: requested)
+            return title == metaStreamId ? requested : "\(metaStreamId):\(season):\(episode)"
+        }
+        if isNonCanonicalStreamId(requested) || (requested != metaStreamId && !isNonCanonicalStreamId(metaStreamId)) {
+            return metaStreamId
+        }
+        return requested
+    }
+
+    /// The viewer picked a movie or an episode to play.
+    func streamSelectionStarted(for streamId: String) {
+        chosenStreamId = streamId
+    }
+
+    /// Whether the streams on hand were loaded for `streamId`, by pre-fetch or
+    /// by an earlier pick.
+    func hasLoadedStreams(for streamId: String) -> Bool {
+        requestedStreamId == streamId && !uiState.streams.isEmpty
+    }
+
     func triggerStreamPreFetch(for meta: NuvioMeta) {
+        guard requestedStreamEpisode == nil || requestedStreamIsBackgroundPrefetch else { return }
         let prefetchEnabled = (ProfileSettings.current.object(forKey: SettingsKey.backgroundStreamPreFetch) as? Bool) ?? true
         guard prefetchEnabled else { return }
-        guard prefetchedStreamId == nil else { return }
 
         guard let (targetStreamId, targetEpisode) = resolveDefaultPlayTarget(for: meta) else {
             return
         }
+        guard !Self.isNonCanonicalStreamId(targetStreamId) else { return }
+        guard prefetchedStreamId != targetStreamId else { return }
+        // The default episode can change after the viewer has picked one, when
+        // fuller metadata or progress arrives. Their streams stay.
+        guard chosenStreamId == nil || chosenStreamId == targetStreamId else { return }
+
         prefetchedStreamId = targetStreamId
         prefetchedEpisode = targetEpisode
         prefetchStartTime = Date()
@@ -662,23 +841,144 @@ class DetailsViewModel: ObservableObject {
         } else {
             print("[PreFetch] 🚀 Started background stream pre-fetch for \"\(meta.name)\" (streamId: \(targetStreamId))")
         }
-        prepareStreams(forId: targetStreamId, type: contentType)
+        prepareStreams(
+            forId: targetStreamId,
+            type: contentType,
+            episode: targetEpisode,
+            isBackgroundPrefetch: true
+        )
+    }
+
+    /// AniList's score first (an AniList title's own, or a Cinemeta anime's), then MDBList and the
+    /// rating add-ons, which ask about an AniList title by the IMDb id it maps to.
+    nonisolated static func combinedRatings(for meta: NuvioMeta) async -> [NuvioExternalRating] {
+        async let aniListTask = AniListService.ratings(for: meta)
+        let asked = await AniListService.ratingsMeta(for: meta)
+        async let mdbTask = MdbListDetailsService.fetchRatings(forOptional: asked)
+        async let addonTask = AddonRatingsService.fetchRatings(forOptional: asked)
+        let (aniListRatings, mdbRatings, addonRatings) = await (aniListTask, mdbTask, addonTask)
+        var seen = Set<String>()
+        return (aniListRatings + mdbRatings + addonRatings).filter { seen.insert($0.source.lowercased()).inserted }
+    }
+
+    /// `combinedRatings` as its parts arrive: MDBList's and the add-ons', and an anime's AniList
+    /// score, each shown when it comes instead of all waiting for the slowest. The AniList score
+    /// goes ahead of Home's AniList requests, which fill AniList's limit after a start. `update`
+    /// gets the ratings so far, and `complete` with the last part.
+    nonisolated static func progressiveRatings(
+        for meta: NuvioMeta,
+        update: @escaping @Sendable (_ ratings: [NuvioExternalRating], _ complete: Bool) async -> Void
+    ) async {
+        await withTaskGroup(of: (Int, [NuvioExternalRating]).self) { group in
+            group.addTask {
+                let scores = await AniListClient.$isInteractive.withValue(true) {
+                    await AniListService.ratings(for: meta)
+                }
+                return (0, scores)
+            }
+            group.addTask {
+                let asked = await AniListService.ratingsMeta(for: meta)
+                async let mdbTask = MdbListDetailsService.fetchRatings(forOptional: asked)
+                async let addonTask = AddonRatingsService.fetchRatings(forOptional: asked)
+                let (mdbRatings, addonRatings) = await (mdbTask, addonTask)
+                return (1, mdbRatings + addonRatings)
+            }
+            var parts: [Int: [NuvioExternalRating]] = [:]
+            for await (index, ratings) in group {
+                parts[index] = ratings
+                var seen = Set<String>()
+                let merged = ((parts[0] ?? []) + (parts[1] ?? [])).filter { seen.insert($0.source.lowercased()).inserted }
+                await update(merged, parts.count == 2)
+            }
+        }
+    }
+
+    /// The ratings row: a part so far beside what is shown (the hero's seeded ones, the title's
+    /// own), the whole when the last part arrives.
+    private func applyRatings(_ ratings: [NuvioExternalRating], complete: Bool, for metaId: String, generation: UInt64) {
+        guard !complete else {
+            applyMdbRatings(ratings, for: metaId, generation: generation)
+            return
+        }
+        guard isCurrentRequest(metaId: metaId, generation: generation), !ratings.isEmpty,
+              let currentMeta = uiState.meta else { return }
+        uiState.meta = currentMeta.withExternalRatings(ratings).addingRatings(currentMeta.externalRatings ?? [])
+    }
+
+    /// Whether an AniList title is in the selected library (Trakt, Simkl, MDBList, WeTrakr), which
+    /// keeps it under the IMDb/TMDB ids it maps to. nil = not known (or the local library).
+    nonisolated static func aniListLibraryMembership(for meta: NuvioMeta) async -> Bool? {
+        let mode = await MainActor.run { TraktSettingsStore.librarySourceMode }
+        guard mode != .local else { return nil }
+        let libraryMeta = await AniListService.libraryMeta(for: meta)
+        switch mode {
+        case .mdblist:
+            return await MdbListLibraryService.isInWatchlist(libraryMeta)
+        case .wetrakr:
+            return await WeTrakrLibraryService.isInWatchlist(libraryMeta)
+        default:
+            let inLib = await MainActor.run {
+                SelectedLibraryService.isInLibrary(meta: meta) || SelectedLibraryService.isInLibrary(meta: libraryMeta)
+            }
+            return inLib ? true : nil
+        }
     }
 
     /// Loads More Like This, Production companies, and top Trakt comments
     /// progressively and concurrently as soon as each returns.
-    private func loadEnrichment(for meta: NuvioMeta, generation: UInt64) {
+    private func loadEnrichment(
+        for meta: NuvioMeta,
+        generation: UInt64,
+        skipMoreLikeThisFetch: Bool = false
+    ) {
         enrichmentTask?.cancel()
         enrichmentTask = Task { [weak self] in
             guard let self else { return }
             guard self.detailsRequestGeneration == generation,
                   self.uiState.meta?.id == meta.id else { return }
             TVHomeDebugTrace.log("details.enrich.begin id=\(meta.id)")
+            // AniList's and MAL's reviews of an anime, whichever source the title is from.
+            self.loadAnimeReviews(for: meta, generation: generation)
+            self.loadParentalGuide(for: meta, generation: generation)
             self.uiState.isLoadingEnrichment = true
             defer {
                 if self.detailsRequestGeneration == generation {
                     self.uiState.isLoadingEnrichment = false
                 }
+            }
+
+            // Settings → Integrations → AniList: characters and recommendations from AniList;
+            // TMDB, Trakt and Simkl know no AniList ids.
+            if AniListService.isAniListTitle(meta.id) {
+                // The ratings as for any title: AniList's own, then MDBList and the rating
+                // add-ons by the IMDb id it maps to.
+                if !skipMoreLikeThisFetch {
+                    // Apart from the ratings: when AniList's rate limit holds the cast back, it
+                    // waits for the limit without holding the ratings back.
+                    Task { @MainActor [weak self] in
+                        let extras = await AniListService.extras(metaID: meta.id)
+                        guard let self, self.isCurrentRequest(metaId: meta.id, generation: generation) else { return }
+                        if !extras.people.isEmpty {
+                            self.uiState.people = extras.people
+                        }
+                        if !extras.recommendations.isEmpty {
+                            self.uiState.moreLikeThis = extras.recommendations
+                        }
+                    }
+                }
+                // A MyAnimeList title's Related row: the pictures MAL's relations lack.
+                self.fillMALRelatedPictures(for: meta, generation: generation)
+                await Self.progressiveRatings(for: meta) { [weak self] ratings, complete in
+                    guard let self else { return }
+                    await MainActor.run {
+                        self.applyRatings(ratings, complete: complete, for: meta.id, generation: generation)
+                    }
+                }
+                // In the selected library under the IMDb/TMDB ids it maps to.
+                if let member = await Self.aniListLibraryMembership(for: meta) {
+                    self.applyMdbListWatchlistMembership(member, for: meta.id, generation: generation)
+                }
+                return
             }
 
             let isSeries = meta.isSeries || NuvioMeta.isSeriesType(meta.type)
@@ -702,6 +1002,16 @@ class DetailsViewModel: ObservableObject {
                     let companies = await TmdbDetailsService.fetchCompanies(for: meta)
                     await MainActor.run { [weak self] in
                         self?.applyCompanies(companies, for: meta.id, generation: generation)
+                    }
+                }
+
+                // 2b. TMDB Movie Collection (Chronological release order)
+                if !isSeries && TmdbDetailsService.useCollections {
+                    group.addTask {
+                        let collection = await TmdbDetailsService.fetchCollection(for: meta)
+                        await MainActor.run { [weak self] in
+                            self?.applyCollection(collection, for: meta.id, generation: generation)
+                        }
                     }
                 }
 
@@ -733,14 +1043,13 @@ class DetailsViewModel: ObservableObject {
                     }
                 }
 
-                // 4. External Ratings (MDBList & Add-ons)
-                group.addTask {
-                    async let mdbTask = MdbListDetailsService.fetchRatings(for: meta)
-                    async let addonTask = AddonRatingsService.fetchRatings(for: meta)
-                    let (mdbRatings, addonRatings) = await (mdbTask, addonTask)
-                    let combinedRatings = mdbRatings + addonRatings
-                    await MainActor.run { [weak self] in
-                        self?.applyMdbRatings(combinedRatings, for: meta.id, generation: generation)
+                // 4. External Ratings (MDBList & Add-ons, and an anime's AniList score)
+                group.addTask { [weak self] in
+                    await Self.progressiveRatings(for: meta) { [weak self] ratings, complete in
+                        guard let self else { return }
+                        await MainActor.run {
+                            self.applyRatings(ratings, complete: complete, for: meta.id, generation: generation)
+                        }
                     }
                 }
 
@@ -767,7 +1076,7 @@ class DetailsViewModel: ObservableObject {
                 }
 
                 // 6. Simkl Details & Ratings
-                if isSimklConfigured {
+                if isSimklConfigured && (!skipMoreLikeThisFetch || self.uiState.simklRatings == nil) {
                     group.addTask {
                         let simkl = await SimklDetailsService.fetchDetails(for: meta)
                         await MainActor.run { [weak self] in
@@ -784,18 +1093,115 @@ class DetailsViewModel: ObservableObject {
                     }
                 }
 
-                // 8. More Like This
-                group.addTask {
-                    let moreLikeThis = await Self.fetchAndHydrateMoreLikeThis(
-                        for: meta,
-                        preferredSource: preferredSource,
-                        isTraktAuth: isTraktAuth,
-                        isSimklConfigured: isSimklConfigured
-                    )
-                    await MainActor.run { [weak self] in
-                        self?.applyMoreLikeThis(moreLikeThis, for: meta.id, generation: generation)
+                // 8. More Like This. A valid navigation snapshot already has
+                // the exact ordered row the user selected from, so reload only
+                // the other enrichment while restoring this title.
+                if !skipMoreLikeThisFetch {
+                    group.addTask {
+                        let moreLikeThis = await Self.fetchAndHydrateMoreLikeThis(
+                            for: meta,
+                            preferredSource: preferredSource,
+                            isTraktAuth: isTraktAuth,
+                            isSimklConfigured: isSimklConfigured
+                        )
+                        await MainActor.run { [weak self] in
+                            self?.applyMoreLikeThis(moreLikeThis, for: meta.id, generation: generation)
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    /// A MyAnimeList title's Related row: the pictures MAL's relations lack, drawn as they come
+    /// in, apart from the cast. Asked once the row is known (the built title, not the card it was
+    /// opened from), and again only for more of the title's entries (its seasons).
+    private func fillMALRelatedPictures(for meta: NuvioMeta, generation: UInt64) {
+        guard AnimeSource.isMALTitle(meta.id), !MALSource.missingPictures(metaID: meta.id).isEmpty else { return }
+        let entryIDs = MALSource.entryIDs(of: meta)
+        let request = meta.id.lowercased() + "|" + entryIDs.map(String.init).joined(separator: ",")
+        if relatedPicturesTask != nil, relatedPicturesRequest == request { return }
+        relatedPicturesTask?.cancel()
+        relatedPicturesRequest = request
+        relatedPicturesTask = Task { @MainActor [weak self] in
+            await MALSource.fillRelatedPictures(metaID: meta.id, entryIDs: entryIDs) { [weak self] in
+                guard let self, self.isCurrentRequest(metaId: meta.id, generation: generation) else { return }
+                // A real change of the state: the row reads the pictures as it is drawn.
+                self.uiState.relatedPicturesRevision &+= 1
+            }
+            guard let self, self.relatedPicturesRequest == request else { return }
+            self.relatedPicturesTask = nil
+        }
+    }
+
+    /// AniList's and MAL's reviews of an anime (AniList Reviews, MAL Reviews), apart from the
+    /// rest: an AniList, MAL or Kitsu title, or a Cinemeta anime the offline tables map. Asked with
+    /// the card the details opened from and again with the full title (its IMDb and TMDB ids), once
+    /// each per load; a try that found nothing doesn't keep the next one out. Kept while the
+    /// details stay on this load.
+    private func loadAnimeReviews(for meta: NuvioMeta, generation: UInt64) {
+        let wantsAniList = AnimeReviews.showsAniList
+        let wantsMAL = AnimeReviews.showsMAL
+        guard wantsAniList || wantsMAL else { return }
+        let request = [
+            String(generation), meta.id.lowercased(), meta.imdbId ?? "", meta.tmdbId.map(String.init) ?? "",
+            String(wantsAniList), String(wantsMAL),
+        ].joined(separator: "|")
+        guard animeReviewsRequest != request else { return }
+        animeReviewsRequest = request
+        Task { @MainActor [weak self] in
+            let found = await AnimeReviews.reviews(for: meta)
+            if !found.aniList.isEmpty, AnimeFind.aniListIcon == nil {
+                await AnimeFind.loadAniListIcon()
+            }
+            guard let self, self.detailsRequestGeneration == generation else { return }
+            guard !found.aniList.isEmpty || !found.mal.isEmpty else {
+                if self.animeReviewsRequest == request { self.animeReviewsRequest = nil }
+                return
+            }
+            if !found.aniList.isEmpty { self.uiState.aniListReviews = found.aniList }
+            if !found.mal.isEmpty { self.uiState.malReviews = found.mal }
+        }
+    }
+
+    /// Reconciles parental guide state when the Details Page setting toggles while Details is open.
+    func refreshParentalGuideVisibility() {
+        guard isParentalGuideEnabled() else {
+            parentalGuideTask?.cancel()
+            parentalGuideTask = nil
+            parentalGuideRequest = nil
+            if !uiState.parentalGuide.isEmpty {
+                uiState.parentalGuide = []
+            }
+            return
+        }
+        guard let meta = uiState.meta else { return }
+        loadParentalGuide(for: meta, generation: detailsRequestGeneration)
+    }
+
+    private func loadParentalGuide(for meta: NuvioMeta, generation: UInt64) {
+        guard isParentalGuideEnabled() else { return }
+        let request = [
+            String(generation),
+            meta.id.lowercased(),
+            meta.imdbId ?? "",
+            meta.tmdbId.map(String.init) ?? "",
+        ].joined(separator: "|")
+        guard parentalGuideRequest != request else { return }
+        parentalGuideTask?.cancel()
+        parentalGuideRequest = request
+        let loader = parentalGuideLoader
+        parentalGuideTask = Task { @MainActor [weak self] in
+            let warnings = await loader(meta)
+            guard let self, self.isCurrentRequest(metaId: meta.id, generation: generation) else { return }
+            guard self.parentalGuideRequest == request else { return }
+            self.parentalGuideTask = nil
+            guard self.isParentalGuideEnabled() else {
+                self.uiState.parentalGuide = []
+                return
+            }
+            if !warnings.isEmpty {
+                self.uiState.parentalGuide = warnings
             }
         }
     }
@@ -823,6 +1229,11 @@ class DetailsViewModel: ObservableObject {
         }
     }
 
+    private func applyCollection(_ collection: TmdbMovieCollection?, for metaId: String, generation: UInt64) {
+        guard isCurrentRequest(metaId: metaId, generation: generation) else { return }
+        uiState.collection = collection
+    }
+
     private func applyComments(_ comments: [TraktCommentReview], for metaId: String, generation: UInt64) {
         guard isCurrentRequest(metaId: metaId, generation: generation) else { return }
         if !comments.isEmpty {
@@ -848,11 +1259,11 @@ class DetailsViewModel: ObservableObject {
 
     /// Ratings the Home hero already fetched for this title, so the Details
     /// ratings row is there on the first frame instead of popping in.
+    /// An AniList title, which carries its own AniList score, gets the hero's others too.
     private func seedingCachedRatings(into meta: NuvioMeta) -> NuvioMeta {
-        guard meta.externalRatings?.isEmpty ?? true,
-              let cached = AddonRatingsService.cachedHomeHeroRatings(for: meta),
+        guard let cached = AddonRatingsService.cachedHomeHeroRatings(for: meta),
               !cached.isEmpty else { return meta }
-        return meta.withExternalRatings(cached)
+        return meta.addingRatings(cached)
     }
 
     private func applyCertification(_ certification: String?, for metaId: String, generation: UInt64) {
@@ -948,6 +1359,10 @@ class DetailsViewModel: ObservableObject {
 
     private func applyMoreLikeThis(_ items: [RelatedTitle], for metaId: String, generation: UInt64) {
         guard isCurrentRequest(metaId: metaId, generation: generation) else { return }
+        for item in items {
+            repository.cacheCatalogMetadata(item.asMeta)
+            CinemetaCatalogRepository.cacheCatalogMetadata(item.asMeta)
+        }
         uiState.moreLikeThis = items
     }
 
@@ -1025,19 +1440,51 @@ class DetailsViewModel: ObservableObject {
     ///   cancel the shared search
     ///
     /// `forceRefresh` restarts discovery for the same key (explicit refresh).
-    func prepareStreams(forId streamId: String, type: String, forceRefresh: Bool = false) {
-        requestedStreamId = streamId
+    func prepareStreams(
+        forId streamId: String,
+        type: String,
+        forceRefresh: Bool = false,
+        episode: NuvioVideo? = nil,
+        isBackgroundPrefetch: Bool = false
+    ) {
         streamObserveTask?.cancel()
 
+        let targetId: String = {
+            if let episode {
+                if let currentMeta = uiState.meta, currentMeta.matches(id: streamId) {
+                    return currentMeta.canonicalEpisodeStreamId(for: episode)
+                }
+                return streamId
+            }
+
+            if !Self.isNonCanonicalStreamId(streamId) { return streamId }
+            if let currentMeta = uiState.meta, currentMeta.matches(id: streamId), !Self.isNonCanonicalStreamId(currentMeta.streamId) {
+                return currentMeta.streamId
+            }
+            if let cachedStreamId = repository.cachedMetadata(for: streamId)?.streamId, !Self.isNonCanonicalStreamId(cachedStreamId) {
+                return cachedStreamId
+            }
+            if streamId.hasPrefix("tmdb:"),
+               let tmdbNum = Int(streamId.dropFirst(5)),
+               let cachedImdb = CinemetaCatalogRepository.cachedImdb(forTmdbId: tmdbNum, type: type) {
+                return cachedImdb
+            }
+            return streamId
+        }()
+        requestedStreamId = targetId
+        requestedStreamEpisode = episode
+        requestedStreamIsBackgroundPrefetch = isBackgroundPrefetch
+
         if streamDiscoveryMode == .shared {
-            prepareSharedStreams(forId: streamId, type: type, forceRefresh: forceRefresh)
+            prepareSharedStreams(forId: targetId, type: type, forceRefresh: forceRefresh, episode: episode)
         } else {
-            prepareRepositoryStreams(forId: streamId, type: type)
+            prepareRepositoryStreams(forId: targetId, type: type)
         }
     }
 
-    private func prepareSharedStreams(forId streamId: String, type: String, forceRefresh: Bool) {
-        let se = StreamsRepository.seasonEpisode(fromVideoId: streamId)
+    private func prepareSharedStreams(forId streamId: String, type: String, forceRefresh: Bool, episode: NuvioVideo?) {
+        let se: (season: Int?, episode: Int?) = episode.map { ($0.season, $0.episode) }
+            ?? StreamsRepository.seasonEpisode(fromVideoId: streamId)
         let key = StreamsRepository.requestKey(
             type: type,
             videoId: streamId,
@@ -1148,7 +1595,7 @@ class DetailsViewModel: ObservableObject {
     func refreshWatchlistAndWatchedStatus() {
         guard let meta = uiState.meta else { return }
         var updatedState = uiState
-        updatedState.isInWatchlist = LibraryStore.contains(metaId: meta.id, type: meta.type)
+        updatedState.isInWatchlist = SelectedLibraryService.isInLibrary(meta: meta)
         updatedState.isWatched = WatchedStore.contains(meta: meta)
         uiState = updatedState
     }
@@ -1158,6 +1605,7 @@ class DetailsViewModel: ObservableObject {
         if TraktSettingsStore.librarySourceMode == .local {
             watchlistMutationGeneration &+= 1
             uiState.isInWatchlist = LibraryStore.toggle(meta: meta)
+            TrackingAddonService.sendLibraryMembership(uiState.isInWatchlist, meta: meta)
             return
         }
 
@@ -1172,20 +1620,29 @@ class DetailsViewModel: ObservableObject {
         let mutationGeneration = watchlistMutationGeneration
         let requestGeneration = detailsRequestGeneration
         uiState.isInWatchlist = desiredMembership
-        let previousMutation = watchlistMutationTask
-        watchlistMutationTask = Task { @MainActor in
-            if let previousMutation { await previousMutation.value }
-            guard !Task.isCancelled, context.isCurrent else { return }
-            let succeeded = await remoteWatchlistMutation(meta, desiredMembership)
-            guard !Task.isCancelled, context.isCurrent,
-                  watchlistMutationGeneration == mutationGeneration,
-                  detailsRequestGeneration == requestGeneration,
-                  uiState.meta?.id == meta.id,
-                  uiState.meta?.type == meta.type else { return }
-            if !succeeded, uiState.isInWatchlist == desiredMembership {
-                uiState.isInWatchlist = !desiredMembership
+        // Runs after earlier changes to this title; tracking add-ons hear of it
+        // only once the library service confirms it.
+        let mutation = remoteWatchlistMutation
+        let owner = TrackingAddonLibraryChanges.Owner(
+            profileID: ProfileSettings.activeProfileID,
+            isCurrent: { context.isCurrent }
+        )
+        watchlistMutationTask = TrackingAddonLibraryChanges.perform(
+            desiredMembership,
+            meta: meta,
+            owner: owner,
+            mutation: { await mutation(meta, desiredMembership, context) },
+            completion: { [weak self] succeeded in
+                guard let self, !Task.isCancelled, context.isCurrent,
+                      self.watchlistMutationGeneration == mutationGeneration,
+                      self.detailsRequestGeneration == requestGeneration,
+                      self.uiState.meta?.id == meta.id,
+                      self.uiState.meta?.type == meta.type else { return }
+                if !succeeded, self.uiState.isInWatchlist == desiredMembership {
+                    self.uiState.isInWatchlist = !desiredMembership
+                }
             }
-        }
+        )
     }
 
     func toggleWatched(libraryContext: LibraryWatchedContext? = nil) {
@@ -1206,6 +1663,7 @@ class DetailsViewModel: ObservableObject {
         } else {
             uiState.isWatched = WatchedStore.toggle(meta: meta)
         }
+        TrackingAddonService.sendWatched(uiState.isWatched, meta: meta)
     }
 
     func setMdbListUserRating(_ rating: Int?) {

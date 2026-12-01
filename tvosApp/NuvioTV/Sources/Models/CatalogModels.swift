@@ -7,6 +7,7 @@
 
 import AVFoundation
 import Foundation
+import os
 
 // MARK: - Catalog Models
 
@@ -116,6 +117,40 @@ struct NuvioExternalRating: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+/// Direct playable trailer stream provided by a metadata add-on (`meta.trailerStreams`).
+struct NuvioTrailerStream: Codable, Equatable, Hashable, Sendable {
+    let url: String
+    let title: String?
+    let name: String?
+    let requestHeaders: [String: String]?
+
+    init(
+        url: String,
+        title: String? = nil,
+        name: String? = nil,
+        requestHeaders: [String: String]? = nil
+    ) {
+        self.url = url
+        self.title = title
+        self.name = name
+        self.requestHeaders = requestHeaders
+    }
+
+    var displayLabel: String {
+        let parts = [name, title]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? "Addon Stream" : parts.joined(separator: " · ")
+    }
+
+    var scoreLabel: String {
+        [name, title]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}
+
 /// Content metadata
 struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
     let id: String
@@ -145,6 +180,8 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
     let videos: [NuvioVideo]?
     /// YouTube trailer ids from Cinemeta `trailers` / `trailerStreams`.
     let trailerYtIds: [String]?
+    /// Direct playable trailer URLs from add-on `trailerStreams` (when provided).
+    let trailerStreams: [NuvioTrailerStream]?
     /// Optional ratings fetched from the user's enabled MDBList providers.
     /// This is transient enrichment and is intentionally omitted from compact
     /// library/watch-state snapshots.
@@ -232,6 +269,43 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
         return false
     }
 
+    /// True when this metadata represents a live TV channel, live sports stream,
+    /// collection leaf, or cloud file rather than a VOD title with trailers/episodes.
+    var isLiveOrChannelContent: Bool {
+        if CinemetaCatalogRepository.isLiveContentType(type) { return true }
+        let normalizedId = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let typeLower = type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if typeLower == "tv" && normalizedId.contains("sport") { return true }
+        if normalizedId.hasPrefix("leaf:")
+            || normalizedId.hasPrefix("streamed:")
+            || normalizedId.hasPrefix("iptv:")
+            || normalizedId.hasPrefix("live:")
+            || normalizedId.hasPrefix("channel:")
+            || normalizedId.hasPrefix("stream:")
+            || normalizedId.hasPrefix("pp-live:")
+            || normalizedId.hasPrefix("folder:")
+            || normalizedId.hasPrefix("file:")
+            || normalizedId.contains("cdnlive")
+            || normalizedId.contains("daddylive")
+            || normalizedId.contains("streamed.pk")
+            || normalizedId.contains("nuvio_sport") {
+            return true
+        }
+        var normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while let first = normalizedName.first, !first.isLetter && !first.isNumber && first != "[" && first != "(" {
+            normalizedName.removeFirst()
+            normalizedName = normalizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return normalizedName.hasPrefix("now:")
+            || normalizedName.hasPrefix("live:")
+            || normalizedName.hasPrefix("[live]")
+            || normalizedName.hasPrefix("(live)")
+    }
+
+    var supportsTrailerLookup: Bool {
+        !isLiveOrChannelContent
+    }
+
     /// Identifies anime streams by release groups, file naming conventions, or stream description tags.
     static func isAnimeStream(filename: String?, streamName: String?, streamDescription: String?) -> Bool {
         let text = [filename, streamName, streamDescription].compactMap { $0 }.joined(separator: " ").lowercased()
@@ -276,6 +350,13 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
         return "tt\(candidate.dropFirst(2))"
     }
 
+    /// The IMDb id some add-ons put after their own prefix ("cotonet:tt16418808"): the
+    /// first segment of the colon-separated id, after the first one, that is as a whole an
+    /// IMDb id. A leading IMDb id is left to the caller's own rules.
+    static func imdbIDAfterAddonPrefix(in id: String) -> String? {
+        id.split(separator: ":").dropFirst().lazy.compactMap { canonicalImdbID(from: String($0)) }.first
+    }
+
     /// Canonical stream lookup id: the additive-imdb id when known (what stream
     /// add-ons declare in their `idPrefixes`), otherwise the meta id. Items can
     /// carry non-canonical ids ("tmdb:123", "simkl:42") which stream add-ons do
@@ -285,6 +366,25 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             return canonical
         }
         return Self.canonicalImdbID(from: id) ?? imdbId ?? id
+    }
+
+    /// True when this metadata matches candidateId (direct id, imdbId, streamId, or tmdbId prefix).
+    func matches(id candidateId: String) -> Bool {
+        if id.caseInsensitiveCompare(candidateId) == .orderedSame {
+            return true
+        }
+        if let imdbId, imdbId.caseInsensitiveCompare(candidateId) == .orderedSame {
+            return true
+        }
+        if streamId.caseInsensitiveCompare(candidateId) == .orderedSame {
+            return true
+        }
+        if candidateId.hasPrefix("tmdb:"),
+           let tmdbNum = Int(candidateId.dropFirst(5)),
+           tmdbId == tmdbNum {
+            return true
+        }
+        return false
     }
 
     /// Compact copy for watched / library-style persistence.
@@ -317,6 +417,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             status: status,
             videos: nil,
             trailerYtIds: trailerYtIds,
+            trailerStreams: trailerStreams,
             externalRatings: nil,
             posterShape: posterShape,
             isFromAddon: isFromAddon,
@@ -401,6 +502,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             status: resolvedStatus,
             videos: (videos?.isEmpty == false ? videos : nil) ?? fullMeta.videos,
             trailerYtIds: trailerYtIds,
+            trailerStreams: (trailerStreams?.isEmpty == false ? trailerStreams : nil) ?? fullMeta.trailerStreams,
             externalRatings: externalRatings ?? fullMeta.externalRatings,
             posterShape: posterShape ?? fullMeta.posterShape,
             isFromAddon: isFromAddon ?? fullMeta.isFromAddon,
@@ -457,6 +559,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             // after background enrichment, without another metadata fetch.
             videos: videos ?? fullMeta.videos,
             trailerYtIds: trailerYtIds ?? fullMeta.trailerYtIds,
+            trailerStreams: (trailerStreams?.isEmpty == false ? trailerStreams : nil) ?? fullMeta.trailerStreams,
             externalRatings: externalRatings,
             posterShape: posterShape ?? fullMeta.posterShape,
             isFromAddon: isFromAddon ?? fullMeta.isFromAddon,
@@ -468,17 +571,23 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
     /// cast/director/writer credits) from a previously resolved `NuvioMeta` instance
     /// when merging with a newly fetched full `/meta` record that does not provide them.
     func preservingEnrichment(from existing: NuvioMeta?) -> NuvioMeta {
-        guard let existing, existing.id == id else { return self }
+        guard let existing, matches(id: existing.id) || existing.matches(id: id) else { return self }
         var resolved = self
-        if resolved.externalRatings == nil, let existingRatings = existing.externalRatings {
+        if let existingRatings = existing.externalRatings, !existingRatings.isEmpty {
+            // The ratings already shown (MDBList's, the add-ons') stay when the full title brings
+            // only its own, as an AniList title does with its AniList score.
+            resolved = resolved.addingRatings(existingRatings)
+        } else if resolved.externalRatings == nil, let existingRatings = existing.externalRatings {
             resolved = resolved.withExternalRatings(existingRatings)
         }
         let castToUse = (resolved.cast == nil || resolved.cast?.isEmpty == true) ? existing.cast : resolved.cast
         let directorToUse = (resolved.director == nil || resolved.director?.isEmpty == true) ? existing.director : resolved.director
         let writerToUse = (resolved.writer == nil || resolved.writer?.isEmpty == true) ? existing.writer : resolved.writer
         let certToUse = (resolved.certification == nil || resolved.certification?.isEmpty == true) ? existing.certification : resolved.certification
+        let genresToUse = (resolved.genres == nil || resolved.genres?.isEmpty == true) ? existing.genres : resolved.genres
+        let trailerStreamsToUse = (resolved.trailerStreams?.isEmpty == false) ? resolved.trailerStreams : existing.trailerStreams
 
-        if castToUse != resolved.cast || directorToUse != resolved.director || writerToUse != resolved.writer || certToUse != resolved.certification {
+        if castToUse != resolved.cast || directorToUse != resolved.director || writerToUse != resolved.writer || certToUse != resolved.certification || genresToUse != resolved.genres || trailerStreamsToUse != resolved.trailerStreams {
             resolved = NuvioMeta(
                 id: resolved.id,
                 name: resolved.name,
@@ -490,7 +599,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
                 tmdbId: resolved.tmdbId,
                 type: resolved.type,
                 year: resolved.year,
-                genres: resolved.genres,
+                genres: genresToUse,
                 rating: resolved.rating,
                 releaseInfo: resolved.releaseInfo,
                 runtime: resolved.runtime,
@@ -504,6 +613,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
                 status: resolved.status,
                 videos: resolved.videos,
                 trailerYtIds: resolved.trailerYtIds,
+                trailerStreams: trailerStreamsToUse,
                 externalRatings: resolved.externalRatings,
                 posterShape: resolved.posterShape,
                 isFromAddon: resolved.isFromAddon ?? existing.isFromAddon,
@@ -511,6 +621,76 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             )
         }
         return resolved
+    }
+
+    func withImdbId(_ newImdbId: String?) -> NuvioMeta {
+        guard imdbId != newImdbId else { return self }
+        return NuvioMeta(
+            id: id,
+            name: name,
+            description: description,
+            posterUrl: posterUrl,
+            backgroundUrl: backgroundUrl,
+            logoUrl: logoUrl,
+            imdbId: newImdbId,
+            tmdbId: tmdbId,
+            type: type,
+            year: year,
+            genres: genres,
+            rating: rating,
+            releaseInfo: releaseInfo,
+            runtime: runtime,
+            cast: cast,
+            director: director,
+            writer: writer,
+            certification: certification,
+            country: country,
+            language: language,
+            released: released,
+            status: status,
+            videos: videos,
+            trailerYtIds: trailerYtIds,
+            trailerStreams: trailerStreams,
+            externalRatings: externalRatings,
+            posterShape: posterShape,
+            isFromAddon: isFromAddon,
+            landscapePosterUrl: landscapePosterUrl
+        )
+    }
+
+    func withTmdbId(_ newTmdbId: Int?) -> NuvioMeta {
+        guard tmdbId != newTmdbId else { return self }
+        return NuvioMeta(
+            id: id,
+            name: name,
+            description: description,
+            posterUrl: posterUrl,
+            backgroundUrl: backgroundUrl,
+            logoUrl: logoUrl,
+            imdbId: imdbId,
+            tmdbId: newTmdbId,
+            type: type,
+            year: year,
+            genres: genres,
+            rating: rating,
+            releaseInfo: releaseInfo,
+            runtime: runtime,
+            cast: cast,
+            director: director,
+            writer: writer,
+            certification: certification,
+            country: country,
+            language: language,
+            released: released,
+            status: status,
+            videos: videos,
+            trailerYtIds: trailerYtIds,
+            trailerStreams: trailerStreams,
+            externalRatings: externalRatings,
+            posterShape: posterShape,
+            isFromAddon: isFromAddon,
+            landscapePosterUrl: landscapePosterUrl
+        )
     }
 
     func withCertification(_ newCertification: String?) -> NuvioMeta {
@@ -539,11 +719,22 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             status: status,
             videos: videos,
             trailerYtIds: trailerYtIds,
+            trailerStreams: trailerStreams,
             externalRatings: externalRatings,
             posterShape: posterShape,
             isFromAddon: isFromAddon,
             landscapePosterUrl: landscapePosterUrl
         )
+    }
+
+    /// This title's ratings, then `others` of the sources it has none of: its own score replaces
+    /// another's copy of it.
+    func addingRatings(_ others: [NuvioExternalRating]) -> NuvioMeta {
+        let own = externalRatings ?? []
+        let ownSources = Set(own.map { AddonRatingsService.normalizedSourceKey($0.source) })
+        let added = others.filter { !ownSources.contains(AddonRatingsService.normalizedSourceKey($0.source)) }
+        guard !added.isEmpty else { return self }
+        return withExternalRatings(own + added)
     }
 
     func withExternalRatings(_ ratings: [NuvioExternalRating]) -> NuvioMeta {
@@ -572,6 +763,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             status: status,
             videos: videos,
             trailerYtIds: trailerYtIds,
+            trailerStreams: trailerStreams,
             externalRatings: ratings.isEmpty ? nil : ratings,
             posterShape: posterShape,
             isFromAddon: isFromAddon,
@@ -608,6 +800,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             status: status,
             videos: videosToUse,
             trailerYtIds: trailerYtIds,
+            trailerStreams: trailerStreams,
             externalRatings: externalRatings,
             posterShape: posterShape,
             isFromAddon: isFromAddon,
@@ -640,6 +833,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
         status: String? = nil,
         videos: [NuvioVideo]? = nil,
         trailerYtIds: [String]? = nil,
+        trailerStreams: [NuvioTrailerStream]? = nil,
         externalRatings: [NuvioExternalRating]? = nil,
         posterShape: String? = nil,
         isFromAddon: Bool? = nil,
@@ -669,6 +863,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.status = status
         self.videos = videos
         self.trailerYtIds = trailerYtIds
+        self.trailerStreams = trailerStreams
         self.externalRatings = externalRatings
         self.posterShape = posterShape
         self.isFromAddon = isFromAddon
@@ -701,6 +896,7 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
             status: status,
             videos: videos,
             trailerYtIds: trailerYtIds,
+            trailerStreams: trailerStreams,
             externalRatings: externalRatings,
             posterShape: posterShape,
             isFromAddon: isFromAddon,
@@ -709,7 +905,23 @@ struct NuvioMeta: Identifiable, Codable, Equatable, Hashable, Sendable {
     }
 }
 
-enum CustomPosterScreen: String, CaseIterable, Hashable, Identifiable {
+/// The last answer, kept for the last question: for a lookup every card makes in its body,
+/// each time with the same setting.
+final class LastValueMemo<Input: Equatable, Output>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: (input: Input, output: Output)?
+
+    func value(for input: Input, compute: (Input) -> Output) -> Output {
+        lock.lock()
+        defer { lock.unlock() }
+        if let last, last.input == input { return last.output }
+        let output = compute(input)
+        last = (input, output)
+        return output
+    }
+}
+
+enum CustomPosterScreen: String, CaseIterable, Hashable, Identifiable, Sendable {
     case home
     case continueWatching = "continue_watching"
     case collections
@@ -719,6 +931,8 @@ enum CustomPosterScreen: String, CaseIterable, Hashable, Identifiable {
     case tvRecommendations = "tv_recommendations"
 
     var id: String { rawValue }
+
+    static let tvOSScreens: [CustomPosterScreen] = allCases.filter { $0 != .tvRecommendations }
 
     var title: String {
         switch self {
@@ -732,7 +946,15 @@ enum CustomPosterScreen: String, CaseIterable, Hashable, Identifiable {
         }
     }
 
+    /// Every poster card asks this in its body, with the same setting each time: answered once
+    /// per setting, not split and lowercased for every card on every redraw.
+    private static let storageValueMemo = LastValueMemo<String?, Set<CustomPosterScreen>>()
+
     static func fromStorageValue(_ rawValue: String?) -> Set<CustomPosterScreen> {
+        storageValueMemo.value(for: rawValue, compute: parseStorageValue)
+    }
+
+    private static func parseStorageValue(_ rawValue: String?) -> Set<CustomPosterScreen> {
         guard let rawValue else { return Set(allCases) }
         let keys = rawValue
             .split(separator: ",", omittingEmptySubsequences: false)
@@ -867,6 +1089,8 @@ enum CustomPosterURLResolver {
         meta: NuvioMeta,
         shape: String = "poster"
     ) -> String? {
+        // No usable pattern (most often none is set): nothing to read from the title.
+        guard preparedPatternMemo.value(for: pattern, compute: preparePattern) != nil else { return nil }
         let ids = extractIDs(from: meta)
         let contentType = meta.isSeries ? "series" : "movie"
         return resolve(pattern: pattern, ids: ids, type: contentType, shape: shape)
@@ -936,17 +1160,31 @@ enum CustomPosterURLResolver {
         type: String,
         shape: String = "poster"
     ) -> String? {
+        guard let prepared = preparedPatternMemo.value(for: pattern, compute: preparePattern) else { return nil }
+        if prepared.isRPDBFamily {
+            return resolveRPDBWithFallback(pattern: prepared.decoded, ids: ids, type: type, shape: shape)
+        } else {
+            return resolvePattern(pattern: prepared.decoded, ids: ids, type: type, shape: shape)
+        }
+    }
+
+    private struct PreparedPattern {
+        let decoded: String
+        let isRPDBFamily: Bool
+    }
+
+    /// The pattern as cards use it, made once per pattern: every poster card resolves its
+    /// artwork in its body, and made each time it was trimmed, decoded and matched against a
+    /// regular expression (built anew) for every card on every redraw.
+    private static let preparedPatternMemo = LastValueMemo<String, PreparedPattern?>()
+
+    private static func preparePattern(_ pattern: String) -> PreparedPattern? {
         let trimmedPattern = sanitizePattern(pattern)
         if trimmedPattern.isEmpty { return nil }
 
         let decoded = decodePatternPlaceholders(trimmedPattern)
         if !containsPlaceholder(decoded) { return nil }
-
-        if isRPDBFamily(decoded) {
-            return resolveRPDBWithFallback(pattern: decoded, ids: ids, type: type, shape: shape)
-        } else {
-            return resolvePattern(pattern: decoded, ids: ids, type: type, shape: shape)
-        }
+        return PreparedPattern(decoded: decoded, isRPDBFamily: isRPDBFamily(decoded))
     }
 
     private static func resolvePattern(
@@ -1334,12 +1572,32 @@ enum EpisodeReleasePolicy {
         isoDay(released) == todayIsoDay()
     }
 
+    static func hasDatedEpisodes(in videos: [NuvioVideo]?) -> Bool {
+        guard let videos else { return false }
+        return videos.contains { releaseDate(for: $0.released) != nil }
+    }
+
+    static func hasAired(_ released: String?, in videos: [NuvioVideo]?) -> Bool {
+        if releaseDate(for: released) == nil, hasDatedEpisodes(in: videos) {
+            return false
+        }
+        return hasAired(released)
+    }
+
     static func shouldSurfaceNextEpisode(
         watchedSeason: Int?,
         candidateSeason: Int?,
-        released: String?
+        released: String?,
+        seriesHasDatedEpisodes: Bool = false
     ) -> Bool {
         let isSeasonRollover = seasonSortKey(candidateSeason ?? 0) != seasonSortKey(watchedSeason ?? 0)
+        if seriesHasDatedEpisodes && releaseDate(for: released) == nil {
+            // In a series whose episodes carry release dates, an undated
+            // entry (such as an unannounced next-season placeholder like S05E01)
+            // has not aired yet. Never surface it on a season rollover; within
+            // a season, honor the user's Show Unaired Next Up preference.
+            return !isSeasonRollover && showUnairedNextUp
+        }
         if !isSeasonRollover {
             return showUnairedNextUp || isAiringToday(released) || hasAired(released)
         }
@@ -1405,7 +1663,9 @@ enum EpisodeReleasePolicy {
         }
 
         let parsed: Date?
-        if !raw.contains("T"), let day = isoDay(raw) {
+        if let date = fastUTCDate(raw) {
+            parsed = date
+        } else if !raw.contains("T"), let day = isoDay(raw) {
             let parts = day.split(separator: "-").compactMap { Int($0) }
             if parts.count == 3 {
                 var calendar = Calendar(identifier: .gregorian)
@@ -1442,6 +1702,58 @@ enum EpisodeReleasePolicy {
 
         cacheReleaseDate(parsed, for: raw)
         return parsed
+    }
+
+    /// "2008-01-20", "2008-01-20T19:00:00Z" and "2008-01-20T19:00:00.000Z", the shapes addons
+    /// send, read by hand (a day alone is midnight UTC, as below). Through the system's date
+    /// formatters, a long series' episodes, each looked at for the first time, held the main
+    /// thread for 400 ms as Details opened. Any other shape (an offset, a space instead of "T")
+    /// is nil here and left to the formatters.
+    static func fastUTCDate(_ raw: String) -> Date? {
+        let bytes = Array(raw.utf8)
+        func number(_ start: Int, _ count: Int) -> Int? {
+            guard start + count <= bytes.count else { return nil }
+            var value = 0
+            for index in start..<(start + count) {
+                let byte = bytes[index]
+                guard byte >= 48, byte <= 57 else { return nil }
+                value = value * 10 + Int(byte - 48)
+            }
+            return value
+        }
+        guard bytes.count >= 10, bytes[4] == 45, bytes[7] == 45,
+              let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
+              (1...12).contains(month), (1...31).contains(day) else { return nil }
+        var seconds = 0
+        var fraction = 0.0
+        if bytes.count > 10 {
+            // "T", ":" twice, then the seconds, an optional fraction, and "Z".
+            guard bytes.count >= 20, bytes[10] == 84, bytes[13] == 58, bytes[16] == 58,
+                  let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2),
+                  hour < 24, minute < 60, second < 60 else { return nil }
+            var index = 19
+            if bytes[index] == 46 {
+                index += 1
+                let digitsStart = index
+                var scale = 0.1
+                while index < bytes.count, bytes[index] >= 48, bytes[index] <= 57 {
+                    fraction += Double(bytes[index] - 48) * scale
+                    scale /= 10
+                    index += 1
+                }
+                guard index > digitsStart else { return nil }
+            }
+            guard index == bytes.count - 1, bytes[index] == 90 else { return nil }
+            seconds = hour * 3_600 + minute * 60 + second
+        }
+        // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+        let shiftedYear = month <= 2 ? year - 1 : year
+        let era = (shiftedYear >= 0 ? shiftedYear : shiftedYear - 399) / 400
+        let yearOfEra = shiftedYear - era * 400
+        let dayOfYear = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        let days = era * 146_097 + dayOfEra - 719_468
+        return Date(timeIntervalSince1970: Double(days * 86_400 + seconds) + fraction)
     }
 
     private static func cacheReleaseDate(_ value: Date?, for raw: String) {
@@ -1671,6 +1983,24 @@ enum ContentReleasePolicy {
     }
 }
 
+/// Titles without the unreleased ones, worked out once per list: filtered in a computed
+/// property, every title's release date was checked several times on every redraw, which
+/// Search and Discover do on every focus move.
+final class ReleasedTitlesMemo {
+    private var revision = -1
+    private var hidesUnreleased = false
+    private(set) var titles: [NuvioMeta] = []
+    private(set) var ids: [String] = []
+
+    func update(_ source: [NuvioMeta], revision: Int, hideUnreleased: Bool) {
+        guard revision != self.revision || hideUnreleased != hidesUnreleased else { return }
+        self.revision = revision
+        hidesUnreleased = hideUnreleased
+        titles = hideUnreleased ? source.filter { !ContentReleasePolicy.isUnreleased($0) } : source
+        ids = titles.map(\.id)
+    }
+}
+
 /// Video stream information
 struct NuvioSubtitle: Identifiable, Codable, Equatable, Sendable {
     var id: String { url }
@@ -1735,6 +2065,12 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
     let trickplayURL: URL?
     /// Stremio `behaviorHints.notPlayable` or `behaviorHints.action` for non-media helper/action items.
     let notPlayable: Bool?
+    /// True when a Debrid cache check could not determine this torrent's status.
+    /// The stream remains playable on demand; this only adds a picker label.
+    let debridCacheStatusUnavailable: Bool?
+    /// AIOStreams' own reading of the release (`streamData.parsedFile`): release group,
+    /// resolution, source, audio, languages… as words. Only badge rules read it; it isn't shown.
+    let releaseInfo: String?
 
     var isNotPlayable: Bool {
         notPlayable == true
@@ -1757,7 +2093,9 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
         isCached: Bool? = nil,
         httpHeaders: [String: String]? = nil,
         trickplayURL: URL? = nil,
-        notPlayable: Bool? = nil
+        notPlayable: Bool? = nil,
+        debridCacheStatusUnavailable: Bool? = nil,
+        releaseInfo: String? = nil
     ) {
         let parsed = TorrentSourceParser.parse(
             url: url,
@@ -1781,6 +2119,8 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
         self.httpHeaders = httpHeaders
         self.trickplayURL = trickplayURL
         self.notPlayable = notPlayable
+        self.debridCacheStatusUnavailable = debridCacheStatusUnavailable
+        self.releaseInfo = releaseInfo
     }
 
     /// Explicit availability notice from a source add-on. Ordinary titles, filenames, and add-on names
@@ -1952,7 +2292,19 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
             subtitles: subtitles, addonLogoURL: logo, infoHash: infoHash,
             fileIdx: fileIdx, sources: sources, filename: filename, videoSize: videoSize,
             videoHash: videoHash, bingeGroup: bingeGroup, isCached: isCached,
-            httpHeaders: httpHeaders, trickplayURL: trickplayURL, notPlayable: notPlayable
+            httpHeaders: httpHeaders, trickplayURL: trickplayURL, notPlayable: notPlayable,
+            debridCacheStatusUnavailable: debridCacheStatusUnavailable, releaseInfo: releaseInfo
+        )
+    }
+
+    func withDebridCacheStatusUnavailable(_ unavailable: Bool) -> NuvioStream {
+        NuvioStream(
+            url: url, name: name, description: description, addonName: addonName,
+            subtitles: subtitles, addonLogoURL: addonLogoURL, infoHash: infoHash,
+            fileIdx: fileIdx, sources: sources, filename: filename, videoSize: videoSize,
+            videoHash: videoHash, bingeGroup: bingeGroup, isCached: isCached,
+            httpHeaders: httpHeaders, trickplayURL: trickplayURL, notPlayable: notPlayable,
+            debridCacheStatusUnavailable: unavailable, releaseInfo: releaseInfo
         )
     }
 
@@ -1982,7 +2334,9 @@ struct NuvioStream: Identifiable, Codable, Equatable, Sendable {
             isCached: isCached,
             httpHeaders: httpHeaders,
             trickplayURL: trickplayURL,
-            notPlayable: notPlayable
+            notPlayable: notPlayable,
+            debridCacheStatusUnavailable: debridCacheStatusUnavailable,
+            releaseInfo: releaseInfo
         )
     }
 }
@@ -2071,36 +2425,355 @@ enum EpisodeTagResolver {
     }
 }
 
+/// Evidence that a stream points at the requested episode. Only explicit,
+/// unambiguous single-episode labels count as a match or mismatch.
+struct StreamEpisodeTarget: Equatable, Hashable, Sendable {
+    let season: Int
+    let episode: Int
+    let allowsMismatch: Bool
+
+    init(season: Int, episode: Int, allowsMismatch: Bool = true) {
+        self.season = season
+        self.episode = episode
+        self.allowsMismatch = allowsMismatch
+    }
+
+    enum Match: String, CaseIterable, Sendable {
+        case confirmed
+        case unknown
+        case mismatch
+    }
+
+    func match(for stream: NuvioStream) -> Match {
+        // A dedicated filename is the strongest signal when it names one file.
+        if let filename = stream.filename {
+            switch Self.evidence(in: (filename as NSString).lastPathComponent) {
+            case .episode(let tag): return match(tag: tag)
+            case .ambiguous: return .unknown
+            case .none: break
+            }
+        }
+
+        let labels = [stream.name, stream.description].compactMap { $0 }
+        let evidence = labels.map { Self.evidence(in: $0) }
+        if evidence.contains(where: {
+            if case .ambiguous = $0 { return true }
+            return false
+        }) { return .unknown }
+        let parsed = evidence.compactMap { item -> StreamEpisodeTarget? in
+            if case .episode(let tag) = item { return tag }
+            return nil
+        }
+        if !parsed.isEmpty {
+            let distinct = Set(parsed)
+            guard distinct.count == 1 else { return .unknown }
+            return match(tag: parsed[0])
+        }
+
+        if let rawURL = stream.url, let url = URL(string: rawURL) {
+            return match(url: url)
+        }
+        return .unknown
+    }
+
+    func match(filename: String) -> Match {
+        let basename = (filename as NSString).lastPathComponent
+        guard case .episode(let tag) = Self.evidence(in: basename) else { return .unknown }
+        return match(tag: tag)
+    }
+
+    func match(url: URL) -> Match {
+        // Ignore query parameters: providers often place opaque IDs or tokens there.
+        guard let component = url.pathComponents.last,
+              component != "/", !component.isEmpty,
+              Self.isStructuredFilename(component),
+              let result = match(label: component) else { return .unknown }
+        return result
+    }
+
+    private func match(label: String) -> Match? {
+        guard case .episode(let tag) = Self.evidence(in: label) else { return nil }
+        return match(tag: tag)
+    }
+
+    private func match(tag: StreamEpisodeTarget) -> Match {
+        if tag.season == season && tag.episode == episode { return .confirmed }
+        return allowsMismatch ? .mismatch : .unknown
+    }
+
+    private static func isStructuredFilename(_ value: String) -> Bool {
+        let lower = value.lowercased()
+        return [".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".webm", ".m3u8", ".mpd"].contains { lower.hasSuffix($0) }
+    }
+
+    private static let episodeTagPatterns: [NSRegularExpression] = [
+        #"(?i)(?<![A-Za-z0-9])S(\d{1,2})[\s._-]*E(\d{1,3})(?![A-Za-z0-9])"#,
+        #"(?i)(?<![A-Za-z0-9])(\d{1,2})x(\d{1,3})(?![A-Za-z0-9])"#,
+        #"(?i)\bseason[\s._-]*(\d{1,2})[\s._-]*(?:episode|ep)[\s._-]*(\d{1,3})(?!\d)"#,
+        #"(?i)(?<![A-Za-z0-9])tt\d+:(\d{1,2}):(\d{1,3})(?![A-Za-z0-9])"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private enum EpisodeEvidence {
+        case none
+        case ambiguous
+        case episode(StreamEpisodeTarget)
+    }
+
+    private static let ambiguousPatterns: [NSRegularExpression] = [
+        #"(?i)(?<![A-Za-z0-9])(?:complete\s+)?(?:series|season)\s*(?:\d+\s*)?(?:pack|collection)(?![A-Za-z0-9])"#,
+        #"(?i)(?<![A-Za-z0-9])(?:episodes?|eps?)\s*\d+\s*[-–&,+]\s*\d+(?![A-Za-z0-9])"#,
+        #"(?i)(?<![A-Za-z0-9])S\d{1,2}\s*[-–]\s*S?\d{1,2}(?![A-Za-z0-9])"#,
+        #"(?i)(?<![A-Za-z0-9])S\d{1,2}E\d{1,3}\s*[-–]\s*E?\d{1,3}(?![A-Za-z0-9])"#,
+        #"(?i)(?<![A-Za-z0-9])S\d{1,2}E\d{1,3}(?:\s*[,/+&]\s*E?\d{1,3})+(?![A-Za-z0-9])"#,
+        #"(?i)(?<![A-Za-z0-9])\d{1,2}x\d{1,3}\s*[-–]\s*(?:\d{1,2}x)?\d{1,3}(?![A-Za-z0-9])"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    private static func evidence(in text: String) -> EpisodeEvidence {
+        // A label that advertises a pack, episode set, or range cannot safely
+        // identify the one file represented by the stream.
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        if ambiguousPatterns.contains(where: { !$0.matches(in: text, range: range).isEmpty }) { return .ambiguous }
+
+        var values: Set<StreamEpisodeTarget> = []
+        for regex in episodeTagPatterns {
+            for result in regex.matches(in: text, range: range) {
+                guard result.numberOfRanges >= 3,
+                      let seasonRange = Range(result.range(at: 1), in: text),
+                      let episodeRange = Range(result.range(at: 2), in: text),
+                      let s = Int(text[seasonRange]), let e = Int(text[episodeRange]) else { continue }
+                values.insert(StreamEpisodeTarget(season: s, episode: e))
+            }
+        }
+        guard values.count == 1 else { return values.isEmpty ? .none : .ambiguous }
+        return .episode(values.first!)
+    }
+}
+
+enum TrailerSourceMode: String, CaseIterable, Sendable {
+    case auto
+    case trailerioOnly
+    case directOnly
+    case youtubeOnly
+
+    static func fromStored(_ raw: String?) -> TrailerSourceMode {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let mode = TrailerSourceMode(rawValue: trimmed) else {
+            return .auto
+        }
+        return mode
+    }
+
+    var allowsYouTubeFallback: Bool {
+        switch self {
+        case .auto, .youtubeOnly: return true
+        case .trailerioOnly, .directOnly: return false
+        }
+    }
+
+    var displayTitle: String {
+        switch self {
+        case .auto:
+            return L10n.string("tvos_settings_option_auto", fallback: "Auto")
+        case .trailerioOnly:
+            return L10n.string("tvos_settings_trailer_source_trailerio_only", fallback: "Trailerio Only")
+        case .directOnly:
+            return L10n.string("tvos_settings_trailer_source_direct_only", fallback: "Direct Streams Only")
+        case .youtubeOnly:
+            return L10n.string("tvos_settings_trailer_source_youtube_only", fallback: "YouTube / TMDB")
+        }
+    }
+}
+
+enum TrailerLanguagePreference {
+    static let autoValue = "auto"
+    static let followAppValue = "app"
+
+    enum Mode: Equatable, Sendable {
+        case auto
+        case followApp
+        case explicit(String)
+    }
+
+    static func mode(in store: UserDefaults) -> Mode {
+        let raw = store.string(forKey: SettingsKey.trailerLanguage)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if raw.isEmpty || raw.caseInsensitiveCompare(autoValue) == .orderedSame {
+            return .auto
+        }
+        if raw.caseInsensitiveCompare(followAppValue) == .orderedSame {
+            return .followApp
+        }
+        return .explicit(TmdbMetadataLanguage.normalized(raw))
+    }
+
+    static func resolvedAppLanguage(
+        in store: UserDefaults,
+        systemLanguage: String = Locale.preferredLanguages.first ?? "en"
+    ) -> String {
+        let raw = store.string(forKey: SettingsKey.language)
+            ?? UserDefaults.standard.string(forKey: SettingsKey.language)
+        let appLanguage = AppLanguage.fromStored(raw)
+        guard appLanguage == .system else {
+            return TmdbMetadataLanguage.normalized(appLanguage.tag)
+        }
+        let exact = AppLanguage.fromStored(systemLanguage)
+        if exact != .system {
+            return TmdbMetadataLanguage.normalized(exact.tag)
+        }
+        let base = systemLanguage.replacingOccurrences(of: "_", with: "-")
+            .split(separator: "-").first.map(String.init) ?? "en"
+        let supported = AppLanguage.fromStored(base)
+        return TmdbMetadataLanguage.normalized(supported == .system ? "en" : supported.tag)
+    }
+
+    static func isTmdbTrailerIntegrationActive(in store: UserDefaults) -> Bool {
+        let tmdbEnabled = (store.object(forKey: SettingsKey.tmdbEnabled) as? Bool) ?? false
+        let tmdbUseTrailers = (store.object(forKey: SettingsKey.tmdbUseTrailers) as? Bool) ?? true
+        let apiKey = ProviderCredentialStore.string(forKey: SettingsKey.tmdbApiKey, in: store)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return tmdbEnabled && tmdbUseTrailers && !apiKey.isEmpty
+    }
+
+    /// Resolves the language used for trailer source selection independently of TMDB
+    /// metadata/artwork localization. When set to `auto`, TMDB's language is used only
+    /// while TMDB trailer integration is active; otherwise it defaults to English (`en`)
+    /// so direct HD sources (addon `trailerStreams`, Trailerio, IMDb) are not bypassed
+    /// for untagged or localized YouTube entries.
+    static func resolvedLanguage(
+        in store: UserDefaults,
+        systemLanguage: String = Locale.preferredLanguages.first ?? "en"
+    ) -> String {
+        switch mode(in: store) {
+        case .auto:
+            guard isTmdbTrailerIntegrationActive(in: store) else {
+                return "en"
+            }
+            return TmdbMetadataLanguage.resolvedLanguage(in: store, systemLanguage: systemLanguage)
+        case .followApp:
+            return resolvedAppLanguage(in: store, systemLanguage: systemLanguage)
+        case .explicit(let tag):
+            return tag
+        }
+    }
+}
+
+enum TrailerSettings {
+    static func sourceMode(in store: UserDefaults = ProfileSettings.current) -> TrailerSourceMode {
+        TrailerSourceMode.fromStored(store.string(forKey: SettingsKey.trailerSource))
+    }
+
+    static func resolvedLanguage(
+        in store: UserDefaults = ProfileSettings.current,
+        systemLanguage: String = Locale.preferredLanguages.first ?? "en"
+    ) -> String {
+        TrailerLanguagePreference.resolvedLanguage(in: store, systemLanguage: systemLanguage)
+    }
+
+    static func resolutionIdentity(in store: UserDefaults = ProfileSettings.current) -> String {
+        let mode = sourceMode(in: store).rawValue
+        let lang = resolvedLanguage(in: store)
+        return "\(mode)|\(lang)"
+    }
+}
+
+enum TrailerProviderKind: String, Sendable {
+    case addonTrailerStreams = "Addon trailerStreams"
+    case trailerio = "Trailerio"
+    case imdb = "IMDb"
+    case youtube = "YouTube"
+    case backendProxy = "Trailer Proxy"
+
+    var timelineResolvedEvent: PlaybackDiagnosticTimeline.EventName {
+        switch self {
+        case .addonTrailerStreams: return .trailerResolvedAddonStreams
+        case .trailerio: return .trailerResolvedTrailerio
+        case .imdb: return .trailerResolvedImdb
+        case .youtube: return .trailerResolvedYouTube
+        case .backendProxy: return .trailerResolvedProxy
+        }
+    }
+}
+
 struct TrailerPlaybackSource {
     let videoUrl: String
     let audioUrl: String?
     let requestHeaders: [String: String]
     let qualityLabel: String?
     let diagnostics: String?
+    let providerKind: TrailerProviderKind?
+    let providerName: String?
+    let youtubeVideoId: String?
 
     init(
         videoUrl: String,
         audioUrl: String? = nil,
         requestHeaders: [String: String] = [:],
         qualityLabel: String? = nil,
-        diagnostics: String? = nil
+        diagnostics: String? = nil,
+        providerKind: TrailerProviderKind? = nil,
+        providerName: String? = nil,
+        youtubeVideoId: String? = nil
     ) {
         self.videoUrl = videoUrl
         self.audioUrl = audioUrl
         self.requestHeaders = requestHeaders
         self.qualityLabel = qualityLabel
         self.diagnostics = diagnostics
+        self.providerKind = providerKind
+        self.providerName = providerName
+        self.youtubeVideoId = youtubeVideoId
+    }
+
+    func withYouTubeMetadata(videoId: String) -> TrailerPlaybackSource {
+        TrailerPlaybackSource(
+            videoUrl: videoUrl,
+            audioUrl: audioUrl,
+            requestHeaders: requestHeaders,
+            qualityLabel: qualityLabel,
+            diagnostics: diagnostics,
+            providerKind: providerKind ?? .youtube,
+            providerName: providerName ?? qualityLabel ?? "YouTube",
+            youtubeVideoId: youtubeVideoId ?? videoId
+        )
+    }
+
+    /// Highest `videokbrate` asked of Plex's trailer source. That host serves one MP4 per
+    /// rate, and for 8000 (what Trailerio's links ask for) it serves the largest file it has,
+    /// which for some trailers is the master: 838 MB, about 50 Mbps, for Fraggle Rock: A
+    /// Holiday Gift's two-minute trailer, which stalls on most connections. At 7000 the same
+    /// trailer is 38.6 MB.
+    static let plexTrailerMaxKbps = 7000
+
+    /// `urlString` with `videokbrate` lowered to `plexTrailerMaxKbps` when it is a Plex
+    /// trailer source (internetvideoarchive.net) link asking for more; unchanged otherwise.
+    static func withoutMasterFile(_ urlString: String) -> String {
+        guard var components = URLComponents(string: urlString),
+              components.host?.hasSuffix("internetvideoarchive.net") == true,
+              var items = components.queryItems,
+              let index = items.firstIndex(where: { $0.name == "videokbrate" }),
+              let rate = items[index].value.flatMap(Int.init), rate > plexTrailerMaxKbps else { return urlString }
+        items[index].value = String(plexTrailerMaxKbps)
+        components.queryItems = items
+        return components.url?.absoluteString ?? urlString
     }
 
     /// Creates an AVPlayerItem for the trailer stream.
     func makePlayerItem(preferredForwardBufferDuration: TimeInterval? = nil) -> AVPlayerItem? {
-        guard let url = URL(string: videoUrl) else { return nil }
-        let videoAsset: AVURLAsset
+        guard let url = URL(string: Self.withoutMasterFile(videoUrl)) else { return nil }
+        var options: [String: Any] = [:]
         if let userAgent = requestHeaders["User-Agent"], !userAgent.isEmpty {
-            videoAsset = AVURLAsset(url: url, options: [AVURLAssetHTTPUserAgentKey: userAgent])
-        } else {
-            videoAsset = AVURLAsset(url: url)
+            options[AVURLAssetHTTPUserAgentKey] = userAgent
         }
+        let extraHeaders = requestHeaders.filter { key, value in
+            key.caseInsensitiveCompare("User-Agent") != .orderedSame && !value.isEmpty
+        }
+        if !extraHeaders.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = extraHeaders
+        }
+        let videoAsset = options.isEmpty
+            ? AVURLAsset(url: url)
+            : AVURLAsset(url: url, options: options)
 
         let item = AVPlayerItem(asset: videoAsset)
         if let preferredForwardBufferDuration {
@@ -2112,10 +2785,497 @@ struct TrailerPlaybackSource {
     }
 }
 
+final class TrailerPlaybackDiagnostics: @unchecked Sendable {
+    static let shared = TrailerPlaybackDiagnostics()
+    static let didUpdateNotification = Notification.Name("nuvio.tv.trailer.diagnostics.updated")
+
+    struct Snapshot: Equatable, Sendable {
+        let token: UUID
+        let metaId: String
+        let metaTitle: String
+        let context: String
+        let sourceMode: TrailerSourceMode
+        let resolvedLanguage: String
+        let tmdbEnabled: Bool
+        let providerKind: TrailerProviderKind?
+        let providerDetail: String?
+        let youtubeVideoId: String?
+        var observedResolution: String?
+        var playbackError: String?
+        var updatedAt: Date
+
+        var formattedSummary: String {
+            var parts: [String] = []
+            if let providerKind {
+                parts.append(providerKind.rawValue)
+            } else {
+                parts.append("None")
+            }
+            if let providerDetail, !providerDetail.isEmpty {
+                parts.append(providerDetail)
+            }
+            if let youtubeVideoId, !youtubeVideoId.isEmpty {
+                parts.append("yt:\(youtubeVideoId)")
+            }
+            if let observedResolution, !observedResolution.isEmpty {
+                parts.append(observedResolution)
+            } else if let playbackError, !playbackError.isEmpty {
+                parts.append("Failed: \(playbackError)")
+            }
+            parts.append("\(sourceMode.displayTitle) · \(resolvedLanguage)")
+            if !context.isEmpty {
+                parts.append(context)
+            }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    private let lock = NSLock()
+    private var latestSnapshot: Snapshot?
+
+    var currentSnapshot: Snapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestSnapshot
+    }
+
+    var settingsSummary: String {
+        currentSnapshot?.formattedSummary
+            ?? L10n.string("tvos_settings_trailer_diagnostic_none", fallback: "None recorded yet")
+    }
+
+    @discardableResult
+    func recordResolution(
+        meta: NuvioMeta,
+        context: String,
+        source: TrailerPlaybackSource?,
+        store: UserDefaults = ProfileSettings.current
+    ) -> UUID {
+        recordResolution(
+            meta: meta,
+            context: context,
+            sourceMode: TrailerSettings.sourceMode(in: store),
+            resolvedLanguage: TrailerSettings.resolvedLanguage(in: store),
+            tmdbEnabled: TrailerLanguagePreference.isTmdbTrailerIntegrationActive(in: store),
+            source: source
+        )
+    }
+
+    @discardableResult
+    func recordResolution(
+        meta: NuvioMeta,
+        context: String,
+        sourceMode: TrailerSourceMode,
+        resolvedLanguage: String,
+        tmdbEnabled: Bool,
+        source: TrailerPlaybackSource?
+    ) -> UUID {
+        let token = UUID()
+        let detail = source?.providerName ?? source?.qualityLabel
+        let snapshot = Snapshot(
+            token: token,
+            metaId: meta.id,
+            metaTitle: meta.name,
+            context: context,
+            sourceMode: sourceMode,
+            resolvedLanguage: resolvedLanguage,
+            tmdbEnabled: tmdbEnabled,
+            providerKind: source?.providerKind,
+            providerDetail: detail,
+            youtubeVideoId: source?.youtubeVideoId,
+            observedResolution: nil,
+            playbackError: source == nil ? "No trailer source resolved" : nil,
+            updatedAt: Date()
+        )
+        lock.lock()
+        latestSnapshot = snapshot
+        lock.unlock()
+
+        let providerLabel = source?.providerKind?.rawValue ?? "none"
+        let detailLabel = detail ?? "none"
+        let ytLabel = source?.youtubeVideoId ?? "-"
+        PlaybackDiagnosticLogStore.shared.append(
+            source: "Trailer",
+            message: "Resolved [\(context)] id=\(meta.id) mode=\(sourceMode.rawValue) lang=\(resolvedLanguage) tmdb=\(tmdbEnabled) provider=\(providerLabel) detail=\"\(detailLabel)\" ytId=\(ytLabel)",
+            systemLogLevel: source == nil ? .warning : .notice
+        )
+
+        let event: PlaybackDiagnosticTimeline.EventName = source?.providerKind?.timelineResolvedEvent ?? .trailerResolutionFailed
+        postUpdateAndTimeline(event)
+        return token
+    }
+
+    func recordPlaybackReady(token: UUID, resolution: String?) {
+        lock.lock()
+        guard var current = latestSnapshot, current.token == token else {
+            lock.unlock()
+            return
+        }
+        let changed = resolution != nil && current.observedResolution != resolution
+        if let resolution, !resolution.isEmpty {
+            current.observedResolution = resolution
+        }
+        current.playbackError = nil
+        current.updatedAt = Date()
+        latestSnapshot = current
+        lock.unlock()
+
+        if changed {
+            let providerLabel = current.providerKind?.rawValue ?? "unknown"
+            let ytLabel = current.youtubeVideoId ?? "-"
+            PlaybackDiagnosticLogStore.shared.append(
+                source: "Trailer",
+                message: "Playback ready [\(current.context)] id=\(current.metaId) provider=\(providerLabel) ytId=\(ytLabel) resolution=\(resolution ?? "unknown")",
+                systemLogLevel: .notice
+            )
+            postUpdateAndTimeline(.trailerPlaybackStarted)
+        } else {
+            postUpdateOnly()
+        }
+    }
+
+    func recordPlaybackFailed(token: UUID, errorDescription: String) {
+        lock.lock()
+        guard var current = latestSnapshot, current.token == token else {
+            lock.unlock()
+            return
+        }
+        current.playbackError = errorDescription
+        current.updatedAt = Date()
+        latestSnapshot = current
+        lock.unlock()
+
+        let providerLabel = current.providerKind?.rawValue ?? "unknown"
+        let ytLabel = current.youtubeVideoId ?? "-"
+        PlaybackDiagnosticLogStore.shared.append(
+            source: "Trailer",
+            message: "Playback failed [\(current.context)] id=\(current.metaId) provider=\(providerLabel) ytId=\(ytLabel) error=\"\(errorDescription)\"",
+            systemLogLevel: .warning
+        )
+        postUpdateAndTimeline(.trailerPlaybackFailed)
+    }
+
+    private func postUpdateOnly() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.didUpdateNotification, object: nil)
+        }
+    }
+
+    private func postUpdateAndTimeline(_ event: PlaybackDiagnosticTimeline.EventName) {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.didUpdateNotification, object: nil)
+            PlaybackTimelineRecorder.record(event)
+        }
+    }
+}
+
+/// Observes an `AVPlayerItem`'s actual decoded video dimensions and failure state
+/// for trailer diagnostics without retaining the item strongly.
+final class TrailerAVPlayerDiagnosticObserver {
+    private let token: UUID
+    private var statusObserver: NSKeyValueObservation?
+    private var sizeObserver: NSKeyValueObservation?
+    private var failedObserver: NSObjectProtocol?
+    private var lock = os_unfair_lock_s()
+    private var didReportStarted = false
+    private var lastReportedResolution: String?
+
+    init(item: AVPlayerItem, token: UUID) {
+        self.token = token
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
+            self?.handleUpdate(for: observedItem)
+        }
+        sizeObserver = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] observedItem, _ in
+            self?.handleUpdate(for: observedItem)
+        }
+        failedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self else { return }
+            let error = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.localizedDescription
+                ?? "Failed to play to end"
+            TrailerPlaybackDiagnostics.shared.recordPlaybackFailed(token: self.token, errorDescription: error)
+        }
+    }
+
+    private func handleUpdate(for item: AVPlayerItem) {
+        if item.status == .failed {
+            let description = item.error?.localizedDescription ?? "AVPlayerItem failed"
+            TrailerPlaybackDiagnostics.shared.recordPlaybackFailed(token: token, errorDescription: description)
+            return
+        }
+        if let resolution = Self.formattedResolution(for: item) {
+            reportResolutionIfChanged(resolution)
+            return
+        }
+        if item.status == .readyToPlay {
+            var shouldReport = false
+            os_unfair_lock_lock(&lock)
+            if !didReportStarted {
+                didReportStarted = true
+                shouldReport = true
+            }
+            os_unfair_lock_unlock(&lock)
+            if shouldReport {
+                TrailerPlaybackDiagnostics.shared.recordPlaybackReady(token: token, resolution: nil)
+            }
+            let tracks = item.tracks.compactMap(\.assetTrack).filter { $0.mediaType == .video }
+            guard !tracks.isEmpty else { return }
+            Task { [weak self] in
+                guard let self else { return }
+                for track in tracks {
+                    if let (natural, transform) = try? await track.load(.naturalSize, .preferredTransform) {
+                        let transformed = natural.applying(transform)
+                        let w = Int(abs(transformed.width).rounded())
+                        let h = Int(abs(transformed.height).rounded())
+                        if w > 0, h > 0 {
+                            self.reportResolutionIfChanged("\(w)×\(h)")
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func reportResolutionIfChanged(_ resolution: String) {
+        var shouldReport = false
+        os_unfair_lock_lock(&lock)
+        if resolution != lastReportedResolution {
+            lastReportedResolution = resolution
+            didReportStarted = true
+            shouldReport = true
+        }
+        os_unfair_lock_unlock(&lock)
+        if shouldReport {
+            TrailerPlaybackDiagnostics.shared.recordPlaybackReady(token: token, resolution: resolution)
+        }
+    }
+
+    static func formattedResolution(for item: AVPlayerItem) -> String? {
+        let presentation = item.presentationSize
+        if presentation.width > 0, presentation.height > 0 {
+            return "\(Int(presentation.width.rounded()))×\(Int(presentation.height.rounded()))"
+        }
+        return nil
+    }
+
+    func invalidate() {
+        statusObserver?.invalidate()
+        statusObserver = nil
+        sizeObserver?.invalidate()
+        sizeObserver = nil
+        if let failedObserver {
+            NotificationCenter.default.removeObserver(failedObserver)
+            self.failedObserver = nil
+        }
+    }
+
+    deinit {
+        invalidate()
+    }
+}
+
 enum ContinueWatchingFeatureFlags {
     /// Next Up remains enabled in normal builds. Set this false only when
     /// isolating the cost of the Next Up metadata path.
     static let nextUpCardsEnabled = true
+}
+
+/// The one unwatched episode that may be revealed by the episode spoiler
+/// setting. Selection follows the full guide order and the furthest watched
+/// episode, so out-of-order watch history never reveals several later cards.
+enum EpisodeSpoilerPolicy {
+    /// An episode's title, or nil when Hide Unwatched Titles is on and the episode is still
+    /// protected. `isProtected` is only checked with the setting on.
+    static func revealedTitle(
+        of episode: NuvioVideo,
+        hidesUnwatchedTitles: Bool,
+        isProtected: @autoclosure () -> Bool
+    ) -> String? {
+        if hidesUnwatchedTitles && isProtected() { return nil }
+        return episode.title
+    }
+
+    static func completedLedgerEpisodeKeysByContentID() -> [String: Set<String>] {
+        completedLedgerEpisodeKeysByContentID(from: WatchProgressLedger.records())
+    }
+
+    static func completedLedgerEpisodeKeysByContentID(
+        from records: [WatchProgressRecord]
+    ) -> [String: Set<String>] {
+        var result: [String: Set<String>] = [:]
+        for record in records {
+            guard record.isSeries,
+                  record.isEpisode,
+                  WatchProgressLedger.isComplete(record),
+                  let season = record.season, season > 0,
+                  let episode = record.episode, episode > 0 else {
+                continue
+            }
+            let contentID = record.contentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !contentID.isEmpty else { continue }
+            result[contentID, default: []].insert("\(season):\(episode)")
+        }
+        return result
+    }
+
+    static func completedLedgerEpisodeKeys(
+        for meta: NuvioMeta,
+        from records: [WatchProgressRecord]
+    ) -> Set<String> {
+        let contentIDs = exactProgressContentIDs(for: meta)
+        return records.reduce(into: Set<String>()) { result, record in
+            guard contentIDs.contains(record.contentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+                  record.isSeries,
+                  record.isEpisode,
+                  WatchProgressLedger.isComplete(record),
+                  let season = record.season, season > 0,
+                  let episode = record.episode, episode > 0 else {
+                return
+            }
+            result.insert("\(season):\(episode)")
+        }
+    }
+
+    /// Watch evidence for spoiler decisions uses stable IDs and completed
+    /// playback records. The catalog title/year fallback is intentionally
+    /// excluded because two different series can share a title.
+    static func watchedEpisodeKeys(
+        for meta: NuvioMeta,
+        in episodes: [NuvioVideo]?,
+        snapshot: WatchedSnapshot? = nil,
+        completedLedgerKeysByContentID: [String: Set<String>]? = nil,
+        includeAniList: Bool = true
+    ) -> Set<String> {
+        guard let episodes, !episodes.isEmpty else { return [] }
+        let snapshot = snapshot ?? WatchedStore.currentSnapshot()
+        var result = snapshot.watchedEpisodeKeys(meta: meta)
+        for episode in episodes where snapshot.episodeWatchCount(
+            meta: meta,
+            season: episode.season,
+            episode: episode.episode
+        ) > 0 {
+            result.insert(episodeKey(for: episode))
+        }
+        if includeAniList {
+            result.formUnion(AniListAccount.watchedEpisodeKeys(meta: meta))
+        }
+        result.formUnion(PlexWatched.watchedEpisodeKeys(meta: meta))
+
+        let ledgerKeys = completedLedgerKeysByContentID ?? completedLedgerEpisodeKeysByContentID()
+        return trustedWatchedEpisodeKeys(
+            for: meta,
+            exactEpisodeKeys: result,
+            completedLedgerKeysByContentID: ledgerKeys
+        )
+    }
+
+    static func trustedWatchedEpisodeKeys(
+        for meta: NuvioMeta,
+        exactEpisodeKeys: Set<String>,
+        completedLedgerKeysByContentID: [String: Set<String>]
+    ) -> Set<String> {
+        var result = exactEpisodeKeys
+        for contentID in exactProgressContentIDs(for: meta) {
+            result.formUnion(completedLedgerKeysByContentID[contentID] ?? [])
+        }
+        return result
+    }
+
+    static func revealableNextEpisodeKey(
+        in episodes: [NuvioVideo]?,
+        watchedEpisodeKeys: Set<String>,
+        guideIsOrdered: Bool = false
+    ) -> String? {
+        guard let episodes, !watchedEpisodeKeys.isEmpty else { return nil }
+
+        // Specials (season 0 or invalid numbering) are not part of the regular
+        // next-up sequence and must remain protected without explicit evidence.
+        let regularEpisodes = episodes.enumerated()
+            .filter { $0.element.season > 0 && $0.element.episode > 0 }
+        let ordered: [NuvioVideo]
+        if guideIsOrdered {
+            ordered = regularEpisodes.map(\.element)
+        } else {
+            ordered = regularEpisodes
+            .sorted { lhs, rhs in
+                if lhs.element.season != rhs.element.season {
+                    return lhs.element.season < rhs.element.season
+                }
+                if lhs.element.episode != rhs.element.episode {
+                    return lhs.element.episode < rhs.element.episode
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        }
+        guard ordered.count > 1 else { return nil }
+
+        guard let furthestWatchedIndex = ordered.indices.last(where: {
+            watchedEpisodeKeys.contains(episodeKey(for: ordered[$0]))
+        }) else {
+            return nil
+        }
+
+        let nextIndex = furthestWatchedIndex + 1
+        guard ordered.indices.contains(nextIndex) else { return nil }
+        let predecessor = ordered[furthestWatchedIndex]
+        let nextEpisode = ordered[nextIndex]
+        let predecessorKey = episodeKey(for: predecessor)
+        let nextEpisodeKey = episodeKey(for: ordered[nextIndex])
+        guard watchedEpisodeKeys.contains(predecessorKey),
+              predecessorKey != nextEpisodeKey,
+              !watchedEpisodeKeys.contains(nextEpisodeKey),
+              isConsecutiveGuideSuccessor(nextEpisode, after: predecessor, in: ordered) else {
+            return nil
+        }
+        return nextEpisodeKey
+    }
+
+    static func isRevealableNextEpisode(
+        _ episode: NuvioVideo,
+        in episodes: [NuvioVideo]?,
+        watchedEpisodeKeys: Set<String>
+    ) -> Bool {
+        revealableNextEpisodeKey(in: episodes, watchedEpisodeKeys: watchedEpisodeKeys)
+            == episodeKey(for: episode)
+    }
+
+    static func episodeKey(for episode: NuvioVideo) -> String {
+        "\(episode.season):\(episode.episode)"
+    }
+
+    private static func exactProgressContentIDs(for meta: NuvioMeta) -> Set<String> {
+        var result = Set<String>()
+        for rawValue in [meta.id, meta.imdbId].compactMap({ $0 }) {
+            let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty { result.insert(normalized) }
+        }
+        if let tmdbID = meta.tmdbId {
+            result.insert(String(tmdbID))
+            result.insert("tmdb:\(tmdbID)")
+        }
+        return result
+    }
+
+    private static func isConsecutiveGuideSuccessor(
+        _ next: NuvioVideo,
+        after previous: NuvioVideo,
+        in ordered: [NuvioVideo]
+    ) -> Bool {
+        if next.season == previous.season {
+            return next.episode == previous.episode + 1
+        }
+        guard next.season == previous.season + 1, next.episode == 1 else { return false }
+        let previousSeasonEpisodes = ordered.filter { $0.season == previous.season }
+        guard previousSeasonEpisodes.last?.id == previous.id else { return false }
+        return previousSeasonEpisodes.enumerated().allSatisfy { index, episode in
+            episode.episode == index + 1
+        }
+    }
 }
 
 struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
@@ -2168,7 +3328,7 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
     /// stored enrichment override so an air-date correction is reflected without
     /// waiting for a progress record to be rebuilt.
     private var effectiveEpisodeReleaseDate: String? { episodeVideo?.released ?? released }
-    var hasAired: Bool { EpisodeReleasePolicy.hasAired(effectiveEpisodeReleaseDate) }
+    var hasAired: Bool { EpisodeReleasePolicy.hasAired(effectiveEpisodeReleaseDate, in: meta.videos) }
     var isAiringToday: Bool { EpisodeReleasePolicy.isAiringToday(effectiveEpisodeReleaseDate) }
     var airDateText: String? { EpisodeReleasePolicy.airDateText(for: effectiveEpisodeReleaseDate) }
     var upNextBadgeText: String {
@@ -2372,7 +3532,7 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
     /// "S1 E3" label for the episode in progress; nil when unknown.
     var episodeLabel: String? {
         guard let numbers = resolvedNumbers else { return nil }
-        return "S\(numbers.season) E\(numbers.episode)"
+        return AniListMetaBuilder.episodeCode(id: meta.id, season: numbers.season, episode: numbers.episode)
     }
 
     /// The full episode entry from the stored series meta, carrying the
@@ -2699,16 +3859,22 @@ enum ContinueWatchingStore {
     /// Point the store at a profile. Call on launch and on every profile switch
     /// so reads/writes land in that profile's bucket.
     static func setActiveProfile(_ profileId: String?) {
-        guard activeProfileId != profileId else { return }
-        activeProfileId = profileId
-        // The key check in `items()` already separates profiles; this also covers
-        // re-selecting the same profile after the file changed underneath us (a
-        // sync pull, or the legacy migration below).
-        invalidateCache()
+        let changed = cacheLock.withLock { () -> Bool in
+            guard activeProfileId != profileId else { return false }
+            activeProfileId = profileId
+            cachedItems = nil
+            cachedKey = nil
+            cachedData = nil
+            writeGeneration &+= 1
+            return true
+        }
+        guard changed else { return }
         // The raw ledger is profile-scoped too; it must move first so anything
         // reading progress during this switch sees the new profile's rows.
         WatchProgressLedger.setActiveProfile(profileId)
         ContinueWatchingDismissStore.setActiveProfile(profileId)
+        // Plex cards Home merged belong to the previous profile.
+        PlexContinueWatchingMerge.reset()
         migrateLegacyHistoryIfNeeded()
         // Carry a pre-ledger install's history across, so upgrading users keep
         // their row and it becomes syncable.
@@ -2738,13 +3904,18 @@ enum ContinueWatchingStore {
     }
 
     static func items() -> [ContinueWatchingItem] {
-        let key = storageKey
-        if let items = cacheLock.withLock({ cachedKey == key ? cachedItems : nil }) {
-            return items
+        let (key, profileId, generation, cached) = cacheLock.withLock { () -> (String, String?, UInt64, [ContinueWatchingItem]?) in
+            let key = storageKey
+            let items = cachedKey == key ? cachedItems : nil
+            return (key, activeProfileId, writeGeneration, items)
+        }
+        if let cached {
+            return cached
         }
 
         guard let data = data(for: key) else {
             cacheLock.withLock {
+                guard activeProfileId == profileId, writeGeneration == generation else { return }
                 cachedItems = []
                 cachedKey = key
                 cachedData = nil
@@ -2759,7 +3930,9 @@ enum ContinueWatchingStore {
             // corruption instead of turning it into an unexplained missing file.
             // Deliberately uncached: a sync pull may rewrite this file moments
             // later, and caching the empty result would hide the recovery.
-            persistenceDiagnostic = "decode failed: \(diagnosticText(for: error))"
+            cacheLock.withLock {
+                persistenceDiagnostic = "decode failed: \(diagnosticText(for: error))"
+            }
             return []
         }
 
@@ -2770,6 +3943,7 @@ enum ContinueWatchingStore {
                 return $0.recencySortDate > $1.recencySortDate
             }
         cacheLock.withLock {
+            guard activeProfileId == profileId, writeGeneration == generation else { return }
             cachedItems = kept
             cachedKey = key
             cachedData = data
@@ -2814,17 +3988,35 @@ enum ContinueWatchingStore {
         guard let data = data(for: storageKey) else {
             return "stored file missing (rebuilds from ledger on next Home load)"
         }
+        return rowDiagnostic(decoding: data, persistence: persistenceDiagnostic)
+    }
+
+    /// `rowDiagnostic()` with the decoding (every entry, with its title's episodes) away from
+    /// the main thread: Settings showing it read it in its body, and it took 30-170 ms on each
+    /// redraw as Settings opened. (The file is read where the rest of the store runs.)
+    @MainActor
+    static func rowDiagnosticInBackground() async -> String {
+        guard let data = data(for: storageKey) else {
+            return "stored file missing (rebuilds from ledger on next Home load)"
+        }
+        let persistence = persistenceDiagnostic
+        return await Task.detached(priority: .utility) {
+            ContinueWatchingStore.rowDiagnostic(decoding: data, persistence: persistence)
+        }.value
+    }
+
+    private static func rowDiagnostic(decoding data: Data, persistence: String) -> String {
         let decoded: [ContinueWatchingItem]
         do {
             decoded = try makeDecoder().decode([ContinueWatchingItem].self, from: data)
         } catch {
-            return "stored file unreadable: \(diagnosticText(for: error))"
+            return "stored file unreadable: \(diagnosticText(for: error)); \(persistence)"
         }
         let kept = decoded.filter { shouldKeep(position: $0.position, duration: $0.duration) }
         let upNext = kept.filter(\.isUpNextEntry).count
         let unaired = kept.filter { $0.isUpNextEntry && !$0.hasAired }.count
         return "cap \(maxItems); stored \(decoded.count), passing filter \(kept.count), "
-            + "of those up-next \(upNext) (unaired \(unaired)); \(persistenceDiagnostic)"
+            + "of those up-next \(upNext) (unaired \(unaired)); \(persistence)"
     }
 
     /// Exact per-episode resume lookup. A series request never falls back to
@@ -3332,6 +4524,7 @@ enum ContinueWatchingStore {
             if $0.recencySortDate == $1.recencySortDate { return $0.meta.id < $1.meta.id }
             return $0.recencySortDate > $1.recencySortDate
         }.prefix(maxItems))
+        guard ordered != current else { return }
         let newIds = Set(ordered.map(\.meta.id))
         let dropped = current.filter { !newIds.contains($0.meta.id) }
         if !dropped.isEmpty {
@@ -3399,7 +4592,12 @@ enum ContinueWatchingStore {
     private static func persistEpisodeResumePoints(_ points: [EpisodeResumePoint]) {
         guard let data = try? makeEncoder().encode(points) else { return }
         if LargePayloadStore.write(data, key: episodeResumeStorageKey, directory: episodeResumeDirectoryName) {
-            UserDefaults.standard.removeObject(forKey: episodeResumeStorageKey)
+            // Only when a legacy copy is really there. Removing a key that does not exist still
+            // posts `UserDefaults.didChangeNotification`, and this runs on every progress save:
+            // each one woke every settings observer in the app for nothing.
+            if UserDefaults.standard.object(forKey: episodeResumeStorageKey) != nil {
+                UserDefaults.standard.removeObject(forKey: episodeResumeStorageKey)
+            }
         }
     }
 
@@ -3587,17 +4785,36 @@ enum ContinueWatchingStore {
         }
     }
 
-    /// Mirrors the active profile's Continue Watching list into the App Group so
-    /// the Top Shelf extension can render the Apple TV home rows: in-progress
-    /// titles, and aired next-episode suggestions as their own Up Next row.
-    /// No-op when the shared container isn't available.
+    /// Mirrors Nuvio Sync's local Continue Watching list into the App Group.
+    /// Remote-provider snapshots are written by Home after their fetch completes.
     static func writeTopShelfFeed() {
         guard TopShelfFeedStore.isAvailable else { return }
         topShelfSnapshotLock.lock()
         defer { topShelfSnapshotLock.unlock() }
+        guard TraktSettingsStore.watchProgressSource == .nuvioSync else { return }
+        writeTopShelfFeedLocked(from: items())
+    }
+
+    /// Mirrors the visible provider snapshot after Home finishes fetching it.
+    static func writeTopShelfFeed(from selectedItems: [ContinueWatchingItem]) {
+        guard TopShelfFeedStore.isAvailable else { return }
+        topShelfSnapshotLock.lock()
+        defer { topShelfSnapshotLock.unlock() }
+        writeTopShelfFeedLocked(from: selectedItems)
+    }
+
+    private static func writeTopShelfFeedLocked(from selectedItems: [ContinueWatchingItem]) {
+        // Plex's titles in progress join the shelf as they join Home's row,
+        // and take the place Home's sort gives them.
+        var selectedItems = selectedItems
+        let withPlex = PlexContinueWatchingMerge.mergedWithLatest(into: selectedItems)
+        if !withPlex.elementsEqual(selectedItems, by: { $0.isContentEqual(to: $1) }) {
+            let preference = ProfileSettings.current.string(forKey: SettingsKey.continueWatchingSort) ?? "Default"
+            selectedItems = ContinueWatchingSortPolicy.sorted(withPlex, preference: preference)
+        }
         // Each entry keeps its place on Home's row, so the shelf can show both
         // sections as one row in that order.
-        let allItems = Array(items().enumerated())
+        let allItems = Array(selectedItems.enumerated())
         let inProgress = allItems.filter { !$0.element.isUpNextEntry }.prefix(10)
         // Unaired suggestions can't be played yet, so they stay off the shelf.
         let upNextCandidates = allItems
@@ -3620,7 +4837,7 @@ enum ContinueWatchingStore {
         let fraction = item.duration > 0 ? min(max(item.position / item.duration, 0), 1) : nil
         var subtitleParts: [String] = []
         if let season = item.season, let episode = item.episode {
-            subtitleParts.append("S\(season) · E\(episode)")
+            subtitleParts.append(AniListMetaBuilder.episodeCode(id: item.meta.id, season: season, episode: episode, separator: " · "))
         } else if let year = item.meta.year {
             subtitleParts.append(String(year))
         }
@@ -3851,9 +5068,14 @@ enum ContinueWatchingStore {
 
     /// Drops the derived file the way tvOS does when it reclaims Caches, leaving
     /// the ledger untouched. Exists so the recovery path is actually covered.
+    ///
+    /// The cache is invalidated before the file is removed. A save still
+    /// writing in the background then sees a stale generation after its write
+    /// and deletes its own file. In the other order, a save could write the file
+    /// back after it was removed and still pass that check.
     static func simulateStorageEvictionForTesting() {
-        removeStorage(for: storageKey)
         invalidateCache()
+        removeStorage(for: storageKey)
         NotificationCenter.default.post(name: changedNotification, object: nil)
     }
 
@@ -4155,7 +5377,8 @@ enum ContinueWatchingDismissStore {
             setResumedContentIDsLocked(resumedIDs, for: markerKey)
         }
         cacheLock.unlock()
-        guard remaining != current || remainingPending != currentPending || markerInserted else { return }
+        let dismissalsChanged = remaining != current || remainingPending != currentPending
+        guard dismissalsChanged else { return }
         print("[ContinueWatchingDismissStore] clear: cleared dismissals for \(contentId) (from \(current.count) -> \(remaining.count) keys)")
         postChangedNotification()
     }
@@ -4394,7 +5617,8 @@ enum LibraryStore {
     @discardableResult
     private static func writeData(_ data: Data, forKey key: String) -> Bool {
         let written = LargePayloadStore.write(data, key: key, directory: storageDirectoryName)
-        if written {
+        // Removing a key that is not there still posts `UserDefaults.didChangeNotification`.
+        if written, UserDefaults.standard.object(forKey: key) != nil {
             UserDefaults.standard.removeObject(forKey: key)
         }
         return written
@@ -4404,6 +5628,12 @@ enum LibraryStore {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         return readEnvelopeLocked(forProfileId: activeProfileId).items
+    }
+
+    static func items(forProfileId profileId: String?) -> [LibraryStoreItem] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return readEnvelopeLocked(forProfileId: profileId).items
     }
 
     static func contains(metaId: String, type: String) -> Bool {
@@ -4739,11 +5969,12 @@ struct NuvioCollection: Decodable, Identifiable, Equatable {
     /// Tabs vs Rows when browsing a folder inside this collection.
     var viewMode: CollectionFolderViewMode
     var showAllTab: Bool
+    var showFocusedHero: Bool
     var folders: [NuvioCollectionFolder]
 
     enum CodingKeys: String, CodingKey {
-        case id, title, templateID, pinToTop, folders, viewMode, showAllTab
-        case pin_to_top, view_mode, show_all_tab
+        case id, title, templateID, pinToTop, folders, viewMode, showAllTab, showFocusedHero
+        case pin_to_top, view_mode, show_all_tab, show_focused_hero
     }
 
     init(from decoder: Decoder) throws {
@@ -4759,6 +5990,9 @@ struct NuvioCollection: Decodable, Identifiable, Equatable {
         viewMode = CollectionFolderViewMode.fromStored(modeRaw)
         showAllTab = try c.decodeIfPresent(Bool.self, forKey: .showAllTab)
             ?? c.decodeIfPresent(Bool.self, forKey: .show_all_tab)
+            ?? true
+        showFocusedHero = try c.decodeIfPresent(Bool.self, forKey: .showFocusedHero)
+            ?? c.decodeIfPresent(Bool.self, forKey: .show_focused_hero)
             ?? true
         folders = try c.decodeIfPresent([NuvioCollectionFolder].self, forKey: .folders) ?? []
     }
@@ -4803,6 +6037,13 @@ enum CollectionTileShape: String, CaseIterable, Identifiable, Hashable, Codable 
             default: return fallback
             }
         }
+    }
+
+    static func fromAspectRatio(_ ratio: Double?, fallback: CollectionTileShape = .poster) -> CollectionTileShape {
+        guard let ratio, ratio.isFinite, ratio > 0 else { return fallback }
+        if ratio >= 1.2 { return .landscape }
+        if ratio >= 0.85 { return .square }
+        return .poster
     }
 }
 
@@ -4869,6 +6110,38 @@ struct NuvioCollectionFolder: Decodable, Identifiable, Equatable {
             ?? []
     }
 
+    init(
+        id: String,
+        title: String,
+        coverImageUrl: String? = nil,
+        coverEmoji: String? = nil,
+        focusGifUrl: String? = nil,
+        focusGifEnabled: Bool = true,
+        hideTitle: Bool = false,
+        heroBackdropUrl: String? = nil,
+        heroVideoUrl: String? = nil,
+        titleLogoUrl: String? = nil,
+        presentationStyle: String? = nil,
+        tileShape: CollectionTileShape = .square,
+        sources: [NuvioCollectionSource] = [],
+        catalogSources: [NuvioCollectionCatalogSource] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.coverImageUrl = coverImageUrl
+        self.coverEmoji = coverEmoji
+        self.focusGifUrl = focusGifUrl
+        self.focusGifEnabled = focusGifEnabled
+        self.hideTitle = hideTitle
+        self.heroBackdropUrl = heroBackdropUrl
+        self.heroVideoUrl = heroVideoUrl
+        self.titleLogoUrl = titleLogoUrl
+        self.presentationStyle = presentationStyle
+        self.tileShape = tileShape
+        self.sources = sources
+        self.catalogSources = catalogSources
+    }
+
     /// Provider-aware sources used by the folder browser. Modern payloads keep
     /// the heterogeneous `sources` array; legacy payloads are promoted from
     /// `catalogSources` exactly as the Compose client does.
@@ -4909,8 +6182,23 @@ struct NuvioCollectionFolder: Decodable, Identifiable, Equatable {
     }
 }
 
+fileprivate extension KeyedDecodingContainer {
+    /// An integer id that some clients save as text ("8687275"). A value that is
+    /// neither a number nor a numeric string reads as nil instead of throwing, so
+    /// one odd id cannot make a whole collection fail to load.
+    func decodeLenientInteger<T: FixedWidthInteger & Decodable>(_ type: T.Type, forKey key: Key) -> T? {
+        if let number = try? decodeIfPresent(T.self, forKey: key) { return number }
+        if let text = try? decodeIfPresent(String.self, forKey: key) {
+            return T(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+}
+
 struct NuvioCollectionSource: Decodable, Hashable {
     var provider: String
+    var jellyfinServerID: String?
+    var jellyfinItemID: String?
     var addonId: String?
     var type: String?
     var catalogId: String?
@@ -4928,16 +6216,18 @@ struct NuvioCollectionSource: Decodable, Hashable {
     var filters: NuvioTmdbCollectionFilters?
 
     enum CodingKeys: String, CodingKey {
-        case provider, addonId, type, catalogId, genre, tmdbSourceType, title
+        case provider, jellyfinServerID, jellyfinItemID, addonId, type, catalogId, genre, tmdbSourceType, title
         case tmdbId, traktListId, mdblistId, mdblistSlug, mdblistUrl
         case mediaType, sortBy, sortHow, filters
-        case addon_id, catalog_id, tmdb_source_type, tmdb_id, trakt_list_id
+        case jellyfin_server_id, jellyfin_item_id, addon_id, catalog_id, tmdb_source_type, tmdb_id, trakt_list_id
         case mdblist_id, mdblist_slug, mdblist_url
         case media_type, sort_by, sort_how
     }
 
     init(
         provider: String = "addon",
+        jellyfinServerID: String? = nil,
+        jellyfinItemID: String? = nil,
         addonId: String? = nil,
         type: String? = nil,
         catalogId: String? = nil,
@@ -4955,6 +6245,8 @@ struct NuvioCollectionSource: Decodable, Hashable {
         filters: NuvioTmdbCollectionFilters? = nil
     ) {
         self.provider = provider
+        self.jellyfinServerID = jellyfinServerID
+        self.jellyfinItemID = jellyfinItemID
         self.addonId = addonId
         self.type = type
         self.catalogId = catalogId
@@ -4975,6 +6267,10 @@ struct NuvioCollectionSource: Decodable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "addon"
+        jellyfinServerID = try c.decodeIfPresent(String.self, forKey: .jellyfinServerID)
+            ?? c.decodeIfPresent(String.self, forKey: .jellyfin_server_id)
+        jellyfinItemID = try c.decodeIfPresent(String.self, forKey: .jellyfinItemID)
+            ?? c.decodeIfPresent(String.self, forKey: .jellyfin_item_id)
         addonId = try c.decodeIfPresent(String.self, forKey: .addonId)
             ?? c.decodeIfPresent(String.self, forKey: .addon_id)
         type = try c.decodeIfPresent(String.self, forKey: .type)
@@ -4984,12 +6280,12 @@ struct NuvioCollectionSource: Decodable, Hashable {
         tmdbSourceType = try c.decodeIfPresent(String.self, forKey: .tmdbSourceType)
             ?? c.decodeIfPresent(String.self, forKey: .tmdb_source_type)
         title = try c.decodeIfPresent(String.self, forKey: .title)
-        tmdbId = try c.decodeIfPresent(Int.self, forKey: .tmdbId)
-            ?? c.decodeIfPresent(Int.self, forKey: .tmdb_id)
-        traktListId = try c.decodeIfPresent(Int64.self, forKey: .traktListId)
-            ?? c.decodeIfPresent(Int64.self, forKey: .trakt_list_id)
-        mdblistId = try c.decodeIfPresent(Int.self, forKey: .mdblistId)
-            ?? c.decodeIfPresent(Int.self, forKey: .mdblist_id)
+        tmdbId = c.decodeLenientInteger(Int.self, forKey: .tmdbId)
+            ?? c.decodeLenientInteger(Int.self, forKey: .tmdb_id)
+        traktListId = c.decodeLenientInteger(Int64.self, forKey: .traktListId)
+            ?? c.decodeLenientInteger(Int64.self, forKey: .trakt_list_id)
+        mdblistId = c.decodeLenientInteger(Int.self, forKey: .mdblistId)
+            ?? c.decodeLenientInteger(Int.self, forKey: .mdblist_id)
         mdblistSlug = try c.decodeIfPresent(String.self, forKey: .mdblistSlug)
             ?? c.decodeIfPresent(String.self, forKey: .mdblist_slug)
         mdblistUrl = try c.decodeIfPresent(String.self, forKey: .mdblistUrl)
@@ -5010,6 +6306,8 @@ struct NuvioCollectionSource: Decodable, Hashable {
 
     var routeKey: String {
         switch normalizedProvider {
+        case "jellyfin":
+            return "jellyfin_\(jellyfinServerID ?? "")_\(jellyfinItemID ?? "")"
         case "tmdb":
             return "tmdb_\(tmdbSourceType ?? "")_\(tmdbId.map(String.init) ?? "")_\(mediaType ?? "")_\(sortBy ?? "")_\(filters?.routeKey ?? "")"
         case "trakt":
@@ -5020,6 +6318,92 @@ struct NuvioCollectionSource: Decodable, Hashable {
         default:
             return "addon_\(addonId ?? "")_\(type ?? "")_\(catalogId ?? "")_\(genre ?? "")"
         }
+    }
+}
+
+enum TmdbDateNormalizer {
+    static func normalize(_ input: String?, isEndDate: Bool = false) -> String? {
+        guard let raw = input?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+
+        // Handle compound range string like "01 January 2000 to 31 December 2010"
+        let lower = raw.lowercased()
+        if lower.contains(" to ") {
+            let parts = raw.components(separatedBy: lower.contains(" to ") ? " to " : " TO ")
+            if parts.count >= 2 {
+                let target = isEndDate ? parts[1] : parts[0]
+                return normalizeSingleDate(target, isEndDate: isEndDate)
+            }
+        }
+        if raw.contains(" – ") || raw.contains(" - ") {
+            let sep = raw.contains(" – ") ? " – " : " - "
+            let parts = raw.components(separatedBy: sep)
+            if parts.count >= 2 {
+                let target = isEndDate ? parts[1] : parts[0]
+                return normalizeSingleDate(target, isEndDate: isEndDate)
+            }
+        }
+
+        return normalizeSingleDate(raw, isEndDate: isEndDate)
+    }
+
+    private static func normalizeSingleDate(_ input: String, isEndDate: Bool) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // If already ISO YYYY-MM-DD
+        let isoRegex = #"^\d{4}-\d{2}-\d{2}$"#
+        if trimmed.range(of: isoRegex, options: .regularExpression) != nil {
+            return trimmed
+        }
+
+        // If 4-digit year like "2000"
+        if let year = Int(trimmed), year >= 1880, year <= 2100 {
+            return isEndDate ? "\(year)-12-31" : "\(year)-01-01"
+        }
+
+        let formats = [
+            "d MMMM yyyy",      // 01 January 2000, 1 January 2000
+            "d MMM yyyy",       // 01 Jan 2000, 1 Jan 2000
+            "MMMM d, yyyy",     // January 1, 2000
+            "MMMM d yyyy",      // January 1 2000
+            "MMM d, yyyy",      // Jan 1, 2000
+            "MMM d yyyy",       // Jan 1 2000
+            "yyyy/MM/dd",       // 2000/01/01
+            "yyyy.MM.dd",       // 2000.01.01
+            "dd-MM-yyyy",       // 01-01-2000
+            "dd/MM/yyyy",       // 01/01/2000
+            "MM/dd/yyyy"        // 01/01/2000
+        ]
+
+        let outputFormatter = DateFormatter()
+        outputFormatter.locale = Locale(identifier: "en_US_POSIX")
+        outputFormatter.dateFormat = "yyyy-MM-dd"
+        outputFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+
+        let inputFormatter = DateFormatter()
+        inputFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+
+        // Try en_US_POSIX first (English month names like January, December)
+        inputFormatter.locale = Locale(identifier: "en_US_POSIX")
+        for format in formats {
+            inputFormatter.dateFormat = format
+            if let date = inputFormatter.date(from: trimmed) {
+                return outputFormatter.string(from: date)
+            }
+        }
+
+        // Try current user locale
+        inputFormatter.locale = Locale.current
+        for format in formats {
+            inputFormatter.dateFormat = format
+            if let date = inputFormatter.date(from: trimmed) {
+                return outputFormatter.string(from: date)
+            }
+        }
+
+        return trimmed
     }
 }
 
@@ -5091,8 +6475,8 @@ struct NuvioTmdbCollectionFilters: Codable, Hashable {
     ) {
         self.withGenres = withGenres
         self.withoutGenres = withoutGenres
-        self.releaseDateGte = releaseDateGte
-        self.releaseDateLte = releaseDateLte
+        self.releaseDateGte = TmdbDateNormalizer.normalize(releaseDateGte, isEndDate: false)
+        self.releaseDateLte = TmdbDateNormalizer.normalize(releaseDateLte, isEndDate: true)
         self.voteAverageGte = voteAverageGte
         self.voteAverageLte = voteAverageLte
         self.voteCountGte = voteCountGte
@@ -5165,8 +6549,14 @@ struct NuvioTmdbCollectionFilters: Codable, Hashable {
 
         withGenres = string(for: ["withGenres", "with_genres"])
         withoutGenres = string(for: ["withoutGenres", "without_genres"])
-        releaseDateGte = string(for: ["releaseDateGte", "release_date_gte", "primary_release_date.gte", "release_date.gte"])
-        releaseDateLte = string(for: ["releaseDateLte", "release_date_lte", "primary_release_date.lte", "release_date.lte"])
+        releaseDateGte = TmdbDateNormalizer.normalize(
+            string(for: ["releaseDateGte", "release_date_gte", "primary_release_date.gte", "release_date.gte"]),
+            isEndDate: false
+        )
+        releaseDateLte = TmdbDateNormalizer.normalize(
+            string(for: ["releaseDateLte", "release_date_lte", "primary_release_date.lte", "release_date.lte"]),
+            isEndDate: true
+        )
         voteAverageGte = double(for: ["voteAverageGte", "vote_average_gte", "vote_average.gte"])
         voteAverageLte = double(for: ["voteAverageLte", "vote_average_lte", "vote_average.lte"])
         voteCountGte = int(for: ["voteCountGte", "vote_count_gte", "vote_count.gte"])
@@ -5295,7 +6685,7 @@ struct NuvioCollectionCatalogSource: Codable, Equatable {
 /// One folder card inside a Home collection row (Android-style grouping).
 /// Selecting it opens the folder's resolved catalog sources, rather than
 /// flattening those catalogs into top-level Home rows.
-struct TVCollectionFolderItem: Identifiable, Hashable {
+struct TVCollectionFolderItem: Identifiable, Hashable, Sendable {
     let id: String
     let collectionId: String
     let folderId: String
@@ -5317,13 +6707,15 @@ struct TVCollectionFolderItem: Identifiable, Hashable {
     /// Parent collection view mode (Tabs / Rows / Follow layout).
     let viewMode: CollectionFolderViewMode
     let showAllTab: Bool
+    let showFocusedHero: Bool
 
     init(
         collectionId: String,
         folder: NuvioCollectionFolder,
         sources: [NuvioCollectionSource],
         viewMode: CollectionFolderViewMode = .tabbedGrid,
-        showAllTab: Bool = true
+        showAllTab: Bool = true,
+        showFocusedHero: Bool = true
     ) {
         self.collectionId = collectionId
         self.folderId = folder.id
@@ -5342,6 +6734,11 @@ struct TVCollectionFolderItem: Identifiable, Hashable {
         self.sources = sources
         self.viewMode = viewMode
         self.showAllTab = showAllTab
+        self.showFocusedHero = showFocusedHero
+    }
+
+    func showsFocusedHero(homeLayout: String) -> Bool {
+        viewMode.usesCatalogRows(homeLayout: homeLayout) && showFocusedHero
     }
 
     /// Focus GIF overlay URL when the toggle is on and a URL is set.
@@ -5388,6 +6785,7 @@ struct TVCollectionFolderItem: Identifiable, Hashable {
             && lhs.sources == rhs.sources
             && lhs.viewMode == rhs.viewMode
             && lhs.showAllTab == rhs.showAllTab
+            && lhs.showFocusedHero == rhs.showFocusedHero
     }
 }
 
@@ -5465,7 +6863,8 @@ enum CollectionsStore {
     @discardableResult
     private static func writeData(_ data: Data, forKey key: String) -> Bool {
         let written = LargePayloadStore.write(data, key: key, directory: storageDirectoryName)
-        if written {
+        // Removing a key that is not there still posts `UserDefaults.didChangeNotification`.
+        if written, UserDefaults.standard.object(forKey: key) != nil {
             UserDefaults.standard.removeObject(forKey: key)
         }
         return written
@@ -6600,6 +7999,30 @@ enum LargePayloadStore {
         removeAll(key: key, directory: directory, except: nil)
     }
 
+    /// Every key stored in `directory`, on either tier.
+    static func keys(directory: String) -> Set<String> {
+        var keys = Set<String>()
+        for base in [applicationSupportBase, cachesBase] {
+            guard let url = base?.appendingPathComponent(directory, isDirectory: true),
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { continue }
+            for name in names {
+                if let key = key(forFileName: name) { keys.insert(key) }
+            }
+        }
+        return keys
+    }
+
+    /// Reverses `fileName(forKey:)`.
+    private static func key(forFileName name: String) -> String? {
+        guard name.hasSuffix(".json") else { return nil }
+        var encoded = String(name.dropLast(5))
+            .replacingOccurrences(of: "_", with: "/")
+            .replacingOccurrences(of: "-", with: "+")
+        while encoded.count % 4 != 0 { encoded += "=" }
+        guard let data = Data(base64Encoded: encoded) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     static func removeDirectory(_ directory: String) {
         for base in [applicationSupportBase, cachesBase] {
             guard let url = base?.appendingPathComponent(directory, isDirectory: true) else { continue }
@@ -6705,7 +8128,8 @@ enum HomeCatalogPayloadStore {
         SettingsKey.homeCollectionDisabled,
         SettingsKey.homeCatalogCustomTitles,
         SettingsKey.homeCatalogExplicitEnabled,
-        SettingsKey.homeCatalogDeleted
+        SettingsKey.homeCatalogDeleted,
+        SettingsKey.homeCatalogAddonManifestOrder
     ]
     private struct Snapshot: Codable {
         var values: [String: Data] = [:]
@@ -8966,14 +10390,14 @@ enum WatchedStore {
     /// have only episode rows after a Trakt pull, so the aggregate episode
     /// policy must be considered alongside an explicit title marker.
     static func isWatchedForDisplay(meta: NuvioMeta) -> Bool {
-        contains(meta: meta) || (meta.isSeries && hasSeriesWatchedState(meta))
+        contains(meta: meta) || (meta.isSeries && hasSeriesWatchedState(meta)) || PlexWatched.isWatched(meta: meta)
     }
 
     /// Catalog cards can use a provider-local id while the watched marker was
     /// saved from the canonical Details response. Fall back to the normalized
     /// series title/year in that case so the portrait checkmark still appears.
     static func containsCatalogTitle(meta: NuvioMeta) -> Bool {
-        currentSnapshot().containsCatalogTitle(meta: meta)
+        currentSnapshot().containsCatalogTitle(meta: meta) || PlexWatched.isWatched(meta: meta)
     }
 
     static func containsEpisode(metaId: String, season: Int, episode: Int) -> Bool {
@@ -12175,7 +13599,18 @@ enum ProfileSettings {
     private static let traktIsolationMigrationKey = "nuvio.tv.profile.settings.traktIsolation.v1"
     private static let simklIsolationMigrationKey = "nuvio.tv.profile.settings.simklIsolation.v1"
     private static let mdbListIsolationMigrationKey = "nuvio.tv.profile.settings.mdbListIsolation.v1"
+    private static let previousTrailerSoundMigrationKey = "nuvio.tv.profile.settings.trailerSound.v1"
+    private static let trailerSoundMigrationKey = "nuvio.tv.profile.settings.trailerSound.v2"
+    private static let trailerSoundLegacyFallbackKey = "nuvio.tv.profile.settings.trailerSound.legacyFallback"
     static let settingsChangedNotification = Notification.Name("nuvio.tv.profile.settings.changed")
+    /// Posted on the main thread after the active profile changes to another one
+    /// (or to none), so state kept across profiles can be reset.
+    static let activeProfileChangedNotification = Notification.Name("nuvio.tv.profile.active.changed")
+
+    private static func postActiveProfileChanged() {
+        let post = { NotificationCenter.default.post(name: activeProfileChangedNotification, object: nil) }
+        if Thread.isMainThread { post() } else { DispatchQueue.main.async(execute: post) }
+    }
 
     /// Values identifying connected external tracking/metadata accounts on the device.
     /// They are deliberately not copied when a new profile is created: a profile
@@ -12191,9 +13626,19 @@ enum ProfileSettings {
         SettingsKey.simklAccessToken,
         SettingsKey.simklRefreshToken,
         SettingsKey.simklPlanToWatchHomeCatalogs,
+        // WeTrakr
+        SettingsKey.wetrakrAccessToken,
+        SettingsKey.wetrakrRefreshToken,
         // MDBList
         SettingsKey.mdbListApiKey,
-        SettingsKey.mdbListEnabled
+        SettingsKey.mdbListEnabled,
+        // Provider credentials stay local to the profile that entered them.
+        SettingsKey.tmdbApiKey,
+        SettingsKey.debridApiKey,
+        SettingsKey.torboxAccessToken,
+        SettingsKey.premiumizeAccessToken,
+        SettingsKey.realDebridAccessToken,
+        SettingsKey.seekrApiKey
     ]
 
     private static var profileLocalTraktKeys: Set<String> { profileLocalIntegrationKeys }
@@ -12219,19 +13664,39 @@ enum ProfileSettings {
     static var activeProfileScope: String { activeProfileID ?? "default" }
 
     /// The suite backing a given profile id, or `.standard` when there is none.
-    /// `UserDefaults(suiteName:)` returns the same shared store for a name, so
-    /// repeated calls for one profile all read and write the same values.
+    /// Each profile's suite is created once and reused, so every call for a
+    /// profile returns the same object. ContentView passes this to
+    /// `.defaultAppStorage` in its body; a new object on every body run made
+    /// SwiftUI treat the storage as changed and redraw every `@AppStorage`
+    /// view (all rows and cards) each time ContentView re-rendered.
     ///
     /// This accessor must stay read-only. On upgrade, a profile suite may still
     /// contain a legacy oversized preference blob; writing the identity marker
     /// here would reach cfprefsd before `setActiveProfile` has purged it.
     static func store(for profileId: String?) -> UserDefaults {
-        guard let id = profileId, !id.isEmpty,
-              let suite = UserDefaults(suiteName: "\(suitePrefix).\(id)") else {
-            return .standard
-        }
+        guard let id = profileId, !id.isEmpty else { return .standard }
+        storesLock.lock()
+        defer { storesLock.unlock() }
+        if let cached = stores[id] { return cached }
+        guard let suite = UserDefaults(suiteName: "\(suitePrefix).\(id)") else { return .standard }
+        stores[id] = suite
         return suite
     }
+
+    /// Resolves a cached profile suite without treating `.standard` as the
+    /// active profile. Credential services also pass explicit IDs while a
+    /// profile is being activated, before its suite marker is written.
+    static func credentialScope(for store: UserDefaults) -> String {
+        if store === UserDefaults.standard { return "default" }
+        storesLock.lock()
+        defer { storesLock.unlock() }
+        if let activeProfileID, current === store { return activeProfileID }
+        if let match = stores.first(where: { $0.value === store }) { return match.key }
+        return "default"
+    }
+
+    private static let storesLock = NSLock()
+    nonisolated(unsafe) private static var stores: [String: UserDefaults] = [:]
 
     /// Point reads/writes at a profile. Called on launch and on every switch.
     /// Seeds the profile from the pre-profile global settings the first time it
@@ -12257,14 +13722,23 @@ enum ProfileSettings {
         // Profile selection remains active when disk migration fails. In that
         // case, skip preference mutations so an oversized legacy domain is not
         // sent back through cfprefsd.
+        let changed = activeProfileID != id
         current = suite
         activeProfileID = id
+        if changed { postActiveProfileChanged() }
         guard canMutatePreferences else { return }
 
         suite.set(primary, forKey: primaryProfileKey)
         migrateTraktIsolationIfNeeded(in: suite, isPrimary: primary)
         migrateSimklIsolationIfNeeded(in: suite, profileScope: id, isPrimary: primary)
         migrateMdbListIsolationIfNeeded(in: suite, profileScope: id, isPrimary: primary)
+        ProviderCredentialStore.migrateLegacyCredentials(in: suite, profileScope: id)
+        if primary {
+            migrateOAuthMirrorsFromStandard(in: suite, profileScope: id)
+        }
+        _ = SimklAuthStore.state(in: suite, profileScope: id, tokenStorage: SimklKeychainTokenStorage())
+        _ = WeTrakrAuthStore.state(in: suite, profileScope: id, tokenStorage: WeTrakrKeychainTokenStorage())
+        migrateTrailerSoundIfNeeded(in: suite)
         AISubtitleKeyStore.migrateLegacyKey(from: suite, profileScope: id)
         if needsSeed {
             AISubtitleKeyStore.migrateLegacyKey(from: .standard, profileScope: id)
@@ -12276,8 +13750,52 @@ enum ProfileSettings {
     }
 
     static func clearActiveProfile() {
+        let changed = activeProfileID != nil
         current = .standard
         activeProfileID = nil
+        if changed { postActiveProfileChanged() }
+    }
+
+    /// The old sound preference now belongs only to card previews. Copy its
+    /// value once into the new, broader trailer sound setting when a profile
+    /// first loads. Mark even profiles without the old key so a later card
+    /// preference change is never mistaken for upgrade data.
+    static func migrateTrailerSoundIfNeeded(in store: UserDefaults) {
+        guard !store.bool(forKey: trailerSoundMigrationKey) else { return }
+        if store.object(forKey: SettingsKey.trailerSound) == nil {
+            let previousMigrationAlreadyRan = store.bool(forKey: previousTrailerSoundMigrationKey)
+            let legacyValue = store.object(forKey: SettingsKey.trailerPreviewSound) as? Bool
+            if !previousMigrationAlreadyRan, let legacyValue {
+                store.set(legacyValue, forKey: SettingsKey.trailerSound)
+            } else {
+                store.set(false, forKey: SettingsKey.trailerSound)
+            }
+            store.set(true, forKey: trailerSoundLegacyFallbackKey)
+        }
+        store.set(true, forKey: trailerSoundMigrationKey)
+    }
+
+    /// A legacy account payload may arrive after profile activation. Import it
+    /// while the new setting is absent or still holds the local migration
+    /// fallback; subsequent syncs preserve the user's independent value.
+    static func importLegacyTrailerSoundIfNeeded(_ legacyValue: Bool, in store: UserDefaults) {
+        guard store.object(forKey: SettingsKey.trailerSound) == nil
+                || store.bool(forKey: trailerSoundLegacyFallbackKey) else { return }
+        store.set(legacyValue, forKey: SettingsKey.trailerSound)
+        store.removeObject(forKey: trailerSoundLegacyFallbackKey)
+    }
+
+    /// Called when the user changes Trailer Sound or a sync imports its new
+    /// key, so a later legacy import cannot replace the explicit preference.
+    static func markTrailerSoundExplicit(in store: UserDefaults) {
+        store.removeObject(forKey: trailerSoundLegacyFallbackKey)
+    }
+
+    /// Keep the default sound value exportable after Reset Settings removes
+    /// all published keys while the one-time migration marker remains.
+    static func resetTrailerSoundPreference(in store: UserDefaults) {
+        store.set(false, forKey: SettingsKey.trailerSound)
+        markTrailerSoundExplicit(in: store)
     }
 
     /// Returns whether a captured settings store still belongs to the active
@@ -12305,6 +13823,10 @@ enum ProfileSettings {
         return store.string(forKey: profileScopeKey) == "1"
     }
 
+    static func isPrimaryCredentialScope(_ profileScope: String) -> Bool {
+        isPrimaryProfileStore(store(for: profileScope))
+    }
+
     /// Deletes the given profiles' settings suites and the pre-profile copies
     /// in `.standard`, so sign-out leaves no add-ons, API keys, or preferences
     /// behind. Points `current` back at `.standard` first so nothing keeps
@@ -12312,11 +13834,24 @@ enum ProfileSettings {
     static func eraseAll(profileIds: [String]) {
         current = .standard
         activeProfileID = nil
+        IPTVSourceStore.removeAllSources(profileIDs: profileIds)
         let simklTokenStorage = SimklKeychainTokenStorage()
+        let wetrakrTokenStorage = WeTrakrKeychainTokenStorage()
         let mdbListTokenStorage = MdbListKeychainTokenStorage()
         for id in Set(profileIds) where !id.isEmpty {
-            HomeCatalogPayloadStore.removeAll(in: store(for: id), profileID: id)
-            simklTokenStorage.setAccessToken(nil, for: id)
+            let profileDefaults = store(for: id)
+            _ = ProviderCredentialStore.removeAll(in: profileDefaults, profileScope: id)
+            HomeCatalogPayloadStore.removeAll(in: profileDefaults, profileID: id)
+            SimklAuthStore.clearAuth(
+                profileScope: id,
+                store: profileDefaults,
+                tokenStorage: simklTokenStorage
+            )
+            WeTrakrAuthStore.clearAuth(
+                profileScope: id,
+                store: profileDefaults,
+                tokenStorage: wetrakrTokenStorage
+            )
             MdbListAuthStore.clearAuth(
                 profileScope: id,
                 store: store(for: id),
@@ -12325,16 +13860,32 @@ enum ProfileSettings {
             AISubtitleKeyStore.remove(profileScope: id)
             Task { await AISubtitleTranslationCache.shared.removeAll(profileScope: id) }
             StreamBadgeSettingsStore.removeRules(for: id)
+            AniListAccount.removeLogin(for: id)
+            MALKeychain.remove(for: id)
             UserDefaults.standard.removePersistentDomain(forName: "\(suitePrefix).\(id)")
         }
         HomeCatalogPayloadStore.removeAll(in: .standard)
         AISubtitleKeyStore.remove(profileScope: "default")
+        // Keychain logins outlive the removed suites. Profile ids 1-6 and
+        // "guest" are reused by the next account, and Trakt falls back across
+        // "guest", "1" and "default", so the previous user's sessions would be
+        // restored without these.
+        TraktKeychainStorage.shared.clearAll()
+        AniListAccount.removeLogin(for: "default")
+        AniListAccount.clearStates()
+        MALKeychain.remove(for: "default")
+        Task { await MALAccount.lists.forget() }
         Task { await AISubtitleTranslationCache.shared.removeAll(profileScope: "default") }
         StreamBadgeSettingsStore.removeRules(for: "default")
         SimklAuthStore.clearAuth(
             profileScope: "default",
             store: .standard,
             tokenStorage: simklTokenStorage
+        )
+        WeTrakrAuthStore.clearAuth(
+            profileScope: "default",
+            store: .standard,
+            tokenStorage: wetrakrTokenStorage
         )
         MdbListAuthStore.clearAuth(
             profileScope: "default",
@@ -12345,20 +13896,43 @@ enum ProfileSettings {
         // Removing the suites no longer takes the sync caches with them — they
         // are files now, and would otherwise be inherited by the next account.
         SimklSyncCache.eraseAll()
+        // Interrupted Jellyfin syncs keep the server's library listing in checkpoint pages.
+        JellyfinSyncCheckpoints.eraseAll()
         LargePayloadStore.purgeLegacyOversizedPreferences(in: .standard)
+        _ = ProviderCredentialStore.removeAll(in: .standard, profileScope: "default")
+        if let primaryProfileId = Set(profileIds).first(where: { isPrimaryCredentialScope($0) }) {
+            _ = ProviderCredentialStore.removeAll(in: .standard, profileScope: primaryProfileId)
+        }
         for key in SettingsKey.all {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        // Recent searches were kept in `.standard` for every profile before they moved into
+        // each profile's suite (removed above with the suites).
+        UserDefaults.standard.removeObject(forKey: SearchHistoryStore.storageKey)
     }
 
     /// Clone the current profile's settings into a freshly created profile, then
     /// mark it seeded so the global migration never overwrites the copy.
     static func seedNewProfile(_ profileId: String, copyingFrom source: UserDefaults? = nil) {
         let destination = store(for: profileId)
-        copySettings(from: source ?? current, to: destination, includeProfileLocalIntegrationSettings: false)
+        let sourceStore = source ?? current
+        copySettings(from: sourceStore, to: destination, includeProfileLocalIntegrationSettings: false)
+        if destination.object(forKey: SettingsKey.trailerSound) == nil,
+           sourceStore.bool(forKey: previousTrailerSoundMigrationKey)
+                || sourceStore.bool(forKey: trailerSoundMigrationKey) {
+            // Older migration code could mark a profile initialized before its
+            // card preference changed, leaving Trailer Sound absent. Preserve
+            // the new setting's off default when cloning that profile.
+            destination.set(false, forKey: SettingsKey.trailerSound)
+            destination.set(true, forKey: trailerSoundLegacyFallbackKey)
+        } else if sourceStore.bool(forKey: trailerSoundLegacyFallbackKey) {
+            destination.set(true, forKey: trailerSoundLegacyFallbackKey)
+        }
         clearTraktProfileState(in: destination)
         clearSimklProfileState(in: destination, profileScope: profileId)
+        clearWeTrakrProfileState(in: destination, profileScope: profileId)
         clearMdbListProfileState(in: destination, profileScope: profileId)
+        _ = ProviderCredentialStore.removeAll(in: destination, profileScope: profileId)
         // Secrets never cross profile boundaries. Keep AI translation disabled
         // until this profile explicitly supplies its own Keychain credential.
         destination.set(false, forKey: SettingsKey.aiSubtitlesEnabled)
@@ -12391,8 +13965,6 @@ enum ProfileSettings {
                 && (includeProfileLocalIntegrationSettings || !profileLocalIntegrationKeys.contains(key)) {
             if let value = source.object(forKey: key) {
                 destination.set(value, forKey: key)
-            } else {
-                destination.removeObject(forKey: key)
             }
         }
     }
@@ -12452,6 +14024,47 @@ enum ProfileSettings {
         RemoteTrackingState.normalizeMoreLikeThisSource(in: store)
     }
 
+    private static func clearWeTrakrProfileState(in store: UserDefaults, profileScope: String) {
+        store.removeObject(forKey: SettingsKey.wetrakrClientID)
+        store.removeObject(forKey: SettingsKey.wetrakrClientSecret)
+        store.removeObject(forKey: SettingsKey.wetrakrConnected)
+        store.removeObject(forKey: SettingsKey.wetrakrAccessToken)
+        store.removeObject(forKey: SettingsKey.wetrakrRefreshToken)
+        WeTrakrAuthStore.clearAuth(
+            profileScope: profileScope,
+            store: store,
+            tokenStorage: WeTrakrKeychainTokenStorage()
+        )
+        RemoteTrackingState.normalizeWatchProgressSource(in: store)
+        RemoteTrackingState.normalizeLibrarySource(in: store)
+    }
+
+    private static func migrateOAuthMirrorsFromStandard(in profileStore: UserDefaults, profileScope: String) {
+        let keychain = SystemProviderCredentialKeychain.shared
+        let tokenMirrors: [(account: String, key: String, service: String, authMarker: String)] = [
+            ("accessToken.\(profileScope)", SettingsKey.simklAccessToken, "com.nuvio.tv.simkl.auth", "nuvio.tv.simkl.auth.hasAccessToken"),
+            ("refreshToken.\(profileScope)", SettingsKey.simklRefreshToken, "com.nuvio.tv.simkl.auth", "nuvio.tv.simkl.auth.hasAccessToken"),
+            ("accessToken.\(profileScope)", SettingsKey.wetrakrAccessToken, "com.nuvio.tv.wetrakr.auth", "nuvio.tv.wetrakr.auth.hasAccessToken"),
+            ("refreshToken.\(profileScope)", SettingsKey.wetrakrRefreshToken, "com.nuvio.tv.wetrakr.auth", "nuvio.tv.wetrakr.auth.hasAccessToken")
+        ]
+        for mirror in tokenMirrors {
+            guard profileStore.bool(forKey: mirror.authMarker),
+                  let legacy = UserDefaults.standard.string(forKey: mirror.key),
+                  !legacy.isEmpty else { continue }
+            switch keychain.read(service: mirror.service, account: mirror.account) {
+            case .value:
+                UserDefaults.standard.removeObject(forKey: mirror.key)
+            case .missing:
+                guard keychain.write(legacy, service: mirror.service, account: mirror.account),
+                      case .value(let durable) = keychain.read(service: mirror.service, account: mirror.account),
+                      durable == legacy else { continue }
+                UserDefaults.standard.removeObject(forKey: mirror.key)
+            case .failed:
+                continue
+            }
+        }
+    }
+
     private static func migrateMdbListIsolationIfNeeded(
         in store: UserDefaults,
         profileScope: String,
@@ -12465,7 +14078,12 @@ enum ProfileSettings {
     }
 
     private static func clearMdbListProfileState(in store: UserDefaults, profileScope: String) {
-        store.removeObject(forKey: SettingsKey.mdbListApiKey)
+        _ = ProviderCredentialStore.set(
+            nil,
+            forKey: SettingsKey.mdbListApiKey,
+            in: store,
+            profileScope: profileScope
+        )
         store.removeObject(forKey: SettingsKey.mdbListEnabled)
         MdbListAuthStore.clearAuth(
             profileScope: profileScope,
@@ -12582,6 +14200,16 @@ struct CatalogBrowseUiState {
     var isLoadingMore: Bool = false
 }
 
+/// TMDB movie collection franchise (e.g. Marvel Cinematic Universe / Star Wars / Harry Potter).
+struct TmdbMovieCollection: Identifiable, Equatable {
+    let id: Int
+    let name: String
+    let overview: String?
+    let posterURL: String?
+    let backdropURL: String?
+    let items: [RelatedTitle]
+}
+
 /// UI state for details screen
 struct DetailsUiState {
     var isLoading: Bool = true
@@ -12598,6 +14226,11 @@ struct DetailsUiState {
     var isWatched: Bool = false
     /// Related titles under the cast row (TMDB, Trakt, or Simkl recommendations).
     var moreLikeThis: [RelatedTitle] = []
+    /// Counts the pictures found for an anime title's Related row after it was drawn (MyAnimeList
+    /// names its relations without pictures): a change draws the row again with them.
+    var relatedPicturesRevision: Int = 0
+    /// Movie collection franchise (TMDB movie series).
+    var collection: TmdbMovieCollection? = nil
     /// Production companies + networks from TMDB.
     var companies: [MetaCompany] = []
     /// TMDB creator/director and cast people, including profile photos.
@@ -12608,6 +14241,11 @@ struct DetailsUiState {
     var mdbListUserRating: Int? = nil
     /// Top liked Trakt comments (max 5).
     var comments: [TraktCommentReview] = []
+    /// An anime's reviews from AniList and MAL (`AnimeReviews`), shown with the comments.
+    var aniListReviews: [TraktCommentReview] = []
+    var malReviews: [TraktCommentReview] = []
+    /// IMDb parental guide advisories (violence, profanity, nudity, etc.), loaded when enabled in Details Page settings.
+    var parentalGuide: [PlayerContentWarning] = []
     var isLoadingEnrichment: Bool = false
 }
 

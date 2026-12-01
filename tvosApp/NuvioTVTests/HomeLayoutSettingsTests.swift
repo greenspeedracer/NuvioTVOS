@@ -1,5 +1,6 @@
 import XCTest
 import SwiftUI
+import Combine
 @testable import NuvioTV
 
 final class HomeLayoutSettingsTests: XCTestCase {
@@ -266,6 +267,17 @@ final class HomeLayoutSettingsTests: XCTestCase {
         XCTAssertEqual(
             TVHomeRestoreLeftNeighbor.predecessor(of: "card-8", in: keys, layout: .grid(columns: 7)),
             "card-7"
+        )
+    }
+
+    func testHorizontalGridRestoreUsesFixedRowCount() {
+        let keys = (0...8).map { "card-\($0)" }
+        XCTAssertNil(
+            TVHomeRestoreLeftNeighbor.predecessor(of: "card-2", in: keys, layout: .horizontalGrid(rows: 3))
+        )
+        XCTAssertEqual(
+            TVHomeRestoreLeftNeighbor.predecessor(of: "card-3", in: keys, layout: .horizontalGrid(rows: 3)),
+            "card-0"
         )
     }
 
@@ -1023,6 +1035,64 @@ final class HomeLayoutSettingsTests: XCTestCase {
         XCTAssertTrue(CinemetaCatalogRepository.isCinemetaEnabled(in: testDefaults))
     }
 
+    func testCinemetaMetadataEnabledBehavior() {
+        let testDefaults = UserDefaults(suiteName: "CinemetaMetadataEnabledBehaviorTests")!
+        testDefaults.removePersistentDomain(forName: "CinemetaMetadataEnabledBehaviorTests")
+
+        // 1. Fresh install / no preferences configured: Cinemeta metadata defaults to true
+        XCTAssertTrue(CinemetaCatalogRepository.isCinemetaMetadataEnabled(in: testDefaults))
+
+        // 2. Explicitly disabled via SettingsKey.cinemetaDisabled
+        CinemetaCatalogRepository.setCinemetaDisabled(true, in: testDefaults)
+        XCTAssertFalse(CinemetaCatalogRepository.isCinemetaMetadataEnabled(in: testDefaults))
+        CinemetaCatalogRepository.setCinemetaDisabled(false, in: testDefaults)
+        XCTAssertTrue(CinemetaCatalogRepository.isCinemetaMetadataEnabled(in: testDefaults))
+
+        // 3. User has configured/synced addons (e.g., Torrentio), but Cinemeta is NOT in preferences:
+        let otherAddon = StreamAddonPreference(url: "https://torrentio.strem.fun/manifest.json", enabled: true)
+        let otherAddonData = try! JSONEncoder().encode([otherAddon])
+        testDefaults.set(String(data: otherAddonData, encoding: .utf8)!, forKey: SettingsKey.streamAddonManifestStates)
+        // Home catalogs Cinemeta is false, BUT metadata resolution remains TRUE
+        XCTAssertFalse(CinemetaCatalogRepository.isCinemetaEnabled(in: testDefaults))
+        XCTAssertTrue(CinemetaCatalogRepository.isCinemetaMetadataEnabled(in: testDefaults))
+
+        // 4. Cinemeta is explicitly in preferences with enabled = false
+        let cinemetaDisabledPref = StreamAddonPreference(url: "https://v3-cinemeta.strem.io/manifest.json", enabled: false)
+        let disabledData = try! JSONEncoder().encode([otherAddon, cinemetaDisabledPref])
+        testDefaults.set(String(data: disabledData, encoding: .utf8)!, forKey: SettingsKey.streamAddonManifestStates)
+        XCTAssertFalse(CinemetaCatalogRepository.isCinemetaMetadataEnabled(in: testDefaults))
+
+        // 5. Cinemeta is explicitly in preferences with enabled = true
+        let cinemetaEnabledPref = StreamAddonPreference(url: "https://v3-cinemeta.strem.io/manifest.json", enabled: true)
+        let enabledData = try! JSONEncoder().encode([otherAddon, cinemetaEnabledPref])
+        testDefaults.set(String(data: enabledData, encoding: .utf8)!, forKey: SettingsKey.streamAddonManifestStates)
+        XCTAssertTrue(CinemetaCatalogRepository.isCinemetaMetadataEnabled(in: testDefaults))
+    }
+
+    func testMoreLikeThisPreCachingAndMetadataLookup() {
+        let relatedMovie = RelatedTitle(
+            id: "tt0110912",
+            type: "movie",
+            name: "Pulp Fiction",
+            posterURL: "https://example.com/pulp.jpg",
+            year: "1994",
+            rating: 8.9,
+            overview: "A burger-loving hit man..."
+        )
+        let asMeta = relatedMovie.asMeta
+        XCTAssertEqual(asMeta.id, "tt0110912")
+        XCTAssertEqual(asMeta.name, "Pulp Fiction")
+        XCTAssertEqual(asMeta.imdbId, "tt0110912")
+
+        let repo = CinemetaCatalogRepository()
+        CinemetaCatalogRepository.cacheCatalogMetadata(asMeta)
+
+        let cached = repo.cachedMetadata(for: "tt0110912")
+        XCTAssertNotNil(cached)
+        XCTAssertEqual(cached?.name, "Pulp Fiction")
+        XCTAssertEqual(cached?.releaseInfo, "1994")
+    }
+
     func testTVHomeCatalogOrderSectionKeyMatching() {
         let cinemetaSection = TVHomeSection(
             id: "movie_top",
@@ -1605,11 +1675,11 @@ final class HomeLayoutSettingsTests: XCTestCase {
         // while horizontal strip scrolling uses 0.86 with momentum preservation.
         XCTAssertEqual(
             TVHomeLayout.verticalScrollAnimation,
-            Animation.interactiveSpring(response: 0.28, dampingFraction: 1.0, blendDuration: 0.20)
+            Animation.interactiveSpring(response: 0.34, dampingFraction: 0.96, blendDuration: 0.24)
         )
         XCTAssertEqual(
             TVHomeLayout.fastVerticalScrollAnimation,
-            Animation.interactiveSpring(response: 0.18, dampingFraction: 1.0, blendDuration: 0.12)
+            Animation.interactiveSpring(response: 0.28, dampingFraction: 0.96, blendDuration: 0.22)
         )
         XCTAssertEqual(
             TVHomeLayout.scrollAnimation,
@@ -2343,10 +2413,14 @@ final class HomeLayoutSettingsTests: XCTestCase {
 
     func testTVHomeGridLayoutRowsAndPreviewItemCount() {
         XCTAssertEqual(TVHomeGridLayout.columns, 7)
+        XCTAssertEqual(TVHomeGridLayout.defaultItemsPerRow, 7)
         XCTAssertEqual(TVHomeGridLayout.defaultRows, 3)
         XCTAssertEqual(TVHomeGridLayout.rows, 3)
         XCTAssertEqual(TVHomeGridLayout.minRows, 1)
         XCTAssertEqual(TVHomeGridLayout.maxRows, 10)
+        XCTAssertEqual(TVHomeGridLayout.minItemsPerRow, 4)
+        XCTAssertEqual(TVHomeGridLayout.maxItemsPerRow, 20)
+        XCTAssertEqual(TVHomeGridLayout.seeAllItemsPerRow, 21)
 
         // Default 3 rows: 7 * 3 - 1 = 20 preview items + 1 See All card = 21 total items
         XCTAssertEqual(TVHomeGridLayout.previewItemCount, 20)
@@ -2371,6 +2445,39 @@ final class HomeLayoutSettingsTests: XCTestCase {
         XCTAssertEqual(TVHomeGridLayout.previewItemCount(rows: 0), 6)
         XCTAssertEqual(TVHomeGridLayout.previewItemCount(rows: -5), 6)
         XCTAssertEqual(TVHomeGridLayout.previewItemCount(rows: 15), 69)
+
+        XCTAssertEqual(TVHomeGridLayout.previewItemCount(rows: 1, itemsPerRow: 12), 11)
+        XCTAssertEqual(TVHomeGridLayout.previewItemCount(rows: 3, itemsPerRow: 12), 35)
+        XCTAssertEqual(TVHomeGridLayout.previewItemCount(rows: 1, itemsPerRow: 1), 3)
+        XCTAssertEqual(TVHomeGridLayout.previewItemCount(rows: 1, itemsPerRow: 30), 19)
+        XCTAssertEqual(TVHomeGridLayout.gridColumns(itemsPerRow: 12).count, 12)
+        XCTAssertEqual(TVHomeGridLayout.previewItemCount(rows: 1, itemsPerRow: TVHomeGridLayout.seeAllItemsPerRow), Int.max)
+        XCTAssertEqual(TVHomeGridLayout.horizontalGridRows(rowCount: 2).count, 2)
+    }
+
+    func testCardSizeScalingAndGridColumnsFitting() {
+        XCTAssertEqual(AppCardStyle.defaultCardSizeRaw, "Standard")
+        XCTAssertEqual(AppCardStyle.cardSizeScale(for: nil), 1.00)
+        XCTAssertEqual(AppCardStyle.cardSizeScale(for: "Compact"), 0.85)
+        XCTAssertEqual(AppCardStyle.cardSizeScale(for: "Large"), 1.18)
+
+        XCTAssertEqual(AppCardStyle.scaled(210, by: 1.00), 210)
+        XCTAssertEqual(AppCardStyle.scaled(210, by: 0.85), 179)
+        XCTAssertEqual(AppCardStyle.scaled(210, by: 1.18), 248)
+
+        XCTAssertEqual(AppCardStyle.columnsFitting(standardCount: 5, baseWidth: 210, gap: 28, scale: 1.00), 5)
+        XCTAssertEqual(AppCardStyle.columnsFitting(standardCount: 5, baseWidth: 210, gap: 28, scale: 1.18), 4)
+        XCTAssertEqual(AppCardStyle.columnsFitting(standardCount: 5, baseWidth: 210, gap: 28, scale: 0.85), 5)
+
+        let compactStrip = TVCollectionFolderCardLayout.stripHeight(layoutMode: "Modern", scale: 0.85, showsLabels: false)
+        let standardStrip = TVCollectionFolderCardLayout.stripHeight(layoutMode: "Modern", scale: 1.00, showsLabels: false)
+        let largeStrip = TVCollectionFolderCardLayout.stripHeight(layoutMode: "Modern", scale: 1.18, showsLabels: false)
+        XCTAssertLessThan(compactStrip, standardStrip)
+        XCTAssertGreaterThan(largeStrip, standardStrip)
+        XCTAssertEqual(
+            TVHomeGridLayout.gridContentWidth(itemsPerRow: 7, scale: 1.18),
+            7 * 248 + 6 * TVHomeGridLayout.itemSpacing
+        )
     }
 
     func testGridRowsSettingKeyAndDefaults() {
@@ -2388,6 +2495,24 @@ final class HomeLayoutSettingsTests: XCTestCase {
 
         defaults.set(5, forKey: SettingsKey.gridRows)
         XCTAssertEqual(defaults.integer(forKey: SettingsKey.gridRows), 5)
+    }
+
+    func testGridItemsPerRowSettingKeyAndDefaults() {
+        XCTAssertEqual(SettingsKey.gridItemsPerRow, "nuvio.tv.settings.layout.gridItemsPerRow")
+        XCTAssertTrue(SettingsKey.all.contains(SettingsKey.gridItemsPerRow))
+
+        let defaults = UserDefaults(suiteName: "GridItemsPerRowSettingsTestsDefaults")!
+        defaults.removePersistentDomain(forName: "GridItemsPerRowSettingsTestsDefaults")
+
+        let defaultItemsPerRow = defaults.object(forKey: SettingsKey.gridItemsPerRow) as? Int
+            ?? TVHomeGridLayout.defaultItemsPerRow
+        XCTAssertEqual(defaultItemsPerRow, 7)
+
+        defaults.set(12, forKey: SettingsKey.gridItemsPerRow)
+        XCTAssertEqual(defaults.integer(forKey: SettingsKey.gridItemsPerRow), 12)
+
+        defaults.set(TVHomeGridLayout.seeAllItemsPerRow, forKey: SettingsKey.gridItemsPerRow)
+        XCTAssertTrue(TVHomeGridLayout.showsAllItems(itemsPerRow: defaults.integer(forKey: SettingsKey.gridItemsPerRow)))
     }
 
     // MARK: - Details Sections Order and Toggles (Issue #104)
@@ -2514,6 +2639,25 @@ final class HomeLayoutSettingsTests: XCTestCase {
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.detailsSectionDisabled))
     }
 
+    func testDetailsParentalGuideSettingDefaultsOffAndPersists() {
+        XCTAssertEqual(SettingsKey.detailsShowParentalGuide, "nuvio.tv.settings.layout.detailsShowParentalGuide")
+        XCTAssertTrue(SettingsKey.all.contains(SettingsKey.detailsShowParentalGuide))
+
+        let suiteName = "DetailsParentalGuideSettingTest_\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+
+        XCTAssertFalse(DetailsParentalGuideSettings.isEnabled(in: defaults))
+
+        defaults.set(true, forKey: SettingsKey.detailsShowParentalGuide)
+        XCTAssertTrue(DetailsParentalGuideSettings.isEnabled(in: defaults))
+
+        defaults.set(false, forKey: SettingsKey.detailsShowParentalGuide)
+        XCTAssertFalse(DetailsParentalGuideSettings.isEnabled(in: defaults))
+
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+
     func testFocusedPosterExpandingToBackdropPrefersBackgroundOverLandscapePoster() {
         let meta = NuvioMeta(
             id: "tt0903747",
@@ -2598,6 +2742,833 @@ final class HomeLayoutSettingsTests: XCTestCase {
         // The screen's hero backdrop still uses the clean background fanart.
         let heroBackdrop = TVHomeView.preferredBackdropURL(for: meta)
         XCTAssertEqual(heroBackdrop, "https://example.com/clean-backdrop.jpg")
+    }
+
+    func testCalendarTodayBackdropDefersPortraitPosterFlashUntilEnrichmentFinishes() {
+        let unenrichedTodayMeta = NuvioMeta(
+            id: "tt1234567",
+            name: "Airing Today Show",
+            posterUrl: "https://example.com/portrait-poster.jpg",
+            backgroundUrl: nil,
+            type: "series"
+        )
+        let fallbackHero = NuvioMeta(
+            id: "tt9999999",
+            name: "Fallback Hero",
+            posterUrl: "https://example.com/hero-poster.jpg",
+            backgroundUrl: "https://example.com/hero-backdrop.jpg",
+            type: "series"
+        )
+
+        // While enrichment is in flight for a Today card with only a portrait poster,
+        // hold the current backdrop (nil) instead of flashing a zoomed portrait poster.
+        XCTAssertTrue(
+            TVHomeView.shouldDeferPosterBackdropFallback(
+                for: unenrichedTodayMeta,
+                in: TVHomeSection.calendarTodayId
+            )
+        )
+        XCTAssertFalse(
+            TVHomeView.shouldDeferPosterBackdropFallback(
+                for: unenrichedTodayMeta,
+                in: TVHomeSection.upcomingId
+            )
+        )
+        XCTAssertNil(
+            TVHomeView.resolvedHomeBackdropURL(
+                focusedMeta: unenrichedTodayMeta,
+                fallbackHero: fallbackHero,
+                deferringPosterFallbackForMetaID: unenrichedTodayMeta.id
+            )
+        )
+
+        // Once the Today card already carries a dedicated backdrop (from CalendarEntry,
+        // Continue Watching, or completed enrichment), show it immediately.
+        let enrichedTodayMeta = NuvioMeta(
+            id: "tt1234567",
+            name: "Airing Today Show",
+            posterUrl: "https://example.com/portrait-poster.jpg",
+            backgroundUrl: "https://example.com/show-backdrop.jpg",
+            type: "series"
+        )
+        XCTAssertFalse(
+            TVHomeView.shouldDeferPosterBackdropFallback(
+                for: enrichedTodayMeta,
+                in: TVHomeSection.calendarTodayId
+            )
+        )
+        XCTAssertEqual(
+            TVHomeView.resolvedHomeBackdropURL(
+                focusedMeta: enrichedTodayMeta,
+                fallbackHero: fallbackHero,
+                deferringPosterFallbackForMetaID: enrichedTodayMeta.id
+            ),
+            "https://example.com/show-backdrop.jpg"
+        )
+
+        // If enrichment finishes without finding any backdrop, fall back to the poster
+        // just like Continue Watching / Upcoming.
+        XCTAssertEqual(
+            TVHomeView.resolvedHomeBackdropURL(
+                focusedMeta: unenrichedTodayMeta,
+                fallbackHero: fallbackHero,
+                deferringPosterFallbackForMetaID: nil
+            ),
+            "https://example.com/portrait-poster.jpg"
+        )
+    }
+
+    func testTVTabOrderHasHomeFirstAndProfileNotSelectableTab() {
+        let cases = TVTab.allCases
+        XCTAssertEqual(cases.first, .home, "Home must be the first tab")
+        XCTAssertFalse(cases.contains(.profile), "Profile must not be a selectable tab in TVTab.allCases")
+    }
+
+    func testStartupGraceRemainingNanosecondsAndDuration() {
+        XCTAssertEqual(TVHomePrefetchPlanner.startupGraceDuration, 1.5, accuracy: 0.0001)
+        XCTAssertEqual(
+            TVHomePrefetchPlanner.remainingStartupGraceNanoseconds(until: 100.0, now: 98.5),
+            1_500_000_000
+        )
+        XCTAssertEqual(
+            TVHomePrefetchPlanner.remainingStartupGraceNanoseconds(until: 100.0, now: 99.25),
+            750_000_000
+        )
+        XCTAssertEqual(
+            TVHomePrefetchPlanner.remainingStartupGraceNanoseconds(until: 100.0, now: 100.0),
+            0
+        )
+        XCTAssertEqual(
+            TVHomePrefetchPlanner.remainingStartupGraceNanoseconds(until: 0.0, now: 50.0),
+            0
+        )
+    }
+
+    func testShouldWarmRemoteMetadataSkipsSyntheticAndAnimeIDs() {
+        XCTAssertFalse(TVHomePrefetchPlanner.shouldWarmRemoteMetadata(
+            for: NuvioMeta(id: "jellyfin-srv-123", name: "Local Movie", type: "movie")
+        ))
+        XCTAssertFalse(TVHomePrefetchPlanner.shouldWarmRemoteMetadata(
+            for: NuvioMeta(id: "plex-srv-456", name: "Plex Show", type: "series")
+        ))
+        XCTAssertFalse(TVHomePrefetchPlanner.shouldWarmRemoteMetadata(
+            for: NuvioMeta(id: "anilist:151807", name: "Solo Leveling", type: "series")
+        ))
+        XCTAssertTrue(TVHomePrefetchPlanner.shouldWarmRemoteMetadata(
+            for: NuvioMeta(id: "tt0903747", name: "Breaking Bad", type: "series")
+        ))
+        XCTAssertTrue(TVHomePrefetchPlanner.shouldWarmRemoteMetadata(
+            for: NuvioMeta(id: "tmdb:1396", name: "Breaking Bad", type: "series")
+        ))
+    }
+
+    func testAdjacentItemsReturnsNextThenPreviousInBounds() {
+        let metas = (0..<5).map { idx in
+            NuvioMeta(id: "m\(idx)", name: "Movie \(idx)", type: "movie")
+        }
+        XCTAssertEqual(TVHomePrefetchPlanner.adjacentItems(in: metas, around: 2).map(\.id), ["m3", "m1"])
+        XCTAssertEqual(TVHomePrefetchPlanner.adjacentItems(in: metas, around: 0).map(\.id), ["m1"])
+        XCTAssertEqual(TVHomePrefetchPlanner.adjacentItems(in: metas, around: 4).map(\.id), ["m3"])
+        XCTAssertEqual(TVHomePrefetchPlanner.adjacentItems(in: [metas[0]], around: 0), [])
+    }
+
+    func testRowRatingsPrefetchMetasIncludesFocusedRowAndNextItemRowSkippingPlaceholders() {
+        func makeMetas(_ prefix: String, count: Int) -> [NuvioMeta] {
+            (0..<count).map { NuvioMeta(id: "\(prefix)\($0)", name: "\(prefix) \($0)", type: "movie") }
+        }
+        let row0Items = makeMetas("r0-", count: 16)
+        let overlapMeta = row0Items[2]
+        let row1Placeholder = TVHomeSection(
+            id: "skeleton",
+            title: "Loading",
+            items: [NuvioMeta(id: "ph-1", name: "Loading", type: "movie")],
+            isLoadingPlaceholder: true
+        )
+        let row2Empty = TVHomeSection(id: "empty", title: "Empty", items: [])
+        let row3Items = [overlapMeta] + makeMetas("r3-", count: 10)
+        let row4Items = makeMetas("r4-", count: 4)
+        let sections = [
+            TVHomeSection(id: "row0", title: "Row 0", items: row0Items),
+            row1Placeholder,
+            row2Empty,
+            TVHomeSection(id: "row3", title: "Row 3", items: row3Items),
+            TVHomeSection(id: "row4", title: "Row 4", items: row4Items)
+        ]
+
+        let batch = TVHomePrefetchPlanner.rowRatingsPrefetchMetas(
+            sections: sections,
+            focusedSectionID: "row0",
+            focusedMetaID: "r0-2"
+        )
+        // Focused slice: r0-2..<r0-14 (12 items) + leading r0-0, r0-1 (2 items)
+        // Next real item row is row3 (skipping skeleton & empty): first 8 unique items (overlap r0-2 deduped)
+        let expectedIDs = (2..<14).map { "r0-\($0)" }
+            + ["r0-0", "r0-1"]
+            + (0..<7).map { "r3-\($0)" }
+        XCTAssertEqual(batch.map(\.id), expectedIDs)
+        XCTAssertFalse(batch.contains { $0.id.hasPrefix("ph-") })
+        XCTAssertFalse(batch.contains { $0.id.hasPrefix("r4-") })
+    }
+
+    func testPosterLookaheadRequestsBuildsHorizontalVerticalAndPixelSizes() {
+        func posterMeta(_ id: String) -> NuvioMeta {
+            NuvioMeta(
+                id: id,
+                name: id,
+                posterUrl: "https://example.com/\(id)/poster.jpg",
+                backgroundUrl: "https://example.com/\(id)/backdrop.jpg",
+                type: "movie"
+            )
+        }
+        let row0 = TVHomeSection(id: "row0", title: "Row 0", items: (0..<12).map { posterMeta("a\($0)") })
+        let skeleton = TVHomeSection(
+            id: "sk",
+            title: "Skeleton",
+            items: [posterMeta("s0")],
+            isLoadingPlaceholder: true
+        )
+        let row1 = TVHomeSection(
+            id: "row1",
+            title: "Row 1 Landscape",
+            items: (0..<8).map { posterMeta("b\($0)") },
+            posterShape: "landscape"
+        )
+        let row2 = TVHomeSection(id: "row2", title: "Row 2", items: (0..<6).map { posterMeta("c\($0)") })
+        let row3 = TVHomeSection(id: "row3", title: "Row 3", items: (0..<4).map { posterMeta("d\($0)") })
+        let sections = [row0, skeleton, row1, row2, row3]
+        let tileShapes: [String: CollectionTileShape] = [
+            "row0": .poster,
+            "row1": .landscape,
+            "row2": .poster,
+            "row3": .poster
+        ]
+
+        let requests = TVHomePrefetchPlanner.posterLookaheadRequests(
+            sections: sections,
+            focusedSectionID: "row0",
+            focusedMetaID: "a3",
+            tileShapesBySectionID: tileShapes,
+            homeLayout: "Modern",
+            displayScale: 2.0
+        )
+
+        // Horizontal: 5 ahead (a4..a8) + 2 behind (a1..a2) = 7 portrait @ 630px
+        // Vertical 1 (row1): 4 landscape @ 1120px (b0..b3) using backdrop.jpg
+        // Vertical 2 (row2): 3 portrait @ 630px (c0..c2) using poster.jpg
+        let expectedURLs = (4...8).map { "https://example.com/a\($0)/poster.jpg" }
+            + (1...2).map { "https://example.com/a\($0)/poster.jpg" }
+            + (0..<4).map { "https://example.com/b\($0)/backdrop.jpg" }
+            + (0..<3).map { "https://example.com/c\($0)/poster.jpg" }
+        XCTAssertEqual(requests.map(\.url.absoluteString), expectedURLs)
+        XCTAssertEqual(Array(requests.prefix(7)).map(\.maxPixelSize), Array(repeating: 630, count: 7))
+        XCTAssertEqual(Array(requests[7..<11]).map(\.maxPixelSize), Array(repeating: 1120, count: 4))
+        XCTAssertEqual(Array(requests.suffix(3)).map(\.maxPixelSize), Array(repeating: 630, count: 3))
+    }
+
+    func testComposeMainHomePublicationAndAdaptiveBatchingOffMainActor() async throws {
+        let savedLocal = HomeCatalogPayloadStore.data(forKey: SettingsKey.homeCatalogOrder)
+        let savedSynced = HomeCatalogPayloadStore.data(forKey: SettingsKey.homeCatalogSyncedOrder)
+        HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogOrder)
+        HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogSyncedOrder)
+        defer {
+            if let savedLocal {
+                _ = HomeCatalogPayloadStore.write(savedLocal, forKey: SettingsKey.homeCatalogOrder)
+            } else {
+                HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogOrder)
+            }
+            if let savedSynced {
+                _ = HomeCatalogPayloadStore.write(savedSynced, forKey: SettingsKey.homeCatalogSyncedOrder)
+            } else {
+                HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogSyncedOrder)
+            }
+        }
+
+        XCTAssertEqual(
+            TVHomeStore.adaptiveBatchDelayNanoseconds(catalogSectionCount: 4, pendingDeferredReadyCount: 2),
+            120_000_000
+        )
+        XCTAssertEqual(
+            TVHomeStore.adaptiveBatchDelayNanoseconds(catalogSectionCount: 6, pendingDeferredReadyCount: 2),
+            180_000_000
+        )
+
+        let pinned = TVHomeSection(
+            id: "\(TVHomeSection.collectionIdPrefix)pinned",
+            title: "Pinned",
+            items: [try title("pin-1")],
+            isPinnedCollection: true
+        )
+        let descriptor = TVHomeSection(id: "addon-deferred", title: "Deferred", items: [])
+        let ready = TVHomeSection(id: "addon-deferred", title: "Deferred", items: [try title("def-1")])
+        let catalog = TVHomeSection(id: "catalog-1", title: "Popular", items: [try title("cat-1")])
+
+        let first = await Task.detached {
+            TVHomeStore.composeMainHomePublication(
+                catalogSections: [catalog],
+                collectionSections: [pinned],
+                aiInput: nil,
+                deferredAddonRowOrder: ["addon-deferred"],
+                deferredAddonRowsByID: ["addon-deferred": descriptor],
+                deferredReadyRowsByID: ["addon-deferred": ready],
+                mainLoadingPlaceholders: [TVHomeSection(id: "catalog-1", title: "Popular", items: [], isLoadingPlaceholder: true)],
+                currentSections: [],
+                needsSnapshotRows: true
+            )
+        }.value
+
+        XCTAssertFalse(first.isEmptyResult)
+        XCTAssertFalse(first.unchanged)
+        XCTAssertEqual(first.visibleSections.map(\.id), ["\(TVHomeSection.collectionIdPrefix)pinned", "catalog-1", "addon-deferred"])
+        XCTAssertEqual(first.hero?.id, "pin-1")
+        XCTAssertEqual(first.snapshotRows?.count, 3)
+
+        let second = await Task.detached {
+            TVHomeStore.composeMainHomePublication(
+                catalogSections: [catalog],
+                collectionSections: [pinned],
+                aiInput: nil,
+                deferredAddonRowOrder: ["addon-deferred"],
+                deferredAddonRowsByID: ["addon-deferred": descriptor],
+                deferredReadyRowsByID: ["addon-deferred": ready],
+                mainLoadingPlaceholders: [],
+                currentSections: first.visibleSections,
+                needsSnapshotRows: true
+            )
+        }.value
+
+        XCTAssertTrue(second.unchanged)
+        XCTAssertNil(second.snapshotRows)
+    }
+
+    func testOffMainJellyfinAndPlexMetaBuildersAndPlexMergeWorkOffMainActor() async throws {
+        let jfURL = URL(string: "http://127.0.0.1:8096")!
+        let plexURL = URL(string: "http://127.0.0.1:32400")!
+        let jfTitle = JellyfinIndexedTitle(
+            contentId: "jellyfin-s1-show1",
+            serverID: "s1",
+            libraryID: "lib1",
+            libraryName: "Shows",
+            itemId: "show1",
+            type: "series",
+            name: "Test Show",
+            overview: "Overview",
+            year: 2024,
+            genres: ["Drama"],
+            communityRating: 8.2,
+            officialRating: "TV-MA",
+            premiereDate: "2024-01-01",
+            runTimeTicks: 3_600_000_000,
+            imdbId: "tt1234567",
+            tmdbId: 42,
+            primaryImageTag: "ptag",
+            backdropImageTag: "btag",
+            cast: nil,
+            directors: nil,
+            items: [
+                JellyfinIndexedItem(itemId: "ep2", container: "mkv", size: 100, season: 1, episode: 2, episodeName: nil),
+                JellyfinIndexedItem(itemId: "ep1", container: "mkv", size: 100, season: 1, episode: 1, episodeName: "Pilot")
+            ]
+        )
+        let plexTitle = PlexIndexedTitle(
+            contentId: "plex-p1-101",
+            serverID: "p1",
+            libraryID: "libP",
+            libraryName: "Movies",
+            ratingKey: "101",
+            type: "movie",
+            name: "Plex Movie",
+            overview: "Desc",
+            year: 2023,
+            genres: ["Sci-Fi"],
+            rating: 7.9,
+            contentRating: "PG-13",
+            premiereDate: "2023-05-05",
+            durationMs: 7_200_000,
+            imdbId: "tt7654321",
+            tmdbId: 99,
+            thumb: "/library/metadata/101/thumb",
+            art: "/library/metadata/101/art",
+            cast: nil,
+            directors: nil,
+            items: [
+                PlexIndexedItem(ratingKey: "101", partKey: "/library/parts/1/1/file.mkv", container: "mkv", size: 200, durationMs: 7_200_000)
+            ]
+        )
+        let inProgress = PlexLibraryIndex.InProgress(
+            title: plexTitle,
+            item: plexTitle.items[0],
+            state: PlexWatchState(viewOffsetMs: 1_200_000, viewCount: 0, lastViewedAt: 1_700_000_000)
+        )
+        let mergeInput = PlexContinueWatchingMerge.MergeInput(
+            inProgress: [inProgress],
+            serverAccessByID: ["p1": PlexServerAccess(baseURL: plexURL, token: "ptoken")],
+            episodeTitleTemplate: "Episode %d",
+            locale: Locale(identifier: "en_US_POSIX")
+        )
+
+        let result = await Task.detached { () -> (jf: NuvioMeta?, plex: NuvioMeta?, merged: [ContinueWatchingItem]) in
+            let jfMeta = JellyfinLibraryIndex.meta(
+                for: jfTitle,
+                requestedContentId: jfTitle.contentId,
+                serverAccessByID: ["s1": JellyfinServerAccess(baseURL: jfURL, accessToken: "jtoken")],
+                episodeTitleTemplate: "Episode %d",
+                locale: Locale(identifier: "en_US_POSIX")
+            )
+            let plexMeta = PlexLibraryIndex.meta(
+                for: plexTitle,
+                serverAccessByID: ["p1": PlexServerAccess(baseURL: plexURL, token: "ptoken")],
+                episodeTitleTemplate: "Episode %d",
+                locale: Locale(identifier: "en_US_POSIX")
+            )
+            let prepared = PlexContinueWatchingMerge.prepareMerge(
+                into: [],
+                input: mergeInput,
+                displayable: { _ in true }
+            )
+            return (jfMeta, plexMeta, prepared.merged)
+        }.value
+
+        XCTAssertEqual(result.jf?.videos?.map(\.episode), [1, 2])
+        XCTAssertEqual(result.jf?.videos?.last?.title, "Episode 2")
+        XCTAssertTrue(result.jf?.posterUrl?.contains("ptag") == true)
+        XCTAssertEqual(result.plex?.runtime, "2h 0m")
+        XCTAssertEqual(result.merged.map(\.meta.id), ["plex-p1-101"])
+    }
+
+    func testFollowAddonCatalogOrderAppliesManifestOrderAndRestoresSavedCustomOrder() {
+        let store = ProfileSettings.current
+        let savedFollow = store.object(forKey: SettingsKey.followAddonCatalogOrder)
+        let savedStates = store.object(forKey: SettingsKey.streamAddonManifestStates)
+        let savedSingle = store.object(forKey: SettingsKey.streamAddonManifestURL)
+        let savedMulti = store.object(forKey: SettingsKey.streamAddonManifestURLs)
+        let savedLocalOrder = HomeCatalogPayloadStore.data(forKey: SettingsKey.homeCatalogOrder)
+        let savedSyncedOrder = HomeCatalogPayloadStore.data(forKey: SettingsKey.homeCatalogSyncedOrder)
+        let savedManifestOrder = HomeCatalogPayloadStore.data(forKey: SettingsKey.homeCatalogAddonManifestOrder)
+        defer {
+            if let savedFollow { store.set(savedFollow, forKey: SettingsKey.followAddonCatalogOrder) }
+            else { store.removeObject(forKey: SettingsKey.followAddonCatalogOrder) }
+            if let savedStates { store.set(savedStates, forKey: SettingsKey.streamAddonManifestStates) }
+            else { store.removeObject(forKey: SettingsKey.streamAddonManifestStates) }
+            if let savedSingle { store.set(savedSingle, forKey: SettingsKey.streamAddonManifestURL) }
+            else { store.removeObject(forKey: SettingsKey.streamAddonManifestURL) }
+            if let savedMulti { store.set(savedMulti, forKey: SettingsKey.streamAddonManifestURLs) }
+            else { store.removeObject(forKey: SettingsKey.streamAddonManifestURLs) }
+            if let savedLocalOrder { _ = HomeCatalogPayloadStore.write(savedLocalOrder, forKey: SettingsKey.homeCatalogOrder) }
+            else { HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogOrder) }
+            if let savedSyncedOrder { _ = HomeCatalogPayloadStore.write(savedSyncedOrder, forKey: SettingsKey.homeCatalogSyncedOrder) }
+            else { HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogSyncedOrder) }
+            if let savedManifestOrder { _ = HomeCatalogPayloadStore.write(savedManifestOrder, forKey: SettingsKey.homeCatalogAddonManifestOrder) }
+            else { HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogAddonManifestOrder) }
+        }
+
+        let aioURL = URL(string: "https://aio.example.com/manifest.json")!
+        let secondURL = URL(string: "https://second.example.com/manifest.json")!
+        CinemetaCatalogRepository.setConfiguredStreamAddonPreferences([
+            StreamAddonPreference(url: aioURL.absoluteString, enabled: true, name: "AIOMetadata"),
+            StreamAddonPreference(url: secondURL.absoluteString, enabled: true, name: "SecondAddon")
+        ], in: store)
+        TVHomeCatalogOrder.recordManifestCatalogOrders([
+            (manifestURL: aioURL, catalogKeys: ["aio_movie_first", "aio_series_second"]),
+            (manifestURL: secondURL, catalogKeys: ["second_movie_alpha", "second_series_beta"])
+        ], in: store)
+
+        let pinned = TVHomeSection(id: "collection_pinned", title: "Pinned", items: [], isPinnedCollection: true)
+        let unpinned = TVHomeSection(id: "collection_unpinned", title: "Unpinned", items: [], isPinnedCollection: false)
+        let aio1 = TVHomeSection(id: "addon_aio_movie_first", title: "AIO First", items: [], contentType: "movie", catalogId: "first", addonId: "aio", manifestURL: aioURL.absoluteString)
+        let aio2 = TVHomeSection(id: "addon_aio_series_second", title: "AIO Second", items: [], contentType: "series", catalogId: "second", addonId: "aio", manifestURL: aioURL.absoluteString)
+        let sec1 = TVHomeSection(id: "addon_second_movie_alpha", title: "Second Alpha", items: [], contentType: "movie", catalogId: "alpha", addonId: "second", manifestURL: secondURL.absoluteString)
+        let sec2 = TVHomeSection(id: "addon_second_series_beta", title: "Second Beta", items: [], contentType: "series", catalogId: "beta", addonId: "second", manifestURL: secondURL.absoluteString)
+
+        let customKeys = [
+            "collection_pinned",
+            "second_series_beta",
+            "aio_series_second",
+            "collection_unpinned",
+            "second_movie_alpha",
+            "aio_movie_first"
+        ]
+        TVHomeCatalogOrder.save(customKeys)
+        TVHomeCatalogOrder.setFollowAddonOrderEnabled(false, in: store)
+
+        let inputSections = [sec2, aio2, unpinned, sec1, pinned, aio1]
+        XCTAssertEqual(
+            TVHomeCatalogOrder.applyKeepingPinnedCollectionsFirst(to: inputSections).map(\.id),
+            [
+                "collection_pinned",
+                "addon_second_series_beta",
+                "addon_aio_series_second",
+                "collection_unpinned",
+                "addon_second_movie_alpha",
+                "addon_aio_movie_first"
+            ]
+        )
+
+        let repo = CinemetaCatalogRepository()
+        let customSignature = repo.homeCatalogInputSignature
+
+        // Turn Addon Order ON: manifest order applies while custom order stays saved.
+        TVHomeCatalogOrder.setFollowAddonOrderEnabled(true, in: store)
+        XCTAssertNotEqual(repo.homeCatalogInputSignature, customSignature)
+        XCTAssertEqual(TVHomeCatalogOrder.savedOrder(), customKeys)
+        XCTAssertEqual(
+            TVHomeCatalogOrder.applyKeepingPinnedCollectionsFirst(to: inputSections).map(\.id),
+            [
+                "collection_pinned",
+                "addon_aio_movie_first",
+                "addon_aio_series_second",
+                "addon_second_movie_alpha",
+                "addon_second_series_beta",
+                "collection_unpinned"
+            ]
+        )
+
+        let snapshotRows = inputSections.map {
+            TVHomeCatalogOrder.SnapshotRow(
+                id: $0.id,
+                title: $0.title,
+                addonName: $0.addonName,
+                addonId: $0.addonId,
+                contentType: $0.contentType,
+                catalogId: $0.catalogId,
+                manifestURL: $0.manifestURL,
+                settingsKey: $0.catalogSettingsKey
+            )
+        }
+        XCTAssertEqual(
+            TVHomeCatalogOrder.applyAddonOrder(toSnapshotRows: snapshotRows, pinnedCollectionIDs: ["pinned"], in: store).map(\.id),
+            [
+                "collection_pinned",
+                "addon_aio_movie_first",
+                "addon_aio_series_second",
+                "addon_second_movie_alpha",
+                "addon_second_series_beta",
+                "collection_unpinned"
+            ]
+        )
+
+        // An unpinned collection placed between two add-ons stays at the add-on boundary.
+        let boundaryKeys = [
+            "collection_pinned",
+            "aio_series_second",
+            "aio_movie_first",
+            "collection_unpinned",
+            "second_series_beta",
+            "second_movie_alpha"
+        ]
+        TVHomeCatalogOrder.save(boundaryKeys)
+        XCTAssertEqual(
+            TVHomeCatalogOrder.applyKeepingPinnedCollectionsFirst(to: inputSections).map(\.id),
+            [
+                "collection_pinned",
+                "addon_aio_movie_first",
+                "addon_aio_series_second",
+                "collection_unpinned",
+                "addon_second_movie_alpha",
+                "addon_second_series_beta"
+            ]
+        )
+
+        // Restore original customKeys and reorder add-ons in Settings → Add-ons.
+        TVHomeCatalogOrder.save(customKeys)
+        CinemetaCatalogRepository.setConfiguredStreamAddonPreferences([
+            StreamAddonPreference(url: secondURL.absoluteString, enabled: true, name: "SecondAddon"),
+            StreamAddonPreference(url: aioURL.absoluteString, enabled: true, name: "AIOMetadata")
+        ], in: store)
+        XCTAssertEqual(
+            TVHomeCatalogOrder.applyKeepingPinnedCollectionsFirst(to: inputSections).map(\.id),
+            [
+                "collection_pinned",
+                "addon_second_movie_alpha",
+                "addon_second_series_beta",
+                "addon_aio_movie_first",
+                "addon_aio_series_second",
+                "collection_unpinned"
+            ]
+        )
+
+        // Turning Addon Order OFF restores the saved Custom Order.
+        TVHomeCatalogOrder.setFollowAddonOrderEnabled(false, in: store)
+        XCTAssertEqual(TVHomeCatalogOrder.savedOrder(), customKeys)
+        XCTAssertEqual(
+            TVHomeCatalogOrder.applyKeepingPinnedCollectionsFirst(to: inputSections).map(\.id),
+            [
+                "collection_pinned",
+                "addon_second_series_beta",
+                "addon_aio_series_second",
+                "collection_unpinned",
+                "addon_second_movie_alpha",
+                "addon_aio_movie_first"
+            ]
+        )
+    }
+
+    func testSyncItemsPreservesCustomOrderWhileFollowAddonOrderIsEnabled() {
+        let store = ProfileSettings.current
+        let savedFollow = store.object(forKey: SettingsKey.followAddonCatalogOrder)
+        let savedLocalOrder = HomeCatalogPayloadStore.data(forKey: SettingsKey.homeCatalogOrder)
+        let savedSnapshot = TVHomeCatalogOrder.snapshotRows(in: store)
+        defer {
+            if let savedFollow { store.set(savedFollow, forKey: SettingsKey.followAddonCatalogOrder) }
+            else { store.removeObject(forKey: SettingsKey.followAddonCatalogOrder) }
+            if let savedLocalOrder { _ = HomeCatalogPayloadStore.write(savedLocalOrder, forKey: SettingsKey.homeCatalogOrder) }
+            else { HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogOrder) }
+            TVHomeCatalogOrder.writeSnapshotRows(savedSnapshot, in: store)
+            TVHomeCatalogOrder.waitForSnapshotPersistenceForTesting()
+        }
+
+        let rowA = TVHomeCatalogOrder.SnapshotRow(
+            id: "addon_aio_movie_first",
+            title: "First",
+            addonName: "AIO",
+            addonId: "aio",
+            contentType: "movie",
+            catalogId: "first",
+            settingsKey: "aio_movie_first"
+        )
+        let rowB = TVHomeCatalogOrder.SnapshotRow(
+            id: "addon_aio_movie_second",
+            title: "Second",
+            addonName: "AIO",
+            addonId: "aio",
+            contentType: "movie",
+            catalogId: "second",
+            settingsKey: "aio_movie_second"
+        )
+        TVHomeCatalogOrder.save(["aio_movie_second", "aio_movie_first"])
+        TVHomeCatalogOrder.writeSnapshotRows([rowA, rowB], in: store)
+        TVHomeCatalogOrder.waitForSnapshotPersistenceForTesting()
+        TVHomeCatalogOrder.setFollowAddonOrderEnabled(true, in: store)
+
+        let syncedCatalogIDs = TVHomeCatalogOrder.syncItems()
+            .filter { ($0["is_collection"] as? Bool) == false }
+            .compactMap { $0["catalog_id"] as? String }
+        XCTAssertEqual(syncedCatalogIDs, ["second", "first"])
+    }
+}
+
+private final class ParentalGuideDetailsRepository: MockCatalogRepository {
+    override func getMetadata(id: String, type: String) async throws -> NuvioMeta {
+        NuvioMeta(
+            id: id,
+            name: id,
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: ContentWarningsRepository.normalizedIMDbID(id),
+            tmdbId: nil,
+            type: type
+        )
+    }
+
+    override func getStreams(id: String, type: String) async throws -> [NuvioStream] {
+        []
+    }
+}
+
+@MainActor
+final class DetailsParentalGuideTests: XCTestCase {
+    private var cancellables = Set<AnyCancellable>()
+
+    override func tearDown() {
+        cancellables.removeAll()
+        ProfileSettings.clearActiveProfile()
+        super.tearDown()
+    }
+
+    func testContentWarningsDecodeDominantSeverityAndSortOrder() throws {
+        let json = """
+        {
+          "parentsGuide": [
+            {
+              "category": "SEXUAL_CONTENT",
+              "severityBreakdowns": [
+                { "severityLevel": "none", "voteCount": 14 },
+                { "severityLevel": "mild", "voteCount": 9 }
+              ]
+            },
+            {
+              "category": "PROFANITY",
+              "severityBreakdowns": [
+                { "severityLevel": "none", "voteCount": 2 },
+                { "severityLevel": "mild", "voteCount": 5 },
+                { "severityLevel": "moderate", "voteCount": 11 }
+              ]
+            },
+            {
+              "category": "VIOLENCE",
+              "severityBreakdowns": [
+                { "severityLevel": "none", "voteCount": 1 },
+                { "severityLevel": "moderate", "voteCount": 8 },
+                { "severityLevel": "severe", "voteCount": 19 }
+              ]
+            },
+            {
+              "category": "ALCOHOL_DRUGS",
+              "severityBreakdowns": [
+                { "severityLevel": "none", "voteCount": 3 },
+                { "severityLevel": "mild", "voteCount": 6 }
+              ]
+            }
+          ]
+        }
+        """
+
+        let warnings = try ContentWarningsRepository.decodeWarnings(from: Data(json.utf8))
+        XCTAssertEqual(warnings, [
+            PlayerContentWarning(category: .violence, severity: "severe"),
+            PlayerContentWarning(category: .profanity, severity: "moderate"),
+            PlayerContentWarning(category: .alcohol, severity: "mild")
+        ])
+        XCTAssertEqual(warnings[0].severityLevel, .severe)
+        XCTAssertEqual(warnings[1].severityLevel, .moderate)
+        XCTAssertEqual(warnings[2].severityLevel, .mild)
+    }
+
+    func testContentWarningsIDExtractionHandlesPrefixedAndTMDBIDs() {
+        let meta = NuvioMeta(
+            id: "series:tt15398776:1:2",
+            name: "Example",
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: "TT15398776",
+            tmdbId: 872585,
+            type: "movie"
+        )
+        XCTAssertEqual(ContentWarningsRepository.directIMDbIDs(for: meta), ["tt15398776"])
+        XCTAssertEqual(ContentWarningsRepository.tmdbIDs(for: meta), [872585])
+
+        let tmdbOnly = NuvioMeta(
+            id: "tmdb:12345",
+            name: "TMDB Title",
+            posterUrl: nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: nil,
+            tmdbId: nil,
+            type: "movie"
+        )
+        XCTAssertTrue(ContentWarningsRepository.directIMDbIDs(for: tmdbOnly).isEmpty)
+        XCTAssertEqual(ContentWarningsRepository.tmdbIDs(for: tmdbOnly), [12345])
+    }
+
+    func testParentalGuideSkippedWhenSettingDisabled() async {
+        let repo = ParentalGuideDetailsRepository()
+        var loaderCallCount = 0
+        let vm = DetailsViewModel(
+            repository: repo,
+            streamDiscoveryMode: .repository,
+            deferredPreparationDelay: {},
+            enrichmentStarter: { _, _ in },
+            isParentalGuideEnabled: { false },
+            parentalGuideLoader: { _ in
+                loaderCallCount += 1
+                return [PlayerContentWarning(category: .violence, severity: "moderate")]
+            }
+        )
+
+        await vm.loadDetails(id: "tt0468569", type: "movie").value
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(loaderCallCount, 0)
+        XCTAssertTrue(vm.uiState.parentalGuide.isEmpty)
+    }
+
+    func testParentalGuideLoadsWhenEnabledAndRespondsToSettingToggle() async {
+        let repo = ParentalGuideDetailsRepository()
+        var settingEnabled = false
+        var loaderCallCount = 0
+        let expected = [
+            PlayerContentWarning(category: .violence, severity: "moderate"),
+            PlayerContentWarning(category: .profanity, severity: "mild")
+        ]
+        let loaded = expectation(description: "parental guide loaded")
+
+        let vm = DetailsViewModel(
+            repository: repo,
+            streamDiscoveryMode: .repository,
+            deferredPreparationDelay: {},
+            enrichmentStarter: { _, _ in },
+            isParentalGuideEnabled: { settingEnabled },
+            parentalGuideLoader: { _ in
+                loaderCallCount += 1
+                return expected
+            }
+        )
+
+        var didFulfillLoaded = false
+        vm.$uiState
+            .sink { state in
+                if !didFulfillLoaded && state.parentalGuide == expected {
+                    didFulfillLoaded = true
+                    loaded.fulfill()
+                }
+            }
+            .store(in: &cancellables)
+
+        await vm.loadDetails(id: "tt0468569", type: "movie").value
+        XCTAssertEqual(loaderCallCount, 0)
+        XCTAssertTrue(vm.uiState.parentalGuide.isEmpty)
+
+        // Turning the option ON fetches and displays the parental guide.
+        settingEnabled = true
+        vm.refreshParentalGuideVisibility()
+        await fulfillment(of: [loaded], timeout: 2.0)
+        XCTAssertEqual(loaderCallCount, 1)
+        XCTAssertEqual(vm.uiState.parentalGuide, expected)
+
+        // Turning the option OFF clears the parental guide immediately.
+        settingEnabled = false
+        vm.refreshParentalGuideVisibility()
+        XCTAssertTrue(vm.uiState.parentalGuide.isEmpty)
+    }
+
+    func testStaleParentalGuideResponseIsIgnoredAfterTitleSwitch() async {
+        let repo = ParentalGuideDetailsRepository()
+        let firstEntered = expectation(description: "first parental guide started")
+        let secondLoaded = expectation(description: "second parental guide loaded")
+        let firstGate = AsyncStream<Void>.makeStream()
+        let firstWarnings = [PlayerContentWarning(category: .nudity, severity: "severe")]
+        let secondWarnings = [PlayerContentWarning(category: .profanity, severity: "mild")]
+
+        let vm = DetailsViewModel(
+            repository: repo,
+            streamDiscoveryMode: .repository,
+            deferredPreparationDelay: {},
+            enrichmentStarter: { _, _ in },
+            isParentalGuideEnabled: { true },
+            parentalGuideLoader: { meta in
+                if meta.id == "tt1111111" {
+                    firstEntered.fulfill()
+                    for await _ in firstGate.stream { break }
+                    return firstWarnings
+                }
+                return secondWarnings
+            }
+        )
+
+        var didFulfillSecond = false
+        vm.$uiState
+            .sink { state in
+                if !didFulfillSecond && state.meta?.id == "tt2222222" && state.parentalGuide == secondWarnings {
+                    didFulfillSecond = true
+                    secondLoaded.fulfill()
+                }
+            }
+            .store(in: &cancellables)
+
+        await vm.loadDetails(id: "tt1111111", type: "movie").value
+        await fulfillment(of: [firstEntered], timeout: 2.0)
+
+        await vm.loadDetails(id: "tt2222222", type: "movie").value
+        await fulfillment(of: [secondLoaded], timeout: 2.0)
+
+        firstGate.continuation.yield(())
+        firstGate.continuation.finish()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(vm.uiState.meta?.id, "tt2222222")
+        XCTAssertEqual(vm.uiState.parentalGuide, secondWarnings)
     }
 }
 

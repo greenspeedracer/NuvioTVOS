@@ -256,10 +256,6 @@ final class CalendarViewModel: ObservableObject {
         didRestore = true
         guard CalendarLibrarySource.isTmdbConfigured else { return false }
         let capturedInputs = currentInputs()
-        let snapshotSettings = Self.snapshotSignature(
-            settings: capturedInputs.settings,
-            sourceItems: capturedInputs.sourceItems
-        )
         let snapshots = self.snapshots
         state = .loading
         restoreTask = Task { [weak self] in
@@ -269,12 +265,14 @@ final class CalendarViewModel: ObservableObject {
             let currentInputs = self.currentInputs()
             if let snapshot,
                currentInputs.settings == capturedInputs.settings,
-               currentInputs.sourceItems == capturedInputs.sourceItems,
-               snapshot.isUsable(settings: snapshotSettings, now: Date()) {
+               snapshot.isUsable(settings: capturedInputs.settings, now: Date()) {
+                // Made from other shows (or before they were known): shown all the
+                // same, and `loadIfNeeded` loads the current one behind it.
                 self.loaded = Inputs(
                     day: snapshot.day,
                     settings: capturedInputs.settings,
-                    sourceItems: capturedInputs.sourceItems
+                    sourceItems: snapshot.hasSources(currentInputs.sourceItems)
+                        ? currentInputs.sourceItems : Self.staleSourceItems
                 )
                 self.state = .loaded(snapshot.result, loadedAt: snapshot.loadedAt)
             } else {
@@ -380,7 +378,8 @@ final class CalendarViewModel: ObservableObject {
         snapshotSequence += 1
         let sequence = snapshotSequence
         let snapshot = CalendarSnapshot(
-            settings: Self.snapshotSignature(settings: loaded.settings, sourceItems: loaded.sourceItems),
+            settings: loaded.settings,
+            sources: loaded.sourceItems,
             day: loaded.day,
             loadedAt: loadedAt,
             result: result
@@ -397,9 +396,9 @@ final class CalendarViewModel: ObservableObject {
         Inputs(day: CalendarDay(date: Date()), settings: Self.settingsSignature(), sourceItems: sourceItemsSignature)
     }
 
-    private static func snapshotSignature(settings: String, sourceItems: String) -> String {
-        "\(settings)|\(sourceItems)"
-    }
+    /// The sources of a saved calendar made from other shows than the current
+    /// ones: never equal to current inputs, so it is loaded again.
+    private static let staleSourceItems = "saved-calendar-from-other-sources"
 
     /// Everything besides the day that changes what the calendar holds.
     private static func settingsSignature() -> String {
@@ -413,6 +412,7 @@ final class CalendarViewModel: ObservableObject {
             TmdbDetailsService.preferredLanguage,
             String(TraktSettingsStore.continueWatchingDaysCap),
             CalendarOptions.tvmazeTimes() ? "tvmaze" : "",
+            CalendarOptions.aniListSignature(),
         ].joined(separator: "|")
     }
 
@@ -553,6 +553,10 @@ final class CalendarStatusHolder: ObservableObject {
 struct CalendarView: View {
     let onOpenEntry: (CalendarEntry) -> Void
     let onOpenSettings: () -> Void
+    /// A title opened from the calendar covers it (Details, the player).
+    var isCovered = false
+    /// Counts Details closing, which can end after the cover is already gone.
+    var detailsClosedGeneration: UInt = 0
 
     @ObservedObject private var model = CalendarViewModel.shared
     @StateObject private var statusHolder = CalendarStatusHolder()
@@ -563,6 +567,9 @@ struct CalendarView: View {
     @AppStorage(SettingsKey.calendarHideSpoilers) private var hideSpoilers = CalendarOptions.defaultHideSpoilers
     @AppStorage(SettingsKey.calendarCheckAvailability) private var checkAvailability = CalendarOptions.defaultCheckAvailability
     @AppStorage(SettingsKey.calendarTvmazeTimes) private var tvmazeTimes = CalendarOptions.defaultTvmazeTimes
+    @AppStorage(SettingsKey.calendarAniList) private var aniListCalendar = CalendarOptions.defaultAniList
+    @AppStorage(SettingsKey.calendarAniListPlanning) private var aniListPlanning = CalendarOptions.defaultAniListPlanning
+    @AppStorage(SettingsKey.useTopNavigation) private var useTopNavigation = false
 
     private var accent: Color { SettingsAccent.color(for: theme) }
     private var filter: CalendarFilter { CalendarFilter(stored: filterRaw) }
@@ -574,6 +581,8 @@ struct CalendarView: View {
     @State private var showingSuggestions = false
     @State private var showingOptions = false
     @State private var didFocusToday = false
+    /// Where the focus was when a title opened, to return there when it closes.
+    @State private var returnFocus: CalendarFocus?
     @FocusState private var focus: CalendarFocus?
 
     private var today: CalendarDay { CalendarDay(date: Date()) }
@@ -623,7 +632,6 @@ struct CalendarView: View {
         }
         #if os(tvOS)
         .toolbar(.hidden, for: .navigationBar)
-        .toolbar(.hidden, for: .tabBar)
         #endif
         .onAppear { model.loadIfNeeded() }
         .sheet(isPresented: $showingSkipped) {
@@ -706,7 +714,7 @@ struct CalendarView: View {
                 hideSpoilers: hideSpoilers,
                 status: status,
                 focus: $focus,
-                onOpen: onOpenEntry
+                onOpen: openEntry
             )
             .frame(width: 610)
         }
@@ -723,12 +731,46 @@ struct CalendarView: View {
         .padding(.horizontal, 49)
         .padding(.top, 56)
         .padding(.bottom, 30)
-        .defaultFocusIfAvailable($focus, didFocusToday ? nil : .day(today))
+        .defaultFocusIfAvailable($focus, (useTopNavigation || didFocusToday) ? nil : .day(today))
         .onAppear(perform: focusTodayOnFirstOpen)
         // Back from the event panel returns to the day of the focused
         // event, which may differ from selectedDay after scrolling the list.
         // Other areas leave the Menu button to the native sidebar.
         .onExitCommand(perform: isFocusInPanel ? { returnFromDayPanel(in: shown) } : nil)
+        .onChange(of: isCovered) { _, covered in
+            if !covered { restoreFocusAfterTitle(in: shown) }
+        }
+        .onChange(of: detailsClosedGeneration) { _, _ in
+            restoreFocusAfterTitle(in: shown)
+        }
+    }
+
+    private func openEntry(_ entry: CalendarEntry) {
+        returnFocus = focus ?? .entry(entry.id)
+        onOpenEntry(entry)
+    }
+
+    /// Back from a title opened here: the focus returns to the event (or the day) it was
+    /// opened from. Without this the focus engine picks the screen's first button, the
+    /// previous-month arrow.
+    private func restoreFocusAfterTitle(in result: CalendarResult) {
+        guard !isCovered, let target = returnFocus else { return }
+        returnFocus = nil
+        var resolved = target
+        // The calendar may have reloaded behind the title: an event gone takes its day.
+        if case .entry(let entryID) = target {
+            let sections = result.days.filter { $0.date.isSameMonth(as: displayedMonth) }
+            if !sections.contains(where: { $0.entries.contains(where: { $0.id == entryID }) }) {
+                resolved = .day(selectedDay)
+            }
+        }
+        // After the focus engine's own pass, and once more if it took the focus back.
+        DispatchQueue.main.async {
+            focus = resolved
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                if focus != resolved, !isCovered { focus = resolved }
+            }
+        }
     }
 
     private func returnFromDayPanel(in result: CalendarResult) {
@@ -752,7 +794,9 @@ struct CalendarView: View {
         displayedMonth = today.firstOfMonth
         selectedDay = today
         // After the focus engine's own first pass, as Details does for Play.
-        DispatchQueue.main.async { focus = .day(today) }
+        if !useTopNavigation {
+            DispatchQueue.main.async { focus = .day(today) }
+        }
     }
 
     // MARK: Header
@@ -873,6 +917,23 @@ struct CalendarView: View {
         )) {
             tvmazeTimes.toggle()
             model.airTimesChanged(enabled: tvmazeTimes)
+        }
+        // Anime straight from AniList: only with AniList switched on in Settings.
+        if AniListSettings.isEnabled {
+            Button(CalendarFormat.option(
+                L10n.string("calendar_option_anilist", fallback: "Anime from AniList"), isOn: aniListCalendar
+            )) {
+                aniListCalendar.toggle()
+                model.load()
+            }
+            if aniListCalendar && AniListAccount.isLoggedIn {
+                Button(CalendarFormat.option(
+                    L10n.string("calendar_option_anilist_planning", fallback: "Premieres from Planning"), isOn: aniListPlanning
+                )) {
+                    aniListPlanning.toggle()
+                    model.load()
+                }
+            }
         }
         Button(L10n.string("calendar_cancel", fallback: "Cancel"), role: .cancel) {}
     }
@@ -1394,10 +1455,7 @@ private struct CalendarEntryCard: View {
                         }
                     }
                 }
-                Text(entry.title)
-                    .font(.system(size: 26, weight: .bold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
+                MarqueeText(entry.title, size: 26, weight: .bold, color: .white, isActive: isFocused)
                 if let subtitle {
                     Text(subtitle)
                         .font(.system(size: 20))
@@ -1583,11 +1641,11 @@ enum CalendarFormat {
         }
     }
 
-    /// "S2E6", or a release label for movies and premieres.
+    /// "S2E6" ("E6" from AniList), or a release label for movies and premieres.
     static func tag(_ entry: CalendarEntry) -> String? {
         var parts: [String] = []
-        if let s = entry.seasonNumber, let e = entry.episodeNumber {
-            parts.append("S\(s)E\(e)")
+        if let code = entry.episodeCode {
+            parts.append(code)
         }
         if let label = releaseLabel(entry.releaseKind) {
             parts.append(label)

@@ -231,6 +231,11 @@ private enum NativeSearchGridMetrics {
     static let pageInset: CGFloat = 49
     static let topPadding: CGFloat = 68
     static let contentTopPadding: CGFloat = 210
+
+    static func scaledLinearWidth(_ scale: CGFloat) -> CGFloat { AppCardStyle.scaled(linearPosterWidth, by: scale) }
+    static func scaledLinearHeight(_ scale: CGFloat) -> CGFloat { AppCardStyle.scaled(linearPosterHeight, by: scale) }
+    static func scaledGridWidth(_ scale: CGFloat) -> CGFloat { AppCardStyle.scaled(gridPosterWidth, by: scale) }
+    static func scaledGridHeight(_ scale: CGFloat) -> CGFloat { AppCardStyle.scaled(gridPosterHeight, by: scale) }
 }
 
 // MARK: - NativeSearchView
@@ -246,6 +251,8 @@ struct NativeSearchView: View {
     var onLongPress: ((NuvioMeta) -> Void)? = nil
 
     @AppStorage("nuvio.keyboard.detectedLayout") private var detectedKeyboardMode: TVOSKeyboardLayoutMode = .linear
+    @AppStorage(SettingsKey.useTopNavigation) private var useTopNavigation = false
+    @Environment(\.cardAppearance) private var cardAppearance
 
     @FocusState private var focusedResultID: String?
     @FocusState private var focusedFilterID: String?
@@ -274,6 +281,8 @@ struct NativeSearchView: View {
     @State private var searchPresented = true
     @State private var linearKeyboardExpandedHeight: CGFloat = 220
     @State private var resultFocusGeneration = 0
+    /// The results without unreleased titles, worked out once per results list.
+    @State private var resultsMemo = ReleasedTitlesMemo()
     @Environment(\.isEnabled) private var isEnabled
     @AppStorage(SettingsKey.amoled) private var amoled = false
     @AppStorage(SettingsKey.bodyColor) private var bodyColor = SettingsBackground.charcoal.rawValue
@@ -490,7 +499,9 @@ struct NativeSearchView: View {
                 .autocorrectionDisabled()
                 #if os(tvOS)
                 .toolbar(.hidden, for: .navigationBar)
-                .toolbar(.hidden, for: .tabBar)
+                // Hiding the tab bar suits the sidebar layout; the native top bar is the only
+                // way back to the other tabs, so it stays under the system's control there.
+                .toolbar(useTopNavigation ? .automatic : .hidden, for: .tabBar)
                 #endif
         }
     }
@@ -774,7 +785,7 @@ struct NativeSearchView: View {
         }
 
         let columns = effectiveLayoutMode == .grid
-            ? Int(NativeSearchGridMetrics.gridColumnCount)
+            ? effectiveGridColumnCount
             : nativeGridColumnCount
         let column = sourceIndex % columns
         let destination: NativeSearchLeftPressDestination
@@ -819,7 +830,7 @@ struct NativeSearchView: View {
               !clearRecentFocused,
               visibleResultIDs == snapshot.resultIDs,
               snapshot.layoutMode == effectiveLayoutMode,
-              snapshot.columns == (effectiveLayoutMode == .grid ? Int(NativeSearchGridMetrics.gridColumnCount) : nativeGridColumnCount) else { return }
+              snapshot.columns == (effectiveLayoutMode == .grid ? effectiveGridColumnCount : nativeGridColumnCount) else { return }
 
         overlayRestoreGeneration &+= 1
         resultFocusGeneration &+= 1
@@ -892,11 +903,14 @@ struct NativeSearchView: View {
     // MARK: - Results
 
     private var visibleResults: [NuvioMeta] {
-        guard hideUnreleased else { return viewModel.results }
-        return viewModel.results.filter { !ContentReleasePolicy.isUnreleased($0) }
+        resultsMemo.update(viewModel.results, revision: viewModel.resultsRevision, hideUnreleased: hideUnreleased)
+        return resultsMemo.titles
     }
 
-    private var visibleResultIDs: [String] { visibleResults.map(\.id) }
+    private var visibleResultIDs: [String] {
+        resultsMemo.update(viewModel.results, revision: viewModel.resultsRevision, hideUnreleased: hideUnreleased)
+        return resultsMemo.ids
+    }
 
     private var gridSuggestionTitles: [String] {
         let query = viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -950,7 +964,13 @@ struct NativeSearchView: View {
 
     private func resultsGrid(isGridMode: Bool) -> some View {
         let cols = isGridMode ? gridModeColumns : linearModeColumns
-        let colCount = isGridMode ? Int(NativeSearchGridMetrics.gridColumnCount) : nativeGridColumnCount
+        let colCount = isGridMode ? effectiveGridColumnCount : nativeGridColumnCount
+        let cardWidth = isGridMode
+            ? NativeSearchGridMetrics.scaledGridWidth(cardSizeScale)
+            : NativeSearchGridMetrics.scaledLinearWidth(cardSizeScale)
+        let cardHeight = isGridMode
+            ? NativeSearchGridMetrics.scaledGridHeight(cardSizeScale)
+            : NativeSearchGridMetrics.scaledLinearHeight(cardSizeScale)
 
         return ScrollViewReader { proxy in
             ScrollView {
@@ -962,8 +982,8 @@ struct NativeSearchView: View {
                     ForEach(Array(visibleResults.enumerated()), id: \.element.id) { index, item in
                         PosterGridCard(
                             meta: item,
-                            width: NativeSearchGridMetrics.linearPosterWidth,
-                            height: NativeSearchGridMetrics.linearPosterHeight,
+                            width: cardWidth,
+                            height: cardHeight,
                             externalFocus: $focusedResultID,
                             retainFocusAppearance: overlayRestoreResultID == item.id,
                             onFocus: { _ in handleNativeResultFocusChange(true, focusID: item.id) },
@@ -996,11 +1016,23 @@ struct NativeSearchView: View {
                             onContentClick(item.id, item.type)
                         }
                         .accessibilityIdentifier("native-search-result-\(item.id)")
+                        // Kept as it was while it shows the same: every move along the results
+                        // redraws this screen, which rebuilt every card on it. The lock for
+                        // putting focus back stays outside it.
+                        .cardSnapshot(GridCardSnapshotKey(
+                            meta: item,
+                            index: index,
+                            columns: colCount,
+                            mode: isGridMode ? 1 : 0,
+                            retainsFocusAppearance: overlayRestoreResultID == item.id,
+                            width: cardWidth
+                        ))
                         .disabled(overlayRestoreResultID != nil && overlayRestoreResultID != item.id)
                     }
                 }
                 .padding(.top, 16)
                 .padding(.horizontal, NativeSearchGridMetrics.gridContentInset)
+                .background(TVTopBarScrollAnchor())
             }
             .onChange(of: resultsScrollTopGeneration) { _, _ in
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -1032,9 +1064,24 @@ struct NativeSearchView: View {
         return visibleResults.first?.id
     }
 
+    private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
+
+    /// Grid-mode columns that fit the fixed grid width at the current card size, so larger
+    /// cards reflow into fewer columns instead of overflowing the keyboard-adjacent column.
+    private var effectiveGridColumnCount: Int {
+        let standard = Int(NativeSearchGridMetrics.gridColumnCount)
+        return min(standard, AppCardStyle.columnsFitting(
+            standardCount: standard,
+            baseWidth: NativeSearchGridMetrics.gridPosterWidth,
+            gap: NativeSearchGridMetrics.gridPosterGap,
+            scale: cardSizeScale
+        ))
+    }
+
     private var linearModeColumns: [GridItem] {
-        [GridItem(
-            .adaptive(minimum: NativeSearchGridMetrics.linearPosterWidth, maximum: NativeSearchGridMetrics.linearPosterWidth),
+        let width = NativeSearchGridMetrics.scaledLinearWidth(cardSizeScale)
+        return [GridItem(
+            .adaptive(minimum: width, maximum: width),
             spacing: NativeSearchGridMetrics.linearPosterGap,
             alignment: .top
         )]
@@ -1042,14 +1089,14 @@ struct NativeSearchView: View {
 
     private var gridModeColumns: [GridItem] {
         Array(
-            repeating: GridItem(.fixed(NativeSearchGridMetrics.gridPosterWidth), spacing: NativeSearchGridMetrics.gridPosterGap, alignment: .top),
-            count: Int(NativeSearchGridMetrics.gridColumnCount)
+            repeating: GridItem(.fixed(NativeSearchGridMetrics.scaledGridWidth(cardSizeScale)), spacing: NativeSearchGridMetrics.gridPosterGap, alignment: .top),
+            count: effectiveGridColumnCount
         )
     }
 
     private func updateNativeGridColumnCount(for width: CGFloat) {
         let contentWidth = max(0, width - (NativeSearchGridMetrics.gridContentInset * 2))
-        let step = NativeSearchGridMetrics.linearPosterWidth + NativeSearchGridMetrics.linearPosterGap
+        let step = NativeSearchGridMetrics.scaledLinearWidth(cardSizeScale) + NativeSearchGridMetrics.linearPosterGap
         let count = max(1, Int((contentWidth + NativeSearchGridMetrics.linearPosterGap) / step))
         if nativeGridColumnCount != count {
             nativeGridColumnCount = count
@@ -1235,6 +1282,7 @@ struct NativeSearchKeyboardHost: View {
 /// Dedicated `.searchable` host for tvOS Grid keyboard (multi-row vertical layout).
 /// Fixed width on the left with full vertical height to show all rows (a-f, g-l, m-r, s-x, y-z, space/clear).
 struct NativeSearchGridKeyboardHost: View {
+    @AppStorage(SettingsKey.useTopNavigation) private var useTopNavigation = false
     @Binding var text: String
     let prompt: String
     let isDisabled: Bool
@@ -1276,7 +1324,7 @@ struct NativeSearchGridKeyboardHost: View {
                 }
                 #if os(tvOS)
                 .toolbar(.hidden, for: .navigationBar)
-                .toolbar(.hidden, for: .tabBar)
+                .toolbar(useTopNavigation ? .automatic : .hidden, for: .tabBar)
                 #endif
         }
         .padding(.top, topPadding)

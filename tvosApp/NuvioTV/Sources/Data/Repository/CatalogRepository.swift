@@ -8,6 +8,11 @@
 import Foundation
 import OSLog
 
+enum HomeCatalogViewportUpdate: @unchecked Sendable {
+    case catalogs([NuvioCatalog])
+    case addonRows([TVHomeSection])
+}
+
 enum CatalogSearchReason: Equatable {
     case noActiveAddons
     case noSearchCatalogs
@@ -192,6 +197,17 @@ protocol CatalogRepository {
         genre: String?
     ) async throws -> CatalogPage
 
+    /// Browse a later page of a Home catalog from the add-on install its
+    /// first page came from (`manifestURL`), when it's known.
+    func browseCatalog(
+        addonId: String?,
+        manifestURL: String?,
+        contentType: String,
+        catalogId: String,
+        skip: Int,
+        genre: String?
+    ) async throws -> CatalogPage
+
     /// Get available genres for content type
     func getGenres(contentType: String) async throws -> [String]
 
@@ -281,6 +297,23 @@ extension CatalogRepository {
         )
     }
 
+    func browseCatalog(
+        addonId: String?,
+        manifestURL: String?,
+        contentType: String,
+        catalogId: String,
+        skip: Int,
+        genre: String?
+    ) async throws -> CatalogPage {
+        try await browseCatalog(
+            addonId: addonId,
+            contentType: contentType,
+            catalogId: catalogId,
+            skip: skip,
+            genre: genre
+        )
+    }
+
     func refreshMetadata(id: String, type: String) async throws -> NuvioMeta {
         try await getMetadata(id: id, type: type)
     }
@@ -341,6 +374,8 @@ actor StremioManifestDataCache {
         config.waitsForConnectivity = false
         config.urlCache = manifestURLCache
         config.requestCachePolicy = .useProtocolCachePolicy
+        // Plugins with catalogs, metadata or ratings (virtual add-ons).
+        PluginAddonURLProtocol.install(in: config)
         return URLSession(configuration: config)
     }()
 
@@ -525,6 +560,38 @@ struct StreamAddonPreference: Codable, Equatable {
 
 /// Live Cinemeta-backed catalog and metadata repository for the tvOS app.
 final class CinemetaCatalogRepository: CatalogRepository {
+    private struct AddonHomeProviderPlan: @unchecked Sendable {
+        let index: Int
+        let manifestURL: URL
+        let addonID: String
+        let displayName: String
+        let declaredCatalogCount: Int
+        let eligible: [AddonManifestCatalog]
+        let showType: Bool
+        let customTitles: [String: String]
+    }
+
+    private struct AddonHomeProviderResult: @unchecked Sendable {
+        let plan: AddonHomeProviderPlan
+        var catalogs: [NuvioCatalog]
+        var missing: [AddonManifestCatalog]
+    }
+    private struct AddonHomeCatalogProgress: @unchecked Sendable {
+        let providerIndex: Int
+        let rowIndex: Int
+        let catalog: NuvioCatalog
+    }
+    private struct AddonManifestDiscoveryEvent: @unchecked Sendable {
+        let index: Int
+        let manifestURL: URL
+        let manifest: AddonManifest?
+    }
+    private struct AddonHomeLoadResult: @unchecked Sendable {
+        let catalogs: [NuvioCatalog]
+        let hadFailures: Bool
+        let diagnostic: String
+    }
+
     static private(set) var homeAddonFetchDiagnostic = "not started"
     private(set) var homeCatalogLoadWasPartial = false
     private(set) var homeCatalogFailureSignature: String?
@@ -535,7 +602,8 @@ final class CinemetaCatalogRepository: CatalogRepository {
         [
             ProfileSettings.activeProfileID ?? "default",
             isCinemetaEnabled ? "1" : "0",
-            configuredStreamAddonManifestURLs.map(\.absoluteString).joined(separator: ",")
+            configuredStreamAddonManifestURLs.map(\.absoluteString).joined(separator: ","),
+            AniListSettings.sourceSignature
         ].joined(separator: "|")
     }
 
@@ -557,10 +625,13 @@ final class CinemetaCatalogRepository: CatalogRepository {
         let deleted = TVHomeCatalogOrder.deletedCatalogKeys()
             .sorted()
             .joined(separator: ",")
-        let order = TVHomeCatalogOrder.syncedCatalogOrderIndex()
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key)=\($0.value)" }
-            .joined(separator: ",")
+        let followAddonOrder = TVHomeCatalogOrder.isFollowAddonOrderEnabled()
+        let order = followAddonOrder
+            ? ""
+            : TVHomeCatalogOrder.syncedCatalogOrderIndex()
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }
+                .joined(separator: ",")
         let customTitles = TVHomeCatalogOrder.customCatalogTitles()
             .sorted { $0.key < $1.key }
             .map { "\($0.key)=\($0.value)" }
@@ -571,7 +642,7 @@ final class CinemetaCatalogRepository: CatalogRepository {
         }).sorted().joined(separator: "|")
         let explicitHomeKeys = visibility.explicitHomeKeys.sorted().joined(separator: ",")
         let showType = ProfileSettings.current.object(forKey: SettingsKey.homeCatalogShowType) as? Bool ?? true
-        return "cinemeta:\(cinemetaEnabled) simklPlan:\(simklPlanEnabled) urls:[\(urls)] disabled:[\(disabled)] disabledAddonIDs:[\(disabledAddonIDs)] disabledAddonNames:[\(disabledAddonNames)] deleted:[\(deleted)] order:[\(order)] customTitles:[\(customTitles)] folderSources:[\(folderSources)] explicitHome:[\(explicitHomeKeys)] showType:\(showType) metadata:[\(Self.metadataCacheContext)] homeTmdb:\(TmdbDetailsService.useHomeEnrichment)"
+        return "cinemeta:\(cinemetaEnabled) simklPlan:\(simklPlanEnabled) urls:[\(urls)] disabled:[\(disabled)] disabledAddonIDs:[\(disabledAddonIDs)] disabledAddonNames:[\(disabledAddonNames)] deleted:[\(deleted)] followAddonOrder:\(followAddonOrder) order:[\(order)] customTitles:[\(customTitles)] folderSources:[\(folderSources)] explicitHome:[\(explicitHomeKeys)] showType:\(showType) metadata:[\(Self.metadataCacheContext)] homeTmdb:\(TmdbDetailsService.useHomeEnrichment) \(AniListSettings.sourceSignature)"
     }
     private let baseURL = URL(string: "https://v3-cinemeta.strem.io")!
     private static var cachedMetaById: [String: NuvioMeta] = [:]
@@ -606,11 +677,15 @@ final class CinemetaCatalogRepository: CatalogRepository {
         "Talk-Show", "Game-Show"
     ]
 
-    func cachedMetadata(for id: String) -> NuvioMeta? {
-        let context = Self.metadataCacheContext
-        return Self.metadataCacheQueue.sync {
-            Self.cachedMetadataContext == context ? Self.cachedMetaById[id] : nil
+    static func cachedMetadata(for id: String) -> NuvioMeta? {
+        let context = metadataCacheContext
+        return metadataCacheQueue.sync {
+            cachedMetadataContext == context ? cachedMetaById[id] : nil
         }
+    }
+
+    func cachedMetadata(for id: String) -> NuvioMeta? {
+        Self.cachedMetadata(for: id)
     }
 
     static func clearMetadataCache() {
@@ -656,7 +731,10 @@ final class CinemetaCatalogRepository: CatalogRepository {
         if meta.isSeries {
             return meta.videos?.isEmpty == false
         } else {
-            return (meta.tmdbId != nil && meta.tmdbId! > 0) || (meta.director != nil && !meta.director!.isEmpty) || (meta.trailerYtIds != nil && !meta.trailerYtIds!.isEmpty)
+            return (meta.tmdbId != nil && meta.tmdbId! > 0)
+                || (meta.director != nil && !meta.director!.isEmpty)
+                || (meta.trailerYtIds != nil && !meta.trailerYtIds!.isEmpty)
+                || (meta.trailerStreams != nil && !meta.trailerStreams!.isEmpty)
         }
     }
 
@@ -665,6 +743,8 @@ final class CinemetaCatalogRepository: CatalogRepository {
         config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 10
         config.waitsForConnectivity = false
+        // Plugins with catalogs, metadata or ratings (virtual add-ons).
+        PluginAddonURLProtocol.install(in: config)
         return URLSession(configuration: config)
     }()
     private static var networkSessionOverrideForTesting: URLSession?
@@ -682,13 +762,29 @@ final class CinemetaCatalogRepository: CatalogRepository {
     }
 
     static func cacheCatalogMetadata(_ meta: NuvioMeta) {
-        let context = metadataCacheContext
+        cacheCatalogMetadata([meta], context: metadataCacheContext)
+    }
+
+    /// Caches a library snapshot using the metadata context captured when its
+    /// asynchronous load began. A profile or metadata-settings change makes the
+    /// whole snapshot stale, so none of it is written into the new context.
+    static func cacheCatalogMetadata(_ metas: [NuvioMeta], context: String) {
+        guard !metas.isEmpty else { return }
         metadataCacheQueue.sync(flags: .barrier) {
             guard prepareMetadataCache(for: context) else { return }
-            if cachedFullMetaIds.contains(meta.id) {
-                return
+            for meta in metas {
+                if !cachedFullMetaIds.contains(meta.id) {
+                    cachedMetaById[meta.id] = meta
+                }
+                if let imdbId = meta.imdbId, !imdbId.isEmpty, imdbId != meta.id,
+                   !cachedFullMetaIds.contains(imdbId) {
+                    cachedMetaById[imdbId] = meta
+                }
+                if let tmdbId = meta.tmdbId, let imdbId = meta.imdbId, imdbId.hasPrefix("tt") {
+                    let type = meta.isSeries ? "series" : "movie"
+                    cacheImdb(imdbId, forTmdbId: tmdbId, type: type)
+                }
             }
-            cachedMetaById[meta.id] = meta
         }
     }
 
@@ -733,6 +829,53 @@ final class CinemetaCatalogRepository: CatalogRepository {
         }
     }
 
+    func homeCatalogsForViewport() -> AsyncThrowingStream<HomeCatalogViewportUpdate, Error> {
+        AsyncThrowingStream(bufferingPolicy: .unbounded) { continuation in
+            let task = Task {
+                let activeProfileID = ProfileSettings.activeProfileID
+                let discoveryTask = Task {
+                    await self.discoverAddonHomeRows { rows in
+                        guard !Task.isCancelled else { return }
+                        continuation.yield(.addonRows(rows))
+                    }
+                }
+                do {
+                    let catalogs = try await self.loadHomeCatalogs(includeAddonRows: false) { update in
+                        guard !Task.isCancelled else { return }
+                        continuation.yield(.catalogs(update))
+                    }
+                    let discovery = await withTaskCancellationHandler {
+                        await discoveryTask.value
+                    } onCancel: {
+                        discoveryTask.cancel()
+                    }
+                    try Task.checkCancellation()
+                    guard ProfileSettings.activeProfileID == activeProfileID else { throw CancellationError() }
+                    let builtinPartial = self.homeCatalogLoadWasPartial
+                    let builtinFailure = self.homeCatalogFailureSignature
+                    self.homeCatalogLoadWasPartial = builtinPartial || discovery.hadFailures
+                    Self.homeAddonFetchDiagnostic = discovery.diagnostic
+                    if self.homeCatalogLoadWasPartial {
+                        let builtinPart = builtinFailure?.components(separatedBy: " addons:").first ?? "builtin:[]"
+                        let addonPart = discovery.hadFailures ? discovery.diagnostic : ""
+                        self.homeCatalogFailureSignature = "\(builtinPart) addons:[\(addonPart)]"
+                    } else {
+                        self.homeCatalogFailureSignature = nil
+                    }
+                    guard !catalogs.isEmpty || !discovery.sections.isEmpty || !self.homeCatalogLoadWasPartial else {
+                        throw URLError(.cannotLoadFromNetwork)
+                    }
+                    continuation.finish()
+                } catch {
+                    discoveryTask.cancel()
+                    _ = await discoveryTask.value
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
     /// Home placement is separate from enabling an add-on for streams or
     /// collection pages. Match the provider-level filters used by Home's UI.
     private static func isAddonVisibleOnHome(id: String, name: String) -> Bool {
@@ -742,7 +885,25 @@ final class CinemetaCatalogRepository: CatalogRepository {
             )
     }
 
+    /// How long Home waits for AniList's rows after its built-in rows before loading the
+    /// add-on rows without them. AniList normally answers well within it.
+    static let aniListHomeWait: TimeInterval = 1.5
+
+    /// `task`'s value when it is ready within `seconds`, nil otherwise. The task keeps running.
+    static func value<T>(of task: Task<T, Never>, within seconds: TimeInterval) async -> T? {
+        let first = FirstValue<T>()
+        return await withCheckedContinuation { continuation in
+            first.start(continuation)
+            Task { first.finish(await task.value) }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000))
+                first.finish(nil)
+            }
+        }
+    }
+
     private func loadHomeCatalogs(
+        includeAddonRows: Bool = true,
         onUpdate: (([NuvioCatalog]) -> Void)? = nil
     ) async throws -> [NuvioCatalog] {
         let metadataContext = Self.metadataCacheContext
@@ -760,6 +921,10 @@ final class CinemetaCatalogRepository: CatalogRepository {
             ("series_rating", TVHomeCatalogOrder.catalogDisplayTitle("Top Rated", contentType: "series", showType: showType, addonName: Self.cinemetaDisplayName, customTitle: customTitles[TVHomeCatalogOrder.catalogSettingsKey(addonId: Self.cinemetaAddonId, contentType: "series", catalogId: "imdbRating")]), "series", "imdbRating")
         ]
         let homeVisibility = TVHomeCatalogOrder.homeVisibilityContext()
+        // Settings → Integrations → AniList: its rows, asked from this Apple TV beside the
+        // rows below. They never hold those up: when AniList has not answered by the time the
+        // built-in rows are there, the add-on rows load and AniList's join when it answers.
+        let aniListRows = Task { await AniListService.homeCatalogs() }
         let cinemetaManifestURL = baseURL.appendingPathComponent("manifest.json")
         let eligibleBuiltInIndices = Set(specs.indices.filter { index in
             let spec = specs[index]
@@ -822,12 +987,24 @@ final class CinemetaCatalogRepository: CatalogRepository {
             return result
         }
 
-        // Publish the base rows now. Add-on catalogs can be slow or numerous;
-        // they must not hold already-loaded rows off Home.
+        // Publish Cinemeta before optional Simkl rows so its ready pages are not
+        // held behind an independent account request.
         var catalogs = builtInCatalogs()
+        if !catalogs.isEmpty { onUpdate?(catalogs) }
         let simklCatalogs = await simklPlanToWatchCatalogs()
-        catalogs.append(contentsOf: simklCatalogs)
-        if !catalogs.isEmpty {
+        if !simklCatalogs.isEmpty {
+            catalogs.append(contentsOf: simklCatalogs)
+            onUpdate?(catalogs)
+        }
+
+        // AniList's rows, when they are already there (nil: AniList is still answering).
+        let earlyAniListRows = await Self.value(of: aniListRows, within: Self.aniListHomeWait)
+        let aniListCatalogs = earlyAniListRows ?? []
+        if !aniListCatalogs.isEmpty {
+            for catalog in aniListCatalogs {
+                cacheMetadata(catalog.items ?? [], context: metadataContext)
+            }
+            catalogs.append(contentsOf: aniListCatalogs)
             onUpdate?(catalogs)
         }
 
@@ -835,81 +1012,95 @@ final class CinemetaCatalogRepository: CatalogRepository {
         // remain usable and are never discarded because a sibling host request
         // failed.
         let missing = pages.indices.filter { eligibleBuiltInIndices.contains($0) && pages[$0] == nil }
-        if !missing.isEmpty {
-            try await Task.sleep(nanoseconds: 600_000_000)
-            try Task.checkCancellation()
-            await withTaskGroup(of: (Int, [NuvioMeta]?).self) { group in
-                for index in missing {
-                    let spec = specs[index]
-                    group.addTask {
-                        let page = try? await self.fetchCatalog(
-                            type: spec.type,
-                            catalogId: spec.catalogId,
-                            skip: nil,
-                            search: nil,
-                            genre: nil
-                        )
-                        return (index, page?.isEmpty == false ? page : nil)
-                    }
-                }
-                for await (index, page) in group where page != nil {
-                    pages[index] = page
-                }
-            }
-            try Task.checkCancellation()
-        }
+        async let retriedPages = retryMissingBuiltInPages(missing, specs: specs)
 
-        let retriedBuiltIns = builtInCatalogs() + (await simklPlanToWatchCatalogs())
-        if retriedBuiltIns.count != catalogs.count {
-            catalogs = retriedBuiltIns
-            onUpdate?(catalogs)
-        }
-
-        // Each successful add-on row is accumulated immediately, but Home is
-        // updated at most once per short interval. Add-on manifests can expose
-        // dozens of catalogs; publishing every serial response makes SwiftUI
-        // diff and lay out the entire vertical tree once per catalog.
+        // Start add-on hosts before optional built-in retries finish. A slow retry
+        // should not keep independent providers waiting behind it.
         var progressiveAddonCatalogs: [NuvioCatalog] = []
-        var lastProgressiveUpdateAt: UInt64?
         var lastProgressiveUpdateCount = 0
-        let progressiveUpdateIntervalNanoseconds: UInt64 = 1_500_000_000
-        let addonResult = await addonHomeCatalogs { [weak self] catalog in
-            guard let self else { return }
-            progressiveAddonCatalogs.append(catalog)
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard lastProgressiveUpdateAt == nil
-                || now - (lastProgressiveUpdateAt ?? 0) >= progressiveUpdateIntervalNanoseconds else {
-                return
+        let initialBaseCatalogCount = catalogs.count
+        var addonResult: (catalogs: [NuvioCatalog], hadFailures: Bool) = ([], false)
+        if includeAddonRows {
+            addonResult = await addonHomeCatalogs { [weak self] updatedCatalogs in
+                guard let self, !Task.isCancelled else { return }
+                progressiveAddonCatalogs = updatedCatalogs
+                lastProgressiveUpdateCount = progressiveAddonCatalogs.count
+                onUpdate?(catalogs + self.orderedAddonCatalogs(progressiveAddonCatalogs))
             }
-            lastProgressiveUpdateAt = now
-            lastProgressiveUpdateCount = progressiveAddonCatalogs.count
-            onUpdate?(catalogs + self.orderedAddonCatalogs(progressiveAddonCatalogs))
         }
         try Task.checkCancellation()
-        catalogs.append(contentsOf: addonResult.catalogs)
+        for (index, page) in await retriedPages where page != nil {
+            pages[index] = page
+        }
+        try Task.checkCancellation()
+
+        let retriedBuiltIns = builtInCatalogs() + simklCatalogs + aniListCatalogs
+        let baseCatalogsChanged = retriedBuiltIns.count != initialBaseCatalogCount
+        catalogs = retriedBuiltIns + addonResult.catalogs
+        if baseCatalogsChanged { onUpdate?(catalogs) }
         // Always publish the complete final tree when the last response fell
         // inside the throttle window. This also makes the next Home snapshot
         // reflect every catalog, not just the last timed update.
         if lastProgressiveUpdateCount != addonResult.catalogs.count {
             onUpdate?(catalogs)
         }
+        // AniList answered after the add-on rows started: its rows join the built-in ones now.
+        if earlyAniListRows == nil {
+            let lateAniListRows = await aniListRows.value
+            try Task.checkCancellation()
+            if !lateAniListRows.isEmpty {
+                for catalog in lateAniListRows {
+                    cacheMetadata(catalog.items ?? [], context: metadataContext)
+                }
+                catalogs.insert(contentsOf: lateAniListRows, at: max(catalogs.count - addonResult.catalogs.count, 0))
+                onUpdate?(catalogs)
+            }
+        }
         let missingBuiltIns = eligibleBuiltInIndices
             .filter { pages[$0] == nil }
             .sorted()
             .map(String.init)
             .joined(separator: ",")
-        homeCatalogLoadWasPartial = !missingBuiltIns.isEmpty || addonResult.hadFailures
+        homeCatalogLoadWasPartial = !missingBuiltIns.isEmpty || (includeAddonRows && addonResult.hadFailures)
+        let addonFailureSummary = includeAddonRows ? Self.homeAddonFetchDiagnostic : ""
         // Built from the same per-add-on report the diagnostic uses, so the
         // signature changes whenever any row's outcome changes -- and only then.
         homeCatalogFailureSignature = homeCatalogLoadWasPartial
-            ? "builtin:[\(missingBuiltIns)] addons:[\(Self.homeAddonFetchDiagnostic)]"
+            ? "builtin:[\(missingBuiltIns)] addons:[\(addonFailureSummary)]"
             : nil
         if catalogs.isEmpty {
-            guard !homeCatalogLoadWasPartial else { throw URLError(.cannotLoadFromNetwork) }
+            guard !includeAddonRows || !homeCatalogLoadWasPartial else { throw URLError(.cannotLoadFromNetwork) }
             onUpdate?([])
             return []
         }
         return catalogs
+    }
+
+    private func retryMissingBuiltInPages(
+        _ missing: [Int],
+        specs: [(id: String, name: String, type: String, catalogId: String)]
+    ) async -> [(Int, [NuvioMeta]?)] {
+        guard !missing.isEmpty else { return [] }
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        guard !Task.isCancelled else { return [] }
+        return await withTaskGroup(of: (Int, [NuvioMeta]?).self) { group in
+            for index in missing {
+                let spec = specs[index]
+                group.addTask {
+                    let page = try? await self.fetchCatalog(
+                        type: spec.type,
+                        catalogId: spec.catalogId,
+                        skip: nil,
+                        search: nil,
+                        genre: nil
+                    )
+                    return (index, page?.isEmpty == false ? page : nil)
+                }
+            }
+            var results: [(Int, [NuvioMeta]?)] = []
+            for await result in group { results.append(result) }
+            return results
+        }
     }
 
     private func simklPlanToWatchCatalogs() async -> [NuvioCatalog] {
@@ -998,192 +1189,556 @@ final class CinemetaCatalogRepository: CatalogRepository {
         return result
     }
 
-    /// Home rows from the configured add-ons' manifest catalogs, mirroring the
-    /// Android app: user-configured add-ons (MDBList, AIOStreams, …) expose
-    /// custom catalogs — Marvel, actors, lists — that belong on Home. Search-
-    /// only catalogs and ones needing unsupported extras are skipped; a
-    /// required genre is satisfied with the catalog's first declared option.
+    /// Home rows from configured add-ons. Providers are fetched concurrently by host, but
+    /// each host's catalogs remain serial to preserve provider rate limits and manifest order.
     private func addonHomeCatalogs(
-        onCatalogLoaded: ((NuvioCatalog) -> Void)? = nil
+        onCatalogsUpdated: (([NuvioCatalog]) -> Void)? = nil
     ) async -> (catalogs: [NuvioCatalog], hadFailures: Bool) {
         let activeProfileID = ProfileSettings.activeProfileID
+        let manifestURLs = Self.configuredStreamAddonManifestURLs
+        let manifestHostGroups = Self.hostGroups(for: manifestURLs)
+        let showType = ProfileSettings.current.object(forKey: SettingsKey.homeCatalogShowType) as? Bool ?? true
+        let customTitles = TVHomeCatalogOrder.customCatalogTitles()
         let homeVisibility = TVHomeCatalogOrder.homeVisibilityContext()
-        var catalogs: [NuvioCatalog] = []
-        var reports: [String] = []
-        var hadFailures = false
+        let deletedCatalogKeys = TVHomeCatalogOrder.deletedCatalogKeys()
+        var manifests = Array<AddonManifest?>(repeating: nil, count: manifestURLs.count)
+        var reportsByManifest = Array<String?>(repeating: nil, count: manifestURLs.count)
         Self.homeAddonFetchDiagnostic = "loading"
 
-        for manifestURL in Self.configuredStreamAddonManifestURLs {
-            guard !Task.isCancelled else { break }
-            let resolvedManifest = await manifest(for: manifestURL)
-            guard !Task.isCancelled, ProfileSettings.activeProfileID == activeProfileID else { break }
-            guard let manifest = resolvedManifest else {
-                hadFailures = true
-                reports.append("\(manifestURL.host ?? "unknown"): manifest failed")
+        // Resolve manifests from at most three distinct hosts at once. Manifests on one host
+        // stay serial, so providers that share a rate limit never receive a burst.
+        await withTaskGroup(of: [(Int, AddonManifest?)].self) { group in
+            var nextGroup = 0
+            for _ in 0..<min(3, manifestHostGroups.count) {
+                let indices = manifestHostGroups[nextGroup]
+                nextGroup += 1
+                group.addTask {
+                    var loaded: [(Int, AddonManifest?)] = []
+                    for index in indices {
+                        guard !Task.isCancelled else { break }
+                        loaded.append((index, await self.manifest(for: manifestURLs[index])))
+                    }
+                    return loaded
+                }
+            }
+            while let hostManifests = await group.next() {
+                for (index, manifest) in hostManifests { manifests[index] = manifest }
+                guard nextGroup < manifestHostGroups.count else { continue }
+                let indices = manifestHostGroups[nextGroup]
+                nextGroup += 1
+                group.addTask {
+                    var loaded: [(Int, AddonManifest?)] = []
+                    for index in indices {
+                        guard !Task.isCancelled else { break }
+                        loaded.append((index, await self.manifest(for: manifestURLs[index])))
+                    }
+                    return loaded
+                }
+            }
+        }
+        guard !Task.isCancelled, ProfileSettings.activeProfileID == activeProfileID else {
+            return ([], false)
+        }
+
+        // Apply discovery/order snapshots on the parent task in configured manifest order.
+        var plans: [AddonHomeProviderPlan] = []
+        for (manifestIndex, manifestURL) in manifestURLs.enumerated() {
+            guard let manifest = manifests[manifestIndex] else {
+                reportsByManifest[manifestIndex] = "\(manifestURL.host ?? "unknown"): manifest failed"
                 continue
             }
-            guard manifest.id != Self.cinemetaAddonId else { continue }
-
-            let base = manifestURL.deletingLastPathComponent()
-            let addonDisplayName = Self.streamAddonDisplayName(for: manifestURL, manifestName: manifest.displayName)
-            let deletedCatalogKeys = TVHomeCatalogOrder.deletedCatalogKeys()
-            let manifestEligible = (manifest.catalogs ?? []).filter { catalog in
-                let settingsKey = TVHomeCatalogOrder.catalogSettingsKey(
-                    addonId: manifest.id,
-                    contentType: catalog.type,
-                    catalogId: catalog.id
-                )
-                let rowId = "addon_\(manifest.id)_\(catalog.type)_\(catalog.id)"
-                if deletedCatalogKeys.contains(settingsKey) || deletedCatalogKeys.contains(rowId) {
-                    return false
-                }
-                return catalog.eligibleForHome
-                    && (!catalog.requiresGenre || catalog.firstGenreOption != nil)
+            if let plan = makeAddonHomeProviderPlan(
+                manifestIndex: manifestIndex,
+                manifestURL: manifestURL,
+                manifest: manifest,
+                showType: showType,
+                customTitles: customTitles,
+                deletedCatalogKeys: deletedCatalogKeys,
+                homeVisibility: homeVisibility
+            ) {
+                plans.append(plan)
             }
-            let registeredRows = manifestEligible.map { catalog in
-                let settingsKey = TVHomeCatalogOrder.catalogSettingsKey(
-                    addonId: manifest.id,
-                    contentType: catalog.type,
-                    catalogId: catalog.id
-                )
-                return TVHomeCatalogOrder.SnapshotRow(
-                    id: "addon_\(manifest.id)_\(catalog.type)_\(catalog.id)",
-                    title: TVHomeCatalogOrder.catalogDisplayTitle(
-                        catalog.name ?? catalog.id,
-                        contentType: catalog.type,
-                        showType: ProfileSettings.current.object(forKey: SettingsKey.homeCatalogShowType) as? Bool ?? true,
-                        addonName: addonDisplayName,
-                        customTitle: TVHomeCatalogOrder.customTitle(forCatalogKey: settingsKey)
-                    ),
-                    addonName: addonDisplayName,
-                    addonId: manifest.id,
-                    contentType: catalog.type,
-                    catalogId: catalog.id,
-                    manifestURL: manifestURL.absoluteString,
-                    manifestShowInHome: catalog.showInHome,
-                    settingsKey: settingsKey,
-                    posterShape: catalog.posterShape
-                )
-            }
-            TVHomeCatalogOrder.replaceSnapshotRows(
-                forAddonID: manifest.id,
-                addonName: addonDisplayName,
-                with: registeredRows
-            )
+        }
 
-            // Keep discovery rows available in Settings, but do not fetch
-            // catalog contents for a provider hidden from Home as a group.
-            guard Self.isAddonVisibleOnHome(id: manifest.id, name: addonDisplayName) else {
-                continue
-            }
+        let providerHostGroups = Self.hostGroups(for: plans.map(\.manifestURL)).map { indices in
+            indices.map { plans[$0] }
+        }
+        var progressiveRows = Array(repeating: [NuvioCatalog?](), count: manifestURLs.count)
+        for plan in plans {
+            progressiveRows[plan.index] = Array(repeating: nil, count: plan.eligible.count)
+        }
+        let initialReportsByManifest = reportsByManifest
 
-            let eligible = manifestEligible.filter { catalog in
-                CatalogHomeVisibilityResolver.shouldInclude(
-                    addonID: manifest.id,
-                    contentType: catalog.type,
-                    catalogID: catalog.id,
-                    collectionSources: homeVisibility.collectionSources,
-                    manifestURL: manifestURL,
-                    explicitHomeKeys: homeVisibility.explicitHomeKeys,
-                    manifestShowInHome: catalog.showInHome,
-                    disabledHomeKeys: homeVisibility.disabledCatalogKeys
-                )
-            }
-
-            func load(_ catalog: AddonManifestCatalog) async -> NuvioCatalog? {
-                let metadataContext = Self.metadataCacheContext
-                do {
-                    let catalogGenre = catalog.requiresGenre ? catalog.firstGenreOption : nil
-                    let url = try StremioCatalogURLBuilder.url(
-                        baseURL: base,
-                        type: catalog.type,
-                        catalogId: catalog.id,
-                        genre: catalogGenre
-                    )
-                    let response: CinemetaCatalogResponse = try await fetch(
-                        url
-                    )
-                    let items = response.metas.map { $0.toMeta(fallbackType: catalog.type) }
-                    guard !items.isEmpty else { return nil }
-                    cacheMetadata(items, context: metadataContext)
-                    let catalogKey = TVHomeCatalogOrder.catalogSettingsKey(
-                        addonId: manifest.id,
-                        contentType: catalog.type,
-                        catalogId: catalog.id
-                    )
-                    let customTitle = TVHomeCatalogOrder.customTitle(forCatalogKey: catalogKey)
-                    let catalogName = TVHomeCatalogOrder.catalogDisplayTitle(
-                        catalog.name ?? catalog.id,
-                        contentType: catalog.type,
-                        showType: ProfileSettings.current.object(forKey: SettingsKey.homeCatalogShowType) as? Bool ?? true,
-                        addonName: addonDisplayName,
-                        customTitle: customTitle
-                    )
-                    return NuvioCatalog(
-                        id: "addon_\(manifest.id)_\(catalog.type)_\(catalog.id)",
-                        name: catalogName,
-                        description: catalogName,
-                        itemIds: items.map(\.id),
-                        items: items,
-                        contentType: catalog.type,
-                        catalogId: catalog.id,
-                        addonId: manifest.id,
-                        addonName: addonDisplayName,
-                        catalogGenre: catalogGenre,
-                        manifestURL: manifestURL.absoluteString,
-                        manifestShowInHome: catalog.showInHome,
-                        posterShape: catalog.posterShape ?? items.first(where: { $0.posterShape != nil })?.posterShape
-                    )
-                } catch {
-                    return nil
-                }
-            }
-
-            // BetterPosters rejects/limits a burst of all 13 catalog requests
-            // on some Apple TV networks, so keep requests ordered and serial.
-            // Publish each success, then retry only this manifest's missing rows.
-            var loadedForManifest = 0
-            var missingForManifest: [AddonManifestCatalog] = []
-            for catalog in eligible {
-                guard !Task.isCancelled else { break }
-                if let loaded = await load(catalog) {
-                    catalogs.append(loaded)
-                    loadedForManifest += 1
-                    onCatalogLoaded?(loaded)
-                } else if !Task.isCancelled {
-                    missingForManifest.append(catalog)
-                }
-            }
-
-            if !missingForManifest.isEmpty, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                var stillMissing: [AddonManifestCatalog] = []
-                for catalog in missingForManifest {
-                    guard !Task.isCancelled else { break }
-                    if let loaded = await load(catalog) {
-                        catalogs.append(loaded)
-                        loadedForManifest += 1
-                        onCatalogLoaded?(loaded)
-                    } else if !Task.isCancelled {
-                        stillMissing.append(catalog)
+        let (progressStream, progressContinuation) = AsyncStream.makeStream(of: AddonHomeCatalogProgress.self)
+        let workTask = Task { () -> AddonHomeLoadResult in
+            defer { progressContinuation.finish() }
+            var finalReportsByManifest = initialReportsByManifest
+            var firstPass = Array<AddonHomeProviderResult?>(repeating: nil, count: manifestURLs.count)
+            await withTaskGroup(of: [AddonHomeProviderResult].self) { group in
+                var nextGroup = 0
+                for _ in 0..<min(3, providerHostGroups.count) {
+                    let providers = providerHostGroups[nextGroup]
+                    nextGroup += 1
+                    group.addTask {
+                        await self.loadAddonHostFirstPass(
+                            providers,
+                            activeProfileID: activeProfileID,
+                            progress: progressContinuation
+                        )
                     }
                 }
-                missingForManifest = stillMissing
+                while let providerResults = await group.next() {
+                    for result in providerResults { firstPass[result.plan.index] = result }
+                    guard nextGroup < providerHostGroups.count else { continue }
+                    let providers = providerHostGroups[nextGroup]
+                    nextGroup += 1
+                    group.addTask {
+                        await self.loadAddonHostFirstPass(
+                            providers,
+                            activeProfileID: activeProfileID,
+                            progress: progressContinuation
+                        )
+                    }
+                }
+            }
+            guard !Task.isCancelled, ProfileSettings.activeProfileID == activeProfileID else {
+                return AddonHomeLoadResult(catalogs: [], hadFailures: false, diagnostic: "")
             }
 
-            hadFailures = hadFailures || !missingForManifest.isEmpty
-            reports.append(
-                "\(manifest.id): \(loadedForManifest)/\(eligible.count) loaded"
-                    + ", \((manifest.catalogs ?? []).count) declared"
-                    + ", failed \(missingForManifest.count)"
+            // Retry only missing rows, after all independent hosts complete their first pass.
+            let retryCandidates = firstPass.compactMap { $0 }.filter { !$0.missing.isEmpty }
+            let retryHostGroups = Self.hostGroups(for: retryCandidates.map { $0.plan.manifestURL }).map { indices in
+                indices.map { retryCandidates[$0] }
+            }
+            await withTaskGroup(of: [AddonHomeProviderResult].self) { group in
+                var nextGroup = 0
+                for _ in 0..<min(3, retryHostGroups.count) {
+                    let providers = retryHostGroups[nextGroup]
+                    nextGroup += 1
+                    group.addTask {
+                        await self.retryAddonHostMissingRows(
+                            providers,
+                            activeProfileID: activeProfileID,
+                            progress: progressContinuation
+                        )
+                    }
+                }
+                while let retryResults = await group.next() {
+                    for result in retryResults { firstPass[result.plan.index] = result }
+                    guard nextGroup < retryHostGroups.count else { continue }
+                    let providers = retryHostGroups[nextGroup]
+                    nextGroup += 1
+                    group.addTask {
+                        await self.retryAddonHostMissingRows(
+                            providers,
+                            activeProfileID: activeProfileID,
+                            progress: progressContinuation
+                        )
+                    }
+                }
+            }
+
+            let finalResults = firstPass.compactMap { $0 }
+            var catalogs: [NuvioCatalog] = []
+            var hadFailures = initialReportsByManifest.contains(where: { $0 != nil })
+            for result in finalResults {
+                catalogs.append(contentsOf: result.catalogs)
+                hadFailures = hadFailures || !result.missing.isEmpty
+                finalReportsByManifest[result.plan.index] =
+                    "\(result.plan.addonID): \(result.catalogs.count)/\(result.plan.eligible.count) loaded"
+                        + ", \(result.plan.declaredCatalogCount) declared"
+                        + ", failed \(result.missing.count)"
+            }
+            let reports = finalReportsByManifest.compactMap { $0 }
+            let diagnostic = reports.isEmpty ? "no add-on catalogs" : reports.joined(separator: "; ")
+            return AddonHomeLoadResult(
+                catalogs: orderedAddonCatalogs(catalogs),
+                hadFailures: hadFailures,
+                diagnostic: diagnostic
             )
         }
 
-        Self.homeAddonFetchDiagnostic = reports.isEmpty ? "no add-on catalogs" : reports.joined(separator: "; ")
-        return (orderedAddonCatalogs(catalogs), hadFailures)
+        let addonResult = await withTaskCancellationHandler {
+            var progressiveCount = 0
+            var lastPublishedCount = 0
+            var lastPublishedAt: UInt64?
+            for await event in progressStream {
+                guard progressiveRows.indices.contains(event.providerIndex),
+                      progressiveRows[event.providerIndex].indices.contains(event.rowIndex) else { continue }
+                progressiveRows[event.providerIndex][event.rowIndex] = event.catalog
+                progressiveCount += 1
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard lastPublishedAt == nil || now - (lastPublishedAt ?? 0) >= 1_500_000_000 else { continue }
+                lastPublishedAt = now
+                lastPublishedCount = progressiveCount
+                onCatalogsUpdated?(progressiveRows.flatMap { $0.compactMap { $0 } })
+            }
+            let result = await workTask.value
+            if progressiveCount != lastPublishedCount {
+                onCatalogsUpdated?(progressiveRows.flatMap { $0.compactMap { $0 } })
+            }
+            return result
+        } onCancel: {
+            workTask.cancel()
+            progressContinuation.finish()
+        }
+        Self.homeAddonFetchDiagnostic = addonResult.diagnostic
+        return (addonResult.catalogs, addonResult.hadFailures)
+    }
+
+    private static func hostGroups(for urls: [URL]) -> [[Int]] {
+        var hostOrder: [String] = []
+        var grouped: [String: [Int]] = [:]
+        for (index, url) in urls.enumerated() {
+            let host = url.host?.lowercased() ?? url.absoluteString
+            if grouped[host] == nil { hostOrder.append(host) }
+            grouped[host, default: []].append(index)
+        }
+        return hostOrder.compactMap { grouped[$0] }
+    }
+
+    private func makeAddonHomeProviderPlan(
+        manifestIndex: Int,
+        manifestURL: URL,
+        manifest: AddonManifest,
+        showType: Bool,
+        customTitles: [String: String],
+        deletedCatalogKeys: Set<String>,
+        homeVisibility: TVHomeCatalogOrder.HomeVisibilityContext
+    ) -> AddonHomeProviderPlan? {
+        guard manifest.id != Self.cinemetaAddonId else { return nil }
+        let addonDisplayName = Self.streamAddonDisplayName(for: manifestURL, manifestName: manifest.displayName)
+        let manifestEligible = (manifest.catalogs ?? []).filter { catalog in
+            let settingsKey = TVHomeCatalogOrder.catalogSettingsKey(
+                addonId: manifest.id,
+                contentType: catalog.type,
+                catalogId: catalog.id
+            )
+            let rowId = "addon_\(manifest.id)_\(catalog.type)_\(catalog.id)"
+            return !deletedCatalogKeys.contains(settingsKey)
+                && !deletedCatalogKeys.contains(rowId)
+                && catalog.eligibleForHome
+                && (!catalog.requiresGenre || catalog.firstGenreOption != nil)
+        }
+        let registeredRows = manifestEligible.map { catalog in
+            let settingsKey = TVHomeCatalogOrder.catalogSettingsKey(
+                addonId: manifest.id,
+                contentType: catalog.type,
+                catalogId: catalog.id
+            )
+            return TVHomeCatalogOrder.SnapshotRow(
+                id: "addon_\(manifest.id)_\(catalog.type)_\(catalog.id)",
+                title: TVHomeCatalogOrder.catalogDisplayTitle(
+                    catalog.name ?? catalog.id,
+                    contentType: catalog.type,
+                    showType: showType,
+                    addonName: addonDisplayName,
+                    customTitle: customTitles[settingsKey]
+                ),
+                addonName: addonDisplayName,
+                addonId: manifest.id,
+                contentType: catalog.type,
+                catalogId: catalog.id,
+                manifestURL: manifestURL.absoluteString,
+                manifestShowInHome: catalog.showInHome,
+                settingsKey: settingsKey,
+                posterShape: catalog.posterShape
+            )
+        }
+        let manifestCatalogKeys = (manifest.catalogs ?? []).map { catalog in
+            TVHomeCatalogOrder.catalogSettingsKey(
+                addonId: manifest.id,
+                contentType: catalog.type,
+                catalogId: catalog.id
+            )
+        }
+        TVHomeCatalogOrder.recordManifestCatalogOrder(manifestCatalogKeys, forManifestURL: manifestURL)
+        TVHomeCatalogOrder.replaceSnapshotRows(
+            forAddonID: manifest.id,
+            addonName: addonDisplayName,
+            with: registeredRows
+        )
+        guard Self.isAddonVisibleOnHome(id: manifest.id, name: addonDisplayName) else { return nil }
+
+        let eligible = manifestEligible.filter { catalog in
+            CatalogHomeVisibilityResolver.shouldInclude(
+                addonID: manifest.id,
+                contentType: catalog.type,
+                catalogID: catalog.id,
+                collectionSources: homeVisibility.collectionSources,
+                manifestURL: manifestURL,
+                explicitHomeKeys: homeVisibility.explicitHomeKeys,
+                manifestShowInHome: catalog.showInHome,
+                disabledHomeKeys: homeVisibility.disabledCatalogKeys
+            )
+        }
+        return AddonHomeProviderPlan(
+            index: manifestIndex,
+            manifestURL: manifestURL,
+            addonID: manifest.id,
+            displayName: addonDisplayName,
+            declaredCatalogCount: (manifest.catalogs ?? []).count,
+            eligible: eligible,
+            showType: showType,
+            customTitles: customTitles
+        )
+    }
+
+    private func discoverAddonHomeRows(
+        onUpdate: @escaping ([TVHomeSection]) -> Void
+    ) async -> (sections: [TVHomeSection], hadFailures: Bool, diagnostic: String) {
+        let activeProfileID = ProfileSettings.activeProfileID
+        let manifestURLs = Self.configuredStreamAddonManifestURLs
+        let hostGroups = Self.hostGroups(for: manifestURLs)
+        let showType = ProfileSettings.current.object(forKey: SettingsKey.homeCatalogShowType) as? Bool ?? true
+        let customTitles = TVHomeCatalogOrder.customCatalogTitles()
+        let deletedCatalogKeys = TVHomeCatalogOrder.deletedCatalogKeys()
+        let homeVisibility = TVHomeCatalogOrder.homeVisibilityContext()
+        var sectionsByManifest = Array<[TVHomeSection]?>(repeating: nil, count: manifestURLs.count)
+        var failures = Array<String?>(repeating: nil, count: manifestURLs.count)
+        var didPublish = false
+
+        let (events, continuation) = AsyncStream.makeStream(of: AddonManifestDiscoveryEvent.self)
+        let manifestTask = Task {
+            defer { continuation.finish() }
+            await withTaskGroup(of: Void.self) { group in
+                var nextGroup = 0
+                for _ in 0..<min(3, hostGroups.count) {
+                    let indices = hostGroups[nextGroup]
+                    nextGroup += 1
+                    group.addTask {
+                        for index in indices {
+                            guard !Task.isCancelled else { break }
+                            let url = manifestURLs[index]
+                            continuation.yield(AddonManifestDiscoveryEvent(
+                                index: index,
+                                manifestURL: url,
+                                manifest: await self.manifest(for: url)
+                            ))
+                        }
+                    }
+                }
+                while await group.next() != nil {
+                    guard nextGroup < hostGroups.count else { continue }
+                    let indices = hostGroups[nextGroup]
+                    nextGroup += 1
+                    group.addTask {
+                        for index in indices {
+                            guard !Task.isCancelled else { break }
+                            let url = manifestURLs[index]
+                            continuation.yield(AddonManifestDiscoveryEvent(
+                                index: index,
+                                manifestURL: url,
+                                manifest: await self.manifest(for: url)
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        await withTaskCancellationHandler {
+            for await event in events {
+                guard !Task.isCancelled, ProfileSettings.activeProfileID == activeProfileID else {
+                    manifestTask.cancel()
+                    break
+                }
+                guard let manifest = event.manifest else {
+                    failures[event.index] = "\(event.manifestURL.host ?? "unknown"): manifest failed"
+                    continue
+                }
+                guard let plan = makeAddonHomeProviderPlan(
+                    manifestIndex: event.index,
+                    manifestURL: event.manifestURL,
+                    manifest: manifest,
+                    showType: showType,
+                    customTitles: customTitles,
+                    deletedCatalogKeys: deletedCatalogKeys,
+                    homeVisibility: homeVisibility
+                ) else { continue }
+                sectionsByManifest[event.index] = addonHomeRowSections(for: plan)
+                didPublish = true
+                onUpdate(orderedAddonHomeRows(sectionsByManifest.compactMap { $0 }.flatMap { $0 }))
+            }
+        } onCancel: {
+            manifestTask.cancel()
+            continuation.finish()
+        }
+        await manifestTask.value
+
+        let sections = orderedAddonHomeRows(sectionsByManifest.compactMap { $0 }.flatMap { $0 })
+        if !didPublish { onUpdate(sections) }
+        let reports = failures.compactMap { $0 }
+        return (sections, !reports.isEmpty, reports.isEmpty ? "viewport descriptors ready" : reports.joined(separator: "; "))
+    }
+
+    private func addonHomeRowSections(for plan: AddonHomeProviderPlan) -> [TVHomeSection] {
+        let rows = plan.eligible.map { catalog -> TVHomeSection in
+            let settingsKey = TVHomeCatalogOrder.catalogSettingsKey(
+                addonId: plan.addonID,
+                contentType: catalog.type,
+                catalogId: catalog.id
+            )
+            let title = TVHomeCatalogOrder.catalogDisplayTitle(
+                catalog.name ?? catalog.id,
+                contentType: catalog.type,
+                showType: plan.showType,
+                addonName: plan.displayName,
+                customTitle: plan.customTitles[settingsKey]
+            )
+            return TVHomeSection(
+                id: "addon_\(plan.addonID)_\(catalog.type)_\(catalog.id)",
+                title: title,
+                items: [],
+                contentType: catalog.type,
+                catalogId: catalog.id,
+                addonId: plan.addonID,
+                addonName: plan.displayName,
+                catalogGenre: catalog.requiresGenre ? catalog.firstGenreOption : nil,
+                manifestURL: plan.manifestURL.absoluteString,
+                manifestShowInHome: catalog.showInHome,
+                posterShape: catalog.posterShape,
+                isLoadingPlaceholder: true
+            )
+        }
+        return orderedAddonHomeRows(rows)
+    }
+
+    private func orderedAddonHomeRows(_ rows: [TVHomeSection]) -> [TVHomeSection] {
+        var sectionsByID: [String: TVHomeSection] = [:]
+        let catalogs = rows.map { row -> NuvioCatalog in
+            sectionsByID[row.id] = row
+            return NuvioCatalog(
+                id: row.id,
+                name: row.title,
+                description: row.title,
+                itemIds: [],
+                items: [],
+                contentType: row.contentType,
+                catalogId: row.catalogId,
+                addonId: row.addonId,
+                addonName: row.addonName,
+                catalogGenre: row.catalogGenre,
+                manifestURL: row.manifestURL,
+                manifestShowInHome: row.manifestShowInHome,
+                posterShape: row.posterShape
+            )
+        }
+        return orderedAddonCatalogs(catalogs).compactMap { sectionsByID[$0.id] }
+    }
+
+    private func loadAddonHostFirstPass(
+        _ providers: [AddonHomeProviderPlan],
+        activeProfileID: String?,
+        progress: AsyncStream<AddonHomeCatalogProgress>.Continuation
+    ) async -> [AddonHomeProviderResult] {
+        var results: [AddonHomeProviderResult] = []
+        for plan in providers {
+            guard !Task.isCancelled, ProfileSettings.activeProfileID == activeProfileID else { break }
+            var loaded: [NuvioCatalog] = []
+            var missing: [AddonManifestCatalog] = []
+            for (rowIndex, catalog) in plan.eligible.enumerated() {
+                guard !Task.isCancelled, ProfileSettings.activeProfileID == activeProfileID else { break }
+                if let row = await loadAddonHomeCatalog(catalog, provider: plan) {
+                    loaded.append(row)
+                    progress.yield(AddonHomeCatalogProgress(providerIndex: plan.index, rowIndex: rowIndex, catalog: row))
+                } else if !Task.isCancelled {
+                    missing.append(catalog)
+                }
+            }
+            results.append(AddonHomeProviderResult(plan: plan, catalogs: loaded, missing: missing))
+        }
+        return results
+    }
+
+    private func retryAddonHostMissingRows(
+        _ providers: [AddonHomeProviderResult],
+        activeProfileID: String?,
+        progress: AsyncStream<AddonHomeCatalogProgress>.Continuation
+    ) async -> [AddonHomeProviderResult] {
+        var results: [AddonHomeProviderResult] = []
+        for var provider in providers {
+            guard !Task.isCancelled, ProfileSettings.activeProfileID == activeProfileID else { break }
+            var rowRank: [String: Int] = [:]
+            for (index, catalog) in provider.plan.eligible.enumerated() {
+                let key = "\(catalog.type)\u{1F}\(catalog.id)"
+                if rowRank[key] == nil { rowRank[key] = index }
+            }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            var stillMissing: [AddonManifestCatalog] = []
+            for catalog in provider.missing {
+                guard !Task.isCancelled, ProfileSettings.activeProfileID == activeProfileID else { break }
+                if let row = await loadAddonHomeCatalog(catalog, provider: provider.plan) {
+                    provider.catalogs.append(row)
+                    if let rowIndex = rowRank["\(catalog.type)\u{1F}\(catalog.id)"] {
+                        progress.yield(AddonHomeCatalogProgress(providerIndex: provider.plan.index, rowIndex: rowIndex, catalog: row))
+                    }
+                } else if !Task.isCancelled {
+                    stillMissing.append(catalog)
+                }
+            }
+            provider.missing = stillMissing
+            provider.catalogs.sort { lhs, rhs in
+                let lhsIndex = rowRank["\(lhs.contentType ?? "")\u{1F}\(lhs.catalogId ?? "")"] ?? Int.max
+                let rhsIndex = rowRank["\(rhs.contentType ?? "")\u{1F}\(rhs.catalogId ?? "")"] ?? Int.max
+                return lhsIndex < rhsIndex
+            }
+            results.append(provider)
+        }
+        return results
+    }
+
+    private func loadAddonHomeCatalog(
+        _ catalog: AddonManifestCatalog,
+        provider: AddonHomeProviderPlan
+    ) async -> NuvioCatalog? {
+        let metadataContext = Self.metadataCacheContext
+        do {
+            let genre = catalog.requiresGenre ? catalog.firstGenreOption : nil
+            let url = try StremioCatalogURLBuilder.url(
+                baseURL: provider.manifestURL.deletingLastPathComponent(),
+                type: catalog.type,
+                catalogId: catalog.id,
+                genre: genre
+            )
+            let response: CinemetaCatalogResponse = try await fetch(url)
+            let items = response.metas.map { $0.toMeta(fallbackType: catalog.type) }
+            guard !items.isEmpty else { return nil }
+            cacheMetadata(items, context: metadataContext)
+            let key = TVHomeCatalogOrder.catalogSettingsKey(
+                addonId: provider.addonID,
+                contentType: catalog.type,
+                catalogId: catalog.id
+            )
+            let title = TVHomeCatalogOrder.catalogDisplayTitle(
+                catalog.name ?? catalog.id,
+                contentType: catalog.type,
+                showType: provider.showType,
+                addonName: provider.displayName,
+                customTitle: provider.customTitles[key]
+            )
+            return NuvioCatalog(
+                id: "addon_\(provider.addonID)_\(catalog.type)_\(catalog.id)",
+                name: title,
+                description: title,
+                itemIds: items.map(\.id),
+                items: items,
+                contentType: catalog.type,
+                catalogId: catalog.id,
+                addonId: provider.addonID,
+                addonName: provider.displayName,
+                catalogGenre: genre,
+                manifestURL: provider.manifestURL.absoluteString,
+                manifestShowInHome: catalog.showInHome,
+                posterShape: catalog.posterShape ?? items.first(where: { $0.posterShape != nil })?.posterShape
+            )
+        } catch {
+            return nil
+        }
     }
 
     private func orderedAddonCatalogs(_ catalogs: [NuvioCatalog]) -> [NuvioCatalog] {
+        guard !TVHomeCatalogOrder.isFollowAddonOrderEnabled() else { return catalogs }
         // Order the add-on rows to match the account's Home layout. Rows the
         // account hasn't placed keep their natural (manifest) order, after the
         // placed ones — mirroring the phone/Google-TV apps.
@@ -1208,8 +1763,11 @@ final class CinemetaCatalogRepository: CatalogRepository {
     }
 
     func getMetadata(id: String, type: String) async throws -> NuvioMeta {
-        if let jellyfinMeta = await JellyfinLibraryIndex.shared.meta(forContentId: id) {
+        if let jellyfinMeta = await JellyfinLibraryIndex.shared.metaForDetails(forContentId: id) {
             return jellyfinMeta
+        }
+        if let plexMeta = await PlexLibraryIndex.shared.meta(forContentId: id) {
+            return plexMeta
         }
         let cached = cachedMetadata(for: id)
         if let cached, isCachedFullMetadata(id: id) {
@@ -1223,6 +1781,9 @@ final class CinemetaCatalogRepository: CatalogRepository {
         if let jellyfinMeta = await JellyfinLibraryIndex.shared.meta(forContentId: id) {
             return jellyfinMeta
         }
+        if let plexMeta = await PlexLibraryIndex.shared.meta(forContentId: id) {
+            return plexMeta
+        }
         // A catalog can report `type: movie` while its nonempty videos prove
         // that it is a series. Keep that inference while replacing the cache,
         // otherwise refresh falls back to the wrong Cinemeta endpoint.
@@ -1233,6 +1794,12 @@ final class CinemetaCatalogRepository: CatalogRepository {
 
     private func loadMetadata(id: String, type: String, cachedIsSeriesHint: Bool? = nil) async throws -> NuvioMeta {
         let metadataContext = Self.metadataCacheContext
+        // Settings → Integrations → AniList: `anilist:` titles come straight from AniList,
+        // before add-ons that also serve them.
+        if AniListService.isAniListTitle(id), let aniListMeta = try await AniListService.metadata(id: id) {
+            cacheMetadata(aniListMeta, requestedID: id, context: metadataContext)
+            return aniListMeta
+        }
         // Query the correct endpoint based on the caller-provided type. The
         // Details screen uses a fresh repository (empty cache) so this always
         // fetches the full /meta payload — real episodes and per-episode ratings.
@@ -1244,9 +1811,19 @@ final class CinemetaCatalogRepository: CatalogRepository {
 
         // Map tmdb:123 → imdb when TMDB is configured so Cinemeta can resolve.
         if id.hasPrefix("tmdb:"),
-           let tmdbNum = Int(id.dropFirst(5)),
-           let imdb = await Self.resolveImdbFromTmdb(tmdbId: tmdbNum, type: metaType) {
-            resolvedId = imdb
+           let tmdbNum = Int(id.dropFirst(5)) {
+            if let cachedImdb = cachedMetadata(for: id)?.imdbId, cachedImdb.hasPrefix("tt") {
+                resolvedId = cachedImdb
+            } else if let cachedImdb = Self.cachedImdb(forTmdbId: tmdbNum, type: metaType) {
+                resolvedId = cachedImdb
+            } else if let imdb = await Self.resolveImdbFromTmdb(tmdbId: tmdbNum, type: metaType) {
+                resolvedId = imdb
+            } else if let cachedTitle = cachedMetadata(for: id)?.name, !cachedTitle.isEmpty {
+                if let searchImdb = await Self.resolveImdbFromCinemetaSearch(title: cachedTitle, year: cachedMetadata(for: id)?.year, type: metaType) {
+                    resolvedId = searchImdb
+                    Self.cacheImdb(searchImdb, forTmdbId: tmdbNum, type: metaType)
+                }
+            }
         }
 
         // Same for simkl:123. Simkl's recommendation payload carries only its
@@ -1258,6 +1835,15 @@ final class CinemetaCatalogRepository: CatalogRepository {
                type: metaType
            ) {
             resolvedId = imdb
+        }
+
+        if id.hasPrefix("trakt:") {
+            let slug = String(id.dropFirst(6))
+            if let cachedImdb = cachedMetadata(for: id)?.imdbId, cachedImdb.hasPrefix("tt") {
+                resolvedId = cachedImdb
+            } else if let imdb = await TraktDetailsService.resolveImdbFromSlug(slug, isSeries: isSeries) {
+                resolvedId = imdb
+            }
         }
 
         if id.hasPrefix("wetrakr:"),
@@ -1298,35 +1884,44 @@ final class CinemetaCatalogRepository: CatalogRepository {
         }
 
         if !addonURLs.isEmpty {
-            let addonResult: NuvioMeta? = await withTaskGroup(of: NuvioMeta?.self) { group in
-                for (metaURL, candidateType) in addonURLs {
+            let addonResult = await withTaskGroup(of: (Int, NuvioMeta?).self, returning: NuvioMeta?.self) { group in
+                for (index, (metaURL, candidateType)) in addonURLs.enumerated() {
                     group.addTask { [self] in
                         do {
                             let response: CinemetaMetaResponse = try await self.fetch(metaURL)
-                            let meta = await TmdbDetailsService.localizedMetadata(
-                                for: response.meta.toMeta(fallbackType: candidateType)
-                            )
-                            return meta
+                            return (index, response.meta.toMeta(fallbackType: candidateType))
                         } catch {
-                            return nil
+                            return (index, nil)
                         }
                     }
                 }
-                for await result in group {
-                    if let result {
-                        return result
+
+                // A faster fallback must wait until the add-ons ahead of it have failed.
+                var results = [NuvioMeta?](repeating: nil, count: addonURLs.count)
+                var finished = [Bool](repeating: false, count: addonURLs.count)
+                var next = 0
+                for await (index, meta) in group {
+                    results[index] = meta
+                    finished[index] = true
+                    while next < finished.count && finished[next] {
+                        if let result = results[next] {
+                            group.cancelAll()
+                            return result
+                        }
+                        next += 1
                     }
                 }
                 return nil
             }
             if let addonResult {
-                cacheMetadata(addonResult, requestedID: id, context: metadataContext)
-                return addonResult
+                let localized = await TmdbDetailsService.localizedMetadata(for: addonResult)
+                cacheMetadata(localized, requestedID: id, context: metadataContext)
+                return localized
             }
         }
 
         // 2. Query upstream Cinemeta if enabled
-        if !isLive, Self.isCinemetaEnabled, let resolvedCanonicalImdbID {
+        if !isLive, Self.isCinemetaMetadataEnabled, let resolvedCanonicalImdbID {
             for candidateType in Self.cinemetaMetadataTypesToTry(
                 primaryType: metaType,
                 canonicalImdbID: resolvedCanonicalImdbID
@@ -1362,8 +1957,18 @@ final class CinemetaCatalogRepository: CatalogRepository {
                     }
 
                     let meta = await TmdbDetailsService.localizedMetadata(for: rawMeta)
-                    cacheMetadata(meta, requestedID: id, context: metadataContext)
-                    return meta
+                    var resolvedResult = meta
+                    if resolvedResult.imdbId == nil {
+                        resolvedResult = resolvedResult.withImdbId(resolvedCanonicalImdbID)
+                    }
+                    if resolvedResult.tmdbId == nil, id.hasPrefix("tmdb:"), let tmdbNum = Int(id.dropFirst(5)) {
+                        resolvedResult = resolvedResult.withTmdbId(tmdbNum)
+                    }
+                    if let imdb = resolvedResult.imdbId, imdb.hasPrefix("tt"), id.hasPrefix("tmdb:"), let tmdbNum = Int(id.dropFirst(5)) {
+                        Self.cacheImdb(imdb, forTmdbId: tmdbNum, type: metaType)
+                    }
+                    cacheMetadata(resolvedResult, requestedID: id, context: metadataContext)
+                    return resolvedResult
                 } catch {
                     lastError = error
                 }
@@ -1372,40 +1977,53 @@ final class CinemetaCatalogRepository: CatalogRepository {
 
         // If no /meta endpoint returned a response, check if the item was already cached from a catalog
         if let cached = cachedMetadata(for: id) ?? cachedMetadata(for: resolvedId) {
-            return await TmdbDetailsService.localizedMetadata(for: cached)
+            var localized = await TmdbDetailsService.localizedMetadata(for: cached)
+            if localized.imdbId == nil, let resolvedCanonicalImdbID {
+                localized = localized.withImdbId(resolvedCanonicalImdbID)
+            }
+            if localized.tmdbId == nil, id.hasPrefix("tmdb:"), let tmdbNum = Int(id.dropFirst(5)) {
+                localized = localized.withTmdbId(tmdbNum)
+            }
+            if let imdb = localized.imdbId, imdb.hasPrefix("tt"), id.hasPrefix("tmdb:"), let tmdbNum = Int(id.dropFirst(5)) {
+                Self.cacheImdb(imdb, forTmdbId: tmdbNum, type: metaType)
+            }
+            cacheMetadata(localized, requestedID: id, context: metadataContext)
+            return localized
         }
 
         // For Live TV / channel items or non-IMDb streams where the add-on provides streams
-        // but no dedicated /meta endpoint, synthesize a fallback NuvioMeta so details and playback can proceed.
-        if isLive || !resolvedId.hasPrefix("tt") {
-            let fallbackMeta = NuvioMeta(
-                id: id,
-                name: Self.fallbackTitle(forId: id),
-                description: nil,
-                posterUrl: nil,
-                backgroundUrl: nil,
-                logoUrl: nil,
-                imdbId: resolvedId.hasPrefix("tt") ? resolvedId : nil,
-                tmdbId: nil,
-                type: type,
-                year: nil,
-                genres: nil,
-                rating: nil,
-                releaseInfo: nil,
-                runtime: nil,
-                cast: nil,
-                director: nil,
-                writer: nil,
-                certification: nil,
-                country: nil,
-                released: nil,
-                status: nil,
-                videos: nil,
-                trailerYtIds: nil,
-                externalRatings: nil
-            )
-            cacheMetadata(fallbackMeta, requestedID: id, context: metadataContext)
-            return fallbackMeta
+        // but no dedicated /meta endpoint, or when Cinemeta is down/disabled, synthesize fallback
+        // NuvioMeta so details and playback can proceed instead of failing.
+        let fallbackMeta = NuvioMeta(
+            id: id,
+            name: Self.fallbackTitle(forId: id),
+            description: nil,
+            posterUrl: resolvedId.hasPrefix("tt") ? "https://images.metahub.space/poster/small/\(resolvedId)/img" : nil,
+            backgroundUrl: nil,
+            logoUrl: nil,
+            imdbId: resolvedId.hasPrefix("tt") ? resolvedId : nil,
+            tmdbId: id.hasPrefix("tmdb:") ? Int(id.dropFirst(5)) : nil,
+            type: type,
+            year: nil,
+            genres: nil,
+            rating: nil,
+            releaseInfo: nil,
+            runtime: nil,
+            cast: nil,
+            director: nil,
+            writer: nil,
+            certification: nil,
+            country: nil,
+            released: nil,
+            status: nil,
+            videos: nil,
+            trailerYtIds: nil,
+            externalRatings: nil
+        )
+        let enrichedFallback = await TmdbDetailsService.localizedMetadata(for: fallbackMeta)
+        if enrichedFallback.name != Self.fallbackTitle(forId: id) || isLive || !resolvedId.hasPrefix("tt") {
+            cacheMetadata(enrichedFallback, requestedID: id, context: metadataContext)
+            return enrichedFallback
         }
 
         throw lastError ?? URLError(.badServerResponse)
@@ -1428,13 +2046,13 @@ final class CinemetaCatalogRepository: CatalogRepository {
     private static var tmdbToImdbCache: [String: String] = [:]
     private static let tmdbToImdbLock = NSLock()
 
-    private static func cachedImdb(forTmdbId tmdbId: Int, type: String) -> String? {
+    static func cachedImdb(forTmdbId tmdbId: Int, type: String) -> String? {
         tmdbToImdbLock.lock()
         defer { tmdbToImdbLock.unlock() }
         return tmdbToImdbCache["\(tmdbId):\(type)"]
     }
 
-    private static func cacheImdb(_ imdbId: String, forTmdbId tmdbId: Int, type: String) {
+    static func cacheImdb(_ imdbId: String, forTmdbId tmdbId: Int, type: String) {
         tmdbToImdbLock.lock()
         defer { tmdbToImdbLock.unlock() }
         tmdbToImdbCache["\(tmdbId):\(type)"] = imdbId
@@ -1447,28 +2065,79 @@ final class CinemetaCatalogRepository: CatalogRepository {
         if let cached = cachedImdb(forTmdbId: tmdbId, type: primaryMedia) {
             return cached
         }
-        let apiKey = ProfileSettings.current.string(forKey: SettingsKey.tmdbApiKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let apiKey: String = {
+            if let key = ProviderCredentialStore.string(forKey: SettingsKey.tmdbApiKey, in: ProfileSettings.current)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+                return key
+            }
+            if let key = TmdbDetailsService.currentApiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+                return key
+            }
+            return ""
+        }()
         // A TMDB-backed collection is an explicit source choice, independent
         // of whether optional Details enrichment is enabled.
-        guard !apiKey.isEmpty else { return nil }
-        let fallbackMedia = primaryMedia == "tv" ? "movie" : "tv"
-        for media in [primaryMedia, fallbackMedia] {
-            var components = URLComponents(string: "https://api.themoviedb.org/3/\(media)/\(tmdbId)/external_ids")!
-            components.queryItems = [URLQueryItem(name: "api_key", value: apiKey)]
-            guard let url = components.url,
-                  let (data, response) = try? await Self.networkSession.data(from: url),
-                  let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let imdb = json["imdb_id"] as? String,
-                  imdb.hasPrefix("tt") else {
-                continue
+        if !apiKey.isEmpty {
+            let fallbackMedia = primaryMedia == "tv" ? "movie" : "tv"
+            for media in [primaryMedia, fallbackMedia] {
+                var components = URLComponents(string: "https://api.themoviedb.org/3/\(media)/\(tmdbId)/external_ids")!
+                components.queryItems = [URLQueryItem(name: "api_key", value: apiKey)]
+                guard let url = components.url,
+                      let (data, response) = try? await Self.networkSession.data(from: url),
+                      let http = response as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let imdb = json["imdb_id"] as? String,
+                      imdb.hasPrefix("tt") else {
+                    continue
+                }
+                cacheImdb(imdb, forTmdbId: tmdbId, type: primaryMedia)
+                return imdb
             }
+        }
+        if let imdb = await TraktDetailsService.resolveImdbID(tmdbId: tmdbId, isSeries: isSeriesType(type)) {
             cacheImdb(imdb, forTmdbId: tmdbId, type: primaryMedia)
             return imdb
         }
         return nil
+    }
+
+    static func resolveImdbFromCinemetaSearch(title: String, year: Int?, type: String) async -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let url = try? StremioCatalogURLBuilder.url(
+            baseURL: URL(string: "https://v3-cinemeta.strem.io")!,
+            type: type,
+            catalogId: "top",
+            skip: nil,
+            search: trimmed,
+            genre: nil
+        ) else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 6
+        request.setValue("Mozilla/5.0 (AppleTV; tvOS 18.0) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await networkSession.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let catalog = try? JSONDecoder().decode(CinemetaCatalogResponse.self, from: data) else {
+            return nil
+        }
+        let cleanTitle = trimmed.lowercased()
+        let metas = catalog.metas.map { $0.toMeta(fallbackType: type) }
+        for item in metas {
+            let itemImdb = item.imdbId ?? (item.id.hasPrefix("tt") ? item.id : nil)
+            guard let canonicalImdb = itemImdb.flatMap(NuvioMeta.canonicalImdbID(from:)) else { continue }
+            let itemTitle = item.name.lowercased()
+            if itemTitle == cleanTitle {
+                if let year, let itemYear = item.year {
+                    if abs(itemYear - year) <= 1 {
+                        return canonicalImdb
+                    }
+                } else {
+                    return canonicalImdb
+                }
+            }
+        }
+        return metas.compactMap { $0.imdbId.flatMap(NuvioMeta.canonicalImdbID(from:)) ?? NuvioMeta.canonicalImdbID(from: $0.id) }.first
     }
 
     private static func isSeriesType(_ type: String) -> Bool {
@@ -1517,10 +2186,29 @@ final class CinemetaCatalogRepository: CatalogRepository {
     }
 
     static func configuredStreamAddonManifestURLs(in defaults: UserDefaults) -> [URL] {
-        configuredStreamAddonPreferences(in: defaults).compactMap { preference in
+        let preferences = configuredStreamAddonPreferences(in: defaults)
+        let installed = preferences.compactMap { preference -> URL? in
             guard preference.enabled else { return nil }
             return normalizedManifestURL(from: preference.url)
         }
+        // Plugins with catalogs, metadata or ratings act as add-ons that exist
+        // only on this Apple TV, and the AIOStreams addon
+        // running on it; never part of the synced add-on list.
+        let plugins = PluginAddonRegistry.shared.manifestURLs
+        let aio = AIOStreamsHost.aioAddonURLs(besides: installed)
+        // The AIOStreams addon at the place it was moved to in Settings → Add-ons;
+        // never moved, after everything as before.
+        if !aio.isEmpty,
+           let index = AIOStreamsHost.addonInsertionIndex(
+               installed: installed,
+               configured: preferences.compactMap { normalizedManifestURL(from: $0.url) },
+               placedBefore: AIOStreamsHost.addonPlacedBefore(in: defaults)
+           ) {
+            var ordered = installed
+            ordered.insert(contentsOf: aio, at: index)
+            return ordered + plugins
+        }
+        return installed + plugins + aio
     }
 
     static func configuredStreamAddonPreferences(in defaults: UserDefaults = ProfileSettings.current) -> [StreamAddonPreference] {
@@ -1772,9 +2460,22 @@ final class CinemetaCatalogRepository: CatalogRepository {
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let task = Task {
                 let addons = await self.configuredSubtitleAddons(id: id, type: type)
+                let pluginQuery = PluginSubtitleDiscovery.Query(
+                    type: subtitleType,
+                    videoID: id,
+                    videoHash: videoHash,
+                    videoSize: videoSize,
+                    filename: filename
+                )
+                let pluginProviders = await PluginSubtitleDiscovery.providers(for: pluginQuery)
                 var accumulated: [NuvioSubtitle] = []
 
                 await withTaskGroup(of: [NuvioSubtitle].self) { group in
+                    // Subtitle plugins (Settings → Plugins) beside the add-ons.
+                    for provider in pluginProviders {
+                        group.addTask { await PluginSubtitleDiscovery.subtitles(from: provider, query: pluginQuery) }
+                    }
+
                     for addon in addons {
                         // 1. Fast base ID-query endpoint (instant cache response < 300ms)
                         if let baseURL = addon.subtitleURL(type: subtitleType, id: id) {
@@ -1956,6 +2657,8 @@ final class CinemetaCatalogRepository: CatalogRepository {
         guard !trimmed.isEmpty else {
             return CatalogSearchOutcome(results: [], isComplete: true)
         }
+        // Settings → Integrations → AniList: anime straight from AniList, beside the add-ons.
+        async let aniListSearch = AniListService.search(trimmed)
 
         struct SearchTarget {
             let addonName: String
@@ -2027,9 +2730,14 @@ final class CinemetaCatalogRepository: CatalogRepository {
 
         // Do not silently re-enable Cinemeta when the user explicitly disabled it.
         guard !targets.isEmpty else {
-            let isComplete = missingManifestCount == 0
+            let aniListOnly = await aniListSearch
+            if !aniListOnly.items.isEmpty {
+                cacheMetadata(aniListOnly.items, context: metadataContext)
+                return CatalogSearchOutcome(results: aniListOnly.items, isComplete: missingManifestCount == 0)
+            }
+            let isComplete = missingManifestCount == 0 && !aniListOnly.failed
             let reason: CatalogSearchReason
-            if missingManifestCount > 0 {
+            if missingManifestCount > 0 || aniListOnly.failed {
                 reason = .requestFailed
             } else if decodedAddonSourceCount == 0 && !cinemetaVisible {
                 reason = .noActiveAddons
@@ -2105,10 +2813,18 @@ final class CinemetaCatalogRepository: CatalogRepository {
         // Background enrichment (SearchResultEnrichment) handles artwork & TMDB localization
         // asynchronously for visible cards without blocking the search spinner.
         let failedTargetCount = targetResults.filter { !$0.succeeded }.count
-        let rawResults = targetResults.flatMap { $0.items }
-        let deduplicated = Self.deduplicatedSearchResults(rawResults)
+        let aniListResults = await aniListSearch
+        var addonResults = targetResults.flatMap { $0.items }
+        if AniListSettings.hidesCinemetaDuplicates, !aniListResults.items.isEmpty {
+            // Cinemeta's copy of an anime AniList found too.
+            addonResults.removeAll { $0.isFromAddon != true && aniListResults.matches($0) }
+        }
+        // AniList's cards keep their own id and nothing else: merging them with an add-on's
+        // copy would hand them its IMDb id.
+        let deduplicated = aniListResults.items + Self.deduplicatedSearchResults(addonResults)
         cacheMetadata(deduplicated, context: metadataContext)
-        let isComplete = missingManifestCount == 0 && failedTargetCount == 0
+        // A search AniList didn't answer is not kept, so asking again reaches AniList.
+        let isComplete = missingManifestCount == 0 && failedTargetCount == 0 && !aniListResults.failed
         logCatalogSearchOutcome(
             configuredManifests: configuredManifestCount,
             decodedManifests: decodedManifestCount,
@@ -2237,6 +2953,7 @@ final class CinemetaCatalogRepository: CatalogRepository {
                         status: existing.status ?? item.status,
                         videos: existing.videos ?? item.videos,
                         trailerYtIds: existing.trailerYtIds ?? item.trailerYtIds,
+                        trailerStreams: existing.trailerStreams ?? item.trailerStreams,
                         externalRatings: existing.externalRatings ?? item.externalRatings,
                         posterShape: resolvedPosterShape,
                         isFromAddon: resolvedIsFromAddon,
@@ -2405,7 +3122,30 @@ final class CinemetaCatalogRepository: CatalogRepository {
         skip: Int,
         genre: String?
     ) async throws -> CatalogPage {
+        try await browseCatalog(
+            addonId: addonId,
+            manifestURL: nil,
+            contentType: contentType,
+            catalogId: catalogId,
+            skip: skip,
+            genre: genre
+        )
+    }
+
+    func browseCatalog(
+        addonId: String?,
+        manifestURL: String?,
+        contentType: String,
+        catalogId: String,
+        skip: Int,
+        genre: String?
+    ) async throws -> CatalogPage {
         let metadataContext = Self.metadataCacheContext
+        if addonId == AniListService.addonID {
+            let page = await AniListService.browse(catalogId: catalogId, skip: skip, genre: genre)
+            cacheMetadata(page.items, context: metadataContext)
+            return page
+        }
         if addonId == "simkl" || (addonId == nil && catalogId == "plantowatch") {
             let allItems = await SimklLibraryService.fetchPlanToWatchItems(
                 type: contentType,
@@ -2422,7 +3162,10 @@ final class CinemetaCatalogRepository: CatalogRepository {
         }
 
         let sourceBaseURL: URL
-        if let addonId, !addonId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let installed = Self.installedManifestURL(manifestURL) {
+            // The install the first page came from, as the first page used it.
+            sourceBaseURL = installed.deletingLastPathComponent()
+        } else if let addonId, !addonId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             guard let resolved = await baseURL(
                 forAddonId: addonId,
                 contentType: contentType,
@@ -2718,6 +3461,28 @@ final class CinemetaCatalogRepository: CatalogRepository {
         isCinemetaEnabled(in: ProfileSettings.current)
     }
 
+    /// Cinemeta metadata (/meta) resolution is enabled by default for canonical IMDb titles,
+    /// even when custom stream add-on catalogs are installed without Cinemeta on the Home screen.
+    /// It is disabled only when explicitly disabled via SettingsKey.cinemetaDisabled or when
+    /// Cinemeta is present in preferences with enabled = false.
+    static func isCinemetaMetadataEnabled(in defaults: UserDefaults = ProfileSettings.current) -> Bool {
+        if defaults.bool(forKey: SettingsKey.cinemetaDisabled) {
+            return false
+        }
+        let manifestURL = "https://v3-cinemeta.strem.io/manifest.json"
+        let preferences = configuredStreamAddonPreferences(in: defaults)
+        if let preference = preferences.first(where: {
+            normalizedManifestURL(from: $0.url)?.absoluteString == manifestURL
+        }) {
+            return preference.enabled
+        }
+        return true
+    }
+
+    static var isCinemetaMetadataEnabled: Bool {
+        isCinemetaMetadataEnabled(in: ProfileSettings.current)
+    }
+
     static func setCinemetaDisabled(_ disabled: Bool, in defaults: UserDefaults = ProfileSettings.current) {
         defaults.set(disabled, forKey: SettingsKey.cinemetaDisabled)
     }
@@ -2779,6 +3544,32 @@ final class CinemetaCatalogRepository: CatalogRepository {
         return items
     }
 
+    /// `manifestURL` when it's still one of the enabled add-ons, so a row
+    /// kept from before an add-on was removed, disabled or reconfigured isn't
+    /// sent to an install the viewer no longer uses.
+    private static func installedManifestURL(_ manifestURL: String?) -> URL? {
+        guard let raw = manifestURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+              let url = URL(string: raw),
+              url.lastPathComponent.lowercased() == "manifest.json" else { return nil }
+        let enabled = Set(configuredStreamAddonManifestURLs.map(\.absoluteString))
+        return enabled.contains(url.absoluteString) ? url : nil
+    }
+
+    /// Whether `manifest` lists the catalog (id, or the part before a comma,
+    /// and an equivalent type when one is given).
+    private static func manifest(_ manifest: AddonManifest, hasCatalog catalogId: String, contentType: String?) -> Bool {
+        guard let catalogs = manifest.catalogs else { return false }
+        let baseCatalogId = catalogId.components(separatedBy: ",").first ?? catalogId
+        return catalogs.contains { cat in
+            let idMatches = cat.id.caseInsensitiveCompare(catalogId) == .orderedSame ||
+                            cat.id.caseInsensitiveCompare(baseCatalogId) == .orderedSame
+            let typeMatches = contentType.map {
+                cat.type.caseInsensitiveCompare($0) == .orderedSame || AddonTransportUrls.isTypeEquivalent(cat.type, $0)
+            } ?? true
+            return idMatches && typeMatches
+        }
+    }
+
     private func baseURL(
         forAddonId addonId: String?,
         contentType: String? = nil,
@@ -2822,7 +3613,12 @@ final class CinemetaCatalogRepository: CatalogRepository {
             candidateManifestURLs.append(u)
         }
 
-        // 4. Match by manifest.id or manifest URL
+        // 4. Match by manifest.id or manifest URL. The same add-on can be
+        // installed more than once with different configurations (lists,
+        // tokens), and every copy reports the same manifest.id. Prefer the
+        // copy that has this catalog: asking another copy for a later page
+        // fails, and the row or grid stops loading after its first page.
+        var firstIdMatch: URL?
         for manifestURL in candidateManifestURLs {
             if manifestURL.absoluteString == raw ||
                manifestURL.deletingLastPathComponent().absoluteString == raw {
@@ -2833,10 +3629,17 @@ final class CinemetaCatalogRepository: CatalogRepository {
                    (manifest.id == raw ||
                     manifest.id.caseInsensitiveCompare(raw) == .orderedSame ||
                     (extractedManifestId != nil && manifest.id.caseInsensitiveCompare(extractedManifestId!) == .orderedSame)) {
-                    return manifestURL.deletingLastPathComponent()
+                    guard let catalogId, !catalogId.isEmpty else {
+                        return manifestURL.deletingLastPathComponent()
+                    }
+                    if Self.manifest(manifest, hasCatalog: catalogId, contentType: contentType) {
+                        return manifestURL.deletingLastPathComponent()
+                    }
+                    if firstIdMatch == nil { firstIdMatch = manifestURL.deletingLastPathComponent() }
                 }
             }
         }
+        if let firstIdMatch { return firstIdMatch }
 
         // 5. Cinemeta shortcuts (only if no configured add-on claimed the id above)
         if Self.isCinemetaEnabled,
@@ -2848,23 +3651,10 @@ final class CinemetaCatalogRepository: CatalogRepository {
 
         // 6. Match by catalogId and contentType in manifest.catalogs (Fallback for custom/recs/synced catalogs)
         if let catalogId, !catalogId.isEmpty {
-            let baseCatalogId = catalogId.components(separatedBy: ",").first ?? catalogId
             for manifestURL in candidateManifestURLs {
                 if let manifest = await manifest(for: manifestURL),
-                   let catalogs = manifest.catalogs {
-                    let hasMatchingCatalog = catalogs.contains { cat in
-                        let idMatches = cat.id == catalogId ||
-                                        cat.id == baseCatalogId ||
-                                        cat.id.caseInsensitiveCompare(catalogId) == .orderedSame ||
-                                        cat.id.caseInsensitiveCompare(baseCatalogId) == .orderedSame
-                        let typeMatches = (contentType == nil ||
-                                           cat.type.caseInsensitiveCompare(contentType!) == .orderedSame ||
-                                           AddonTransportUrls.isTypeEquivalent(cat.type, contentType!))
-                        return idMatches && typeMatches
-                    }
-                    if hasMatchingCatalog {
-                        return manifestURL.deletingLastPathComponent()
-                    }
+                   Self.manifest(manifest, hasCatalog: catalogId, contentType: contentType) {
+                    return manifestURL.deletingLastPathComponent()
                 }
             }
         }
@@ -2937,7 +3727,7 @@ struct CinemetaCatalogResponse: Decodable {
 /// The slice of a Stremio manifest the home screen needs: identity plus the
 /// catalog list (user-configured add-ons like MDBList expose their custom
 /// catalogs — Marvel, actors, lists — here).
-private struct AddonManifest: Decodable {
+private struct AddonManifest: Decodable, @unchecked Sendable {
     let id: String
     let name: String?
     let types: [String]?
@@ -3318,6 +4108,7 @@ struct CinemetaMeta: Decodable {
     enum CodingKeys: String, CodingKey {
         case id, name, type, description, poster, background, logo, imdbRating
         case genres, genre, releaseInfo, year, runtime, cast, director, writer, certification, country, language, released
+        case ageRating, contentRating, rated
         case status, videos, trailers, trailerStreams
         case moviedbId = "moviedb_id"
         case imdbId = "imdb_id"
@@ -3345,7 +4136,10 @@ struct CinemetaMeta: Decodable {
         cast = try? container.decodeIfPresent(FlexibleStringArray.self, forKey: .cast)
         director = try? container.decodeIfPresent(FlexibleStringArray.self, forKey: .director)
         writer = try? container.decodeIfPresent(FlexibleStringArray.self, forKey: .writer)
-        certification = try? container.decodeIfPresent(String.self, forKey: .certification)
+        certification = (try? container.decodeIfPresent(String.self, forKey: .certification))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .ageRating))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .contentRating))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .rated))
         country = try? container.decodeIfPresent(String.self, forKey: .country)
         language = try? container.decodeIfPresent(String.self, forKey: .language)
         released = try? container.decodeIfPresent(String.self, forKey: .released)
@@ -3387,6 +4181,7 @@ struct CinemetaMeta: Decodable {
             status: status,
             videos: videos?.compactMap { $0.toVideo() },
             trailerYtIds: trailerYtIds,
+            trailerStreams: directTrailerStreams,
             externalRatings: nil,
             posterShape: posterShape,
             isFromAddon: nil,
@@ -3406,9 +4201,45 @@ struct CinemetaMeta: Decodable {
 
     private var trailerYtIds: [String] {
         var seen: Set<String> = []
-        return ((trailers?.compactMap { $0.youtubeId } ?? []) +
-                (trailerStreams?.compactMap { $0.ytId?.trimmedNonEmpty } ?? []))
+        let trailerIds = trailers?.compactMap { $0.youtubeId } ?? []
+        let streamYtIds = trailerStreams?.compactMap { stream -> String? in
+            if let directYt = stream.ytId?.trimmedNonEmpty {
+                return directYt
+            }
+            if let rawUrl = stream.url?.trimmedNonEmpty,
+               let parsedUrl = URL(string: rawUrl) {
+                return YouTubeTrailerResolver.youtubeVideoId(from: parsedUrl)
+            }
+            return nil
+        } ?? []
+        return (trailerIds + streamYtIds)
             .filter { YouTubeTrailerResolver.isYouTubeVideoId($0) && seen.insert($0).inserted }
+    }
+
+    private var directTrailerStreams: [NuvioTrailerStream]? {
+        guard let trailerStreams, !trailerStreams.isEmpty else { return nil }
+        var seen: Set<String> = []
+        let resolved = trailerStreams.compactMap { stream -> NuvioTrailerStream? in
+            guard let rawUrl = stream.url?.trimmedNonEmpty,
+                  let parsedUrl = URL(string: rawUrl),
+                  let scheme = parsedUrl.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  !YouTubeTrailerResolver.isYouTubePageURL(parsedUrl),
+                  seen.insert(rawUrl).inserted else {
+                return nil
+            }
+            let headers = stream.behaviorHints?.proxyHeaders?.request?.filter {
+                !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return NuvioTrailerStream(
+                url: rawUrl,
+                title: stream.title?.trimmedNonEmpty,
+                name: stream.name?.trimmedNonEmpty,
+                requestHeaders: headers?.isEmpty == false ? headers : nil
+            )
+        }
+        return resolved.isEmpty ? nil : resolved
     }
 
     private var parsedYear: Int? {
@@ -3472,6 +4303,23 @@ struct CinemetaTrailer: Decodable {
 
 struct CinemetaTrailerStream: Decodable {
     let ytId: String?
+    let url: String?
+    let title: String?
+    let name: String?
+    let behaviorHints: StreamAddonBehaviorHints?
+
+    enum CodingKeys: String, CodingKey {
+        case ytId, url, title, name, behaviorHints
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ytId = try? container.decodeIfPresent(String.self, forKey: .ytId)
+        url = try? container.decodeIfPresent(String.self, forKey: .url)
+        title = try? container.decodeIfPresent(String.self, forKey: .title)
+        name = try? container.decodeIfPresent(String.self, forKey: .name)
+        behaviorHints = try? container.decodeIfPresent(StreamAddonBehaviorHints.self, forKey: .behaviorHints)
+    }
 }
 
 struct CinemetaVideo: Decodable {
@@ -3537,6 +4385,9 @@ class MockCatalogRepository: CatalogRepository {
 
     func cacheCatalogMetadata(_ meta: NuvioMeta) {
         mockCachedMetadata[meta.id] = meta
+        if let imdbId = meta.imdbId, !imdbId.isEmpty {
+            mockCachedMetadata[imdbId] = meta
+        }
     }
 
     func cachedMetadata(for id: String) -> NuvioMeta? {
@@ -3813,5 +4664,30 @@ class MockCatalogRepository: CatalogRepository {
             year: nil,
             sort: nil
         )
+    }
+}
+
+/// The first of two answers to reach `finish`; the other is dropped.
+private final class FirstValue<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, Never>?
+    private var finished = false
+
+    func start(_ continuation: CheckedContinuation<T?, Never>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    func finish(_ value: T?) {
+        lock.lock()
+        guard !finished, let continuation else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        self.continuation = nil
+        lock.unlock()
+        continuation.resume(returning: value)
     }
 }

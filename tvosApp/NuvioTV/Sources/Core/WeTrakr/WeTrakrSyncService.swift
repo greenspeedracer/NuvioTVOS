@@ -1272,7 +1272,8 @@ struct WeTrakrProgressService {
         completionID: String,
         store: UserDefaults,
         profileId: String?,
-        context: WeTrakrRequestContext
+        context: WeTrakrRequestContext,
+        requiresWeTrakrSource: Bool = true
     ) async -> Bool {
         guard let owner = livePlaybackOwners[context.accountID],
               owner.playbackID == completionID,
@@ -1280,7 +1281,7 @@ struct WeTrakrProgressService {
               owner.season == completion.season,
               owner.episode == completion.episode,
               WatchedStore.sameContent(owner.meta, completion.meta),
-              contextIsCurrent(context, in: store, profileId: profileId, requiresWeTrakrSource: true),
+              contextIsCurrent(context, in: store, profileId: profileId, requiresWeTrakrSource: requiresWeTrakrSource),
               let idempotencyKey = cancellationIdempotencyKey(for: completionID) else {
             return false
         }
@@ -1313,7 +1314,7 @@ struct WeTrakrProgressService {
                 idempotencyKey: idempotencyKey
             )
             _ = try response.valueOrThrow()
-            guard contextIsCurrent(context, in: store, profileId: profileId, requiresWeTrakrSource: true),
+            guard contextIsCurrent(context, in: store, profileId: profileId, requiresWeTrakrSource: requiresWeTrakrSource),
                   livePlaybackOwners[context.accountID]?.playbackID == completionID else {
                 return false
             }
@@ -1358,7 +1359,8 @@ struct WeTrakrProgressService {
         _ completion: WatchedPlaybackCompletionUpload,
         store: UserDefaults,
         profileId: String?,
-        context: WeTrakrRequestContext
+        context: WeTrakrRequestContext,
+        requiresWeTrakrSource: Bool
     ) async -> Bool {
         guard let owner = livePlaybackOwners[context.accountID] else { return true }
         guard owner.playbackID == completion.completionID else { return true }
@@ -1380,7 +1382,8 @@ struct WeTrakrProgressService {
             completionID: completion.completionID,
             store: store,
             profileId: profileId,
-            context: context
+            context: context,
+            requiresWeTrakrSource: requiresWeTrakrSource
         )
     }
 
@@ -1509,17 +1512,13 @@ struct WeTrakrProgressService {
                 continue
             }
             guard completionAccountID == context.accountID else { continue }
-            let cancelledLivePlayback: Bool
-            if requiresWeTrakrSource {
-                cancelledLivePlayback = await cancelOwnedLivePlaybackIfPresent(
-                    completion,
-                    store: store,
-                    profileId: profileId,
-                    context: context
-                )
-            } else {
-                cancelledLivePlayback = true
-            }
+            let cancelledLivePlayback = await cancelOwnedLivePlaybackIfPresent(
+                completion,
+                store: store,
+                profileId: profileId,
+                context: context,
+                requiresWeTrakrSource: requiresWeTrakrSource
+            )
             guard cancelledLivePlayback,
                   await sendPlaybackCompletion(
                     completion,
@@ -2072,8 +2071,11 @@ struct WeTrakrProgressService {
         var plans: [PlaybackPlan] = []
         var seenIdentities = Set<String>()
         var seenTitleKeys = Set<String>()
+        let cutoff = TraktSettingsStore.continueWatchingCutoff(in: store)
 
         for item in rawItems {
+            let lastWatchedAt = item.resolvedLastWatchedAt
+            if let cutoff, lastWatchedAt < cutoff { continue }
             let media = item.resolvedMedia
             guard media.id != nil || media.ids?.hasUsableIdentifier == true else { continue }
             guard let progress = item.resolvedProgressPercent,
@@ -2103,7 +2105,7 @@ struct WeTrakrProgressService {
                     episodeTitle: item.resolvedEpisodeTitle,
                     progressPercent: progress,
                     runtimeSeconds: item.resolvedRuntimeSeconds,
-                    lastWatchedAt: item.resolvedLastWatchedAt,
+                    lastWatchedAt: lastWatchedAt,
                     identity: identity
                 )
             )
@@ -2173,6 +2175,7 @@ struct WeTrakrProgressService {
                                 status: result.status ?? plan.placeholder.status,
                                 videos: result.videos ?? plan.placeholder.videos,
                                 trailerYtIds: result.trailerYtIds ?? plan.placeholder.trailerYtIds,
+                                trailerStreams: result.trailerStreams ?? plan.placeholder.trailerStreams,
                                 externalRatings: result.externalRatings ?? plan.placeholder.externalRatings,
                                 posterShape: result.posterShape ?? plan.placeholder.posterShape
                             )
@@ -2203,6 +2206,7 @@ struct WeTrakrProgressService {
                                 status: result.status,
                                 videos: result.videos,
                                 trailerYtIds: result.trailerYtIds,
+                                trailerStreams: result.trailerStreams,
                                 externalRatings: result.externalRatings,
                                 posterShape: result.posterShape
                             )

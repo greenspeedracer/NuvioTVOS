@@ -41,7 +41,7 @@ public struct Profile: Equatable, Hashable, Identifiable {
 }
 
 /// Lightweight meta row used by Library and Search view-models.
-public struct StremioMeta: Equatable, Hashable, Identifiable {
+public struct StremioMeta: Equatable, Hashable, Identifiable, Sendable {
     public var id: String
     public var name: String
     public var contentType: String
@@ -129,7 +129,6 @@ public class ProfileManager {
         try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
         profilesURL = baseURL.appendingPathComponent("nuvio-profiles.json")
         try migrateProfilesFromUserDefaultsIfNeeded()
-        UserDefaults.standard.removeObject(forKey: Self.profilesKey)
     }
 
     private init(userDefaultsBacked: Void) {
@@ -145,10 +144,14 @@ public class ProfileManager {
         do {
             let data: Data
             if let profilesURL {
-                guard FileManager.default.fileExists(atPath: profilesURL.path) else {
+                if FileManager.default.fileExists(atPath: profilesURL.path) {
+                    data = try Data(contentsOf: profilesURL)
+                } else if let stored = UserDefaults.standard.data(forKey: Self.profilesKey) {
+                    data = stored
+                    try? stored.write(to: profilesURL, options: [.atomic])
+                } else {
                     return []
                 }
-                data = try Data(contentsOf: profilesURL)
             } else {
                 guard let stored = UserDefaults.standard.data(forKey: Self.profilesKey) else {
                     return []
@@ -222,6 +225,8 @@ public class ProfileManager {
         profiles.removeAll(where: { $0.id == id })
         try saveProfiles(profiles)
         try? ProfilePinStore.removePin(for: id)
+        ProfileAccountLogins.remove(for: id)
+        IPTVSourceStore.removeProfile(id)
     }
 
     public func updateProfileAvatar(id: String, avatarId: String) throws {
@@ -297,6 +302,10 @@ public class ProfileManager {
         let retainedIds = Set(profiles.map(\.id))
         for removedId in previousIds.subtracting(retainedIds) {
             try? ProfilePinStore.removePin(for: removedId)
+            // Deleted on another device: drop its AniList/MAL logins and stop
+            // any login still waiting for it.
+            ProfileAccountLogins.remove(for: removedId)
+            IPTVSourceStore.removeProfile(removedId)
         }
         if let activeId = UserDefaults.standard.string(forKey: Self.activePinKey),
            profiles.contains(where: { $0.id == activeId }) {
@@ -331,9 +340,8 @@ public class ProfileManager {
         let data = try JSONEncoder().encode(stored)
         if let profilesURL {
             try data.write(to: profilesURL, options: [.atomic])
-        } else {
-            UserDefaults.standard.set(data, forKey: Self.profilesKey)
         }
+        UserDefaults.standard.set(data, forKey: Self.profilesKey)
     }
 
     private func migrateProfilesFromUserDefaultsIfNeeded() throws {
@@ -345,7 +353,6 @@ public class ProfileManager {
         }
 
         try writeProfiles(decoded.map { $0.toProfile() })
-        UserDefaults.standard.removeObject(forKey: Self.profilesKey)
     }
 
     private func quarantineUnreadableProfilesFile() {
@@ -661,36 +668,52 @@ public class ProfileViewModel: ObservableObject {
     /// the app's Library directory is writable. Try persistent sandbox
     /// locations in order and verify them with a real atomic write before use.
     private static func makeDefaultProfileManager(fileManager: FileManager = .default) throws -> ProfileManager {
-        var candidates: [URL] = []
-
-        if let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            candidates.append(caches.appendingPathComponent("Nuvio", isDirectory: true))
-        }
-
-        if let applicationSupport = fileManager.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first {
-            candidates.append(applicationSupport.appendingPathComponent("Nuvio", isDirectory: true))
-        }
-
         let homeLibrary = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             .appendingPathComponent("Library", isDirectory: true)
-        candidates.append(homeLibrary.appendingPathComponent("Caches", isDirectory: true).appendingPathComponent("Nuvio", isDirectory: true))
-        candidates.append(
-            homeLibrary
-                .appendingPathComponent("Application Support", isDirectory: true)
-                .appendingPathComponent("Nuvio", isDirectory: true)
-        )
-        candidates.append(homeLibrary.appendingPathComponent("Nuvio", isDirectory: true))
+        let appSupportURL = fileManager.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first?.appendingPathComponent("Nuvio", isDirectory: true)
+        let homeAppSupportURL = homeLibrary
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("Nuvio", isDirectory: true)
+        let cachesURL = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Nuvio", isDirectory: true)
+        let homeCachesURL = homeLibrary.appendingPathComponent("Caches", isDirectory: true)
+            .appendingPathComponent("Nuvio", isDirectory: true)
+        let libraryNuvioURL = homeLibrary.appendingPathComponent("Nuvio", isDirectory: true)
+        let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Nuvio", isDirectory: true)
+        let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("Nuvio", isDirectory: true)
 
-        let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
-        if let documentsURL {
-            candidates.append(documentsURL.appendingPathComponent("Nuvio", isDirectory: true))
+        var candidates: [URL] = []
+
+        #if os(tvOS) && !targetEnvironment(simulator)
+        // Physical tvOS containers typically deny writes to Application Support
+        // (NSCocoaErrorDomain Code=513 / EPERM). Keep using an existing
+        // Application Support store if present, otherwise probe Library/Nuvio
+        // and Caches first to avoid noisy launch failures.
+        if let appSupportURL,
+           fileManager.fileExists(atPath: appSupportURL.appendingPathComponent("profiles.json").path) {
+            candidates.append(appSupportURL)
         }
-
-        let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).appendingPathComponent("Nuvio", isDirectory: true)
+        candidates.append(libraryNuvioURL)
+        if let cachesURL { candidates.append(cachesURL) }
+        candidates.append(homeCachesURL)
+        if let appSupportURL { candidates.append(appSupportURL) }
+        candidates.append(homeAppSupportURL)
+        if let documentsURL { candidates.append(documentsURL) }
         candidates.append(tmpURL)
+        #else
+        if let appSupportURL { candidates.append(appSupportURL) }
+        candidates.append(homeAppSupportURL)
+        if let cachesURL { candidates.append(cachesURL) }
+        candidates.append(homeCachesURL)
+        candidates.append(libraryNuvioURL)
+        if let documentsURL { candidates.append(documentsURL) }
+        candidates.append(tmpURL)
+        #endif
 
         var attemptedPaths = Set<String>()
         var lastError: Error?
@@ -709,11 +732,14 @@ public class ProfileViewModel: ObservableObject {
                 // Keep profiles from development/older builds when that file
                 // is readable, but never make startup depend on Documents.
                 let profilesURL = candidate.appendingPathComponent("nuvio-profiles.json")
-                if let documentsURL {
-                    let legacyURL = documentsURL.appendingPathComponent("nuvio-profiles.json")
-                    if !fileManager.fileExists(atPath: profilesURL.path),
-                       fileManager.fileExists(atPath: legacyURL.path) {
-                        try? fileManager.copyItem(at: legacyURL, to: profilesURL)
+                if !fileManager.fileExists(atPath: profilesURL.path) {
+                    for legacyCandidate in candidates {
+                        let legacyURL = legacyCandidate.appendingPathComponent("nuvio-profiles.json")
+                        if legacyURL.path != profilesURL.path,
+                           fileManager.fileExists(atPath: legacyURL.path) {
+                            try? fileManager.copyItem(at: legacyURL, to: profilesURL)
+                            break
+                        }
                     }
                 }
 

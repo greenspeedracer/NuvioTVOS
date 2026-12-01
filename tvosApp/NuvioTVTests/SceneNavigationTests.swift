@@ -520,6 +520,24 @@ final class SceneNavigationTests: XCTestCase {
         XCTAssertEqual(
             AetherPlaybackController.dolbyVisionRouteDescription(
                 sourceProfile: 7,
+                conversion: .profile7ToProfile81,
+                felComposedFrameCount: nil,
+                elType: "FEL"
+            ),
+            "P7→8.1 (FEL Curve Fold)"
+        )
+        XCTAssertEqual(
+            AetherPlaybackController.dolbyVisionRouteDescription(
+                sourceProfile: 7,
+                conversion: .profile7ToProfile81,
+                felComposedFrameCount: nil,
+                elType: "MEL"
+            ),
+            "P7→8.1 libdovi (MEL)"
+        )
+        XCTAssertEqual(
+            AetherPlaybackController.dolbyVisionRouteDescription(
+                sourceProfile: 7,
                 conversion: nil,
                 felComposedFrameCount: nil
             ),
@@ -569,6 +587,16 @@ final class SceneNavigationTests: XCTestCase {
         XCTAssertEqual(activeSnapshot?.videoCodec, "AV1")
         XCTAssertEqual(activeSnapshot?.frameRate, "59.940 fps")
         XCTAssertEqual(activeSnapshot?.aBitrate, "meas 2.00 Mbit/s")
+    }
+
+    func testAetherDisplayDebugLinesIncludeDiagnostics() throws {
+        guard let aetherController = AetherPlaybackController() else {
+            throw XCTSkip("AetherEngine is unavailable in this test environment")
+        }
+        XCTAssertFalse(aetherController.isAwaitingDisplaySwitch)
+        let lines = aetherController.displayDebugLines
+        XCTAssertFalse(lines.isEmpty)
+        XCTAssertTrue(lines.contains(where: { $0.hasPrefix("HDRSRC") }))
     }
 
     func testSceneInfoUsesAetherDeliveryAndSyncGapThenClearsThemOnHandoff() throws {
@@ -762,6 +790,89 @@ final class SceneNavigationTests: XCTestCase {
         viewModel.playNextEpisode()
 
         XCTAssertFalse(viewModel.isAdvancingEpisode, "playNextEpisode must not proceed when episode has not aired")
+    }
+
+    func testPlayerAdvanceGuardsAgainstUndatedEpisodeInDatedSeries() {
+        let viewModel = PlayerViewModel()
+        defer { viewModel.shutdown() }
+
+        let currentEpisode = NuvioVideo(
+            id: "ep-current",
+            title: "Current Episode",
+            season: 1,
+            episode: 1,
+            released: "2020-01-01T00:00:00Z"
+        )
+        let undatedEpisode = NuvioVideo(
+            id: "ep-undated",
+            title: "TBA",
+            season: 1,
+            episode: 2,
+            released: nil
+        )
+
+        viewModel.configureNextEpisode(
+            episodes: [currentEpisode, undatedEpisode],
+            current: currentEpisode,
+            autoPlayEnabled: true,
+            autoPlayCountdownSeconds: 10,
+            resolver: { _, _ in nil }
+        )
+
+        XCTAssertFalse(viewModel.hasPlayableNextEpisode)
+        viewModel.playNextEpisode()
+        XCTAssertFalse(viewModel.isAdvancingEpisode, "playNextEpisode must not proceed for an undated episode in a dated series")
+    }
+
+    func testScenePlaybackInfoFormatsAndPropagatesUpscalingStatus() {
+        XCTAssertNil(AetherPlaybackController.upscaleSummary(nil))
+
+        let lanczosSummary = AetherPlaybackController.formatUpscaleSummary(
+            scaler: .lanczos,
+            mlScale: nil,
+            sourceSize: CGSize(width: 1920, height: 1080),
+            targetSize: CGSize(width: 3840, height: 2160),
+            degraded: false,
+            disabledReason: nil
+        )
+        XCTAssertEqual(lanczosSummary, "Lanczos-3 · 1920×1080 → 3840×2160")
+
+        let metalFXWithMLSummary = AetherPlaybackController.formatUpscaleSummary(
+            scaler: .automatic,
+            mlScale: 2.0,
+            sourceSize: CGSize(width: 1280, height: 720),
+            targetSize: CGSize(width: 3840, height: 2160),
+            degraded: false,
+            disabledReason: nil
+        )
+        XCTAssertEqual(metalFXWithMLSummary, "VT Super Res + MetalFX · 1280×720 → 3840×2160")
+
+        let animeFallbackSummary = AetherPlaybackController.formatUpscaleSummary(
+            scaler: .lineArt,
+            mlScale: nil,
+            sourceSize: CGSize(width: 1280, height: 720),
+            targetSize: CGSize(width: 3840, height: 2160),
+            degraded: true,
+            disabledReason: nil
+        )
+        XCTAssertEqual(animeFallbackSummary, "Anime4K (Fallback) · 1280×720 → 3840×2160")
+
+        let disabledSummary = AetherPlaybackController.formatUpscaleSummary(
+            scaler: .lanczos,
+            mlScale: nil,
+            sourceSize: CGSize(width: 1920, height: 1080),
+            targetSize: CGSize(width: 3840, height: 2160),
+            degraded: false,
+            disabledReason: "frame budget overrun"
+        )
+        XCTAssertEqual(disabledSummary, "Disabled (frame budget overrun)")
+
+        let infoWithUpscaling = ScenePlaybackInfo(upscaling: lanczosSummary)
+        XCTAssertEqual(infoWithUpscaling.upscaling, "Lanczos-3 · 1920×1080 → 3840×2160")
+        XCTAssertNil(ScenePlaybackInfo().upscaling)
+
+        let debug = PlaybackDebugInfo(videoUpscaling: lanczosSummary)
+        XCTAssertEqual(debug.videoUpscaling, lanczosSummary)
     }
 }
 

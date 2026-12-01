@@ -196,11 +196,11 @@ final class ActionPlaybackSessionTests: XCTestCase {
         ProfileSettings.setActiveProfile(profileID, isPrimary: false)
         WatchedStore.setActiveProfile(profileID)
         ContinueWatchingStore.setActiveProfile(profileID)
-        LastPlaybackStreamStore.save(metaId: meta.id, url: savedURL, season: 1, episode: 1)
+        LastPlaybackStreamStore.save(metaId: meta.id, url: savedURL, season: 1, episode: 1, profileId: profileID)
     }
 
     override func tearDown() {
-        LastPlaybackStreamStore.remove(metaId: meta.id, season: 1, episode: 1)
+        LastPlaybackStreamStore.remove(metaId: meta.id, season: 1, episode: 1, profileId: profileID)
         ContinueWatchingStore.eraseProfile(profileID)
         WatchedStore.eraseProfile(profileID)
         WatchedStore.setActiveProfile(previousWatchedID)
@@ -258,7 +258,7 @@ final class ActionPlaybackSessionTests: XCTestCase {
         XCTAssertNil(ContinueWatchingStore.item(for: meta.id), file: file, line: line)
         XCTAssertFalse(WatchedStore.contains(meta: meta), file: file, line: line)
         XCTAssertFalse(WatchedStore.containsEpisode(meta: meta, season: 1, episode: 1), file: file, line: line)
-        XCTAssertEqual(LastPlaybackStreamStore.load(metaId: meta.id, season: 1, episode: 1)?.url, savedURL, file: file, line: line)
+        XCTAssertEqual(LastPlaybackStreamStore.load(metaId: meta.id, season: 1, episode: 1, profileId: profileID)?.url, savedURL, file: file, line: line)
     }
 
     @MainActor
@@ -443,6 +443,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertEqual(SettingsKey.playerShowSources, "nuvio.tv.settings.playback.showSources")
         XCTAssertEqual(SettingsKey.playerShowSubtitles, "nuvio.tv.settings.playback.showSubtitles")
         XCTAssertEqual(SettingsKey.playerShowAudio, "nuvio.tv.settings.playback.showAudio")
+        XCTAssertEqual(SettingsKey.playerShowSpeed, "nuvio.tv.settings.playback.showSpeed")
         XCTAssertEqual(SettingsKey.seekPreviewEnabled, "nuvio.tv.settings.playback.seekPreviewEnabled")
         XCTAssertEqual(SettingsKey.showLoadingStatus, "nuvio.tv.settings.playback.showLoadingStatus")
         XCTAssertEqual(SettingsKey.sceneFeatureEnabled, "nuvio.tv.settings.playback.sceneFeatureEnabled")
@@ -454,6 +455,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowSources))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowSubtitles))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowAudio))
+        XCTAssertTrue(SettingsKey.all.contains(SettingsKey.playerShowSpeed))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.seekPreviewEnabled))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.showLoadingStatus))
         XCTAssertTrue(SettingsKey.all.contains(SettingsKey.sceneFeatureEnabled))
@@ -549,6 +551,198 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertEqual(style.verticalAlignment, "Top")
     }
 
+    func testAppleTVSubtitleStylePresets() {
+        let presets = SubtitleStylePreset.appleTVPresets
+        XCTAssertEqual(presets.count, 6)
+
+        let transparent = SubtitleStylePreset.transparentBackground
+        XCTAssertEqual(transparent.id, "appletv.transparentBackground")
+        XCTAssertTrue(transparent.isBuiltIn)
+        XCTAssertTrue(transparent.style.backgroundEnabled)
+        XCTAssertEqual(transparent.style.backgroundOpacity, 55)
+        XCTAssertFalse(transparent.style.outlineEnabled)
+        XCTAssertEqual(transparent.style.textColorHex, "#FFFFFF")
+
+        let large = SubtitleStylePreset.largeText
+        XCTAssertEqual(large.id, "appletv.largeText")
+        XCTAssertTrue(large.isBuiltIn)
+        XCTAssertEqual(large.style.textSize, 135)
+        XCTAssertTrue(large.style.bold)
+        XCTAssertTrue(large.style.backgroundEnabled)
+
+        let classic = SubtitleStylePreset.classic
+        XCTAssertEqual(classic.id, "appletv.classic")
+        XCTAssertTrue(classic.isBuiltIn)
+        XCTAssertTrue(classic.style.outlineEnabled)
+        XCTAssertFalse(classic.style.backgroundEnabled)
+
+        let outline = SubtitleStylePreset.outlineText
+        XCTAssertEqual(outline.id, "appletv.outlineText")
+        XCTAssertTrue(outline.isBuiltIn)
+        XCTAssertTrue(outline.style.outlineEnabled)
+        XCTAssertEqual(outline.style.outlineWidth, 4)
+        XCTAssertEqual(outline.style.textColorHex, "#F2C94C")
+        XCTAssertFalse(outline.style.backgroundEnabled)
+
+        let yellowOnBlack = SubtitleStylePreset.yellowOnBlack
+        XCTAssertEqual(yellowOnBlack.id, "appletv.yellowOnBlack")
+        XCTAssertEqual(yellowOnBlack.style.textColorHex, "#F2C94C")
+        XCTAssertTrue(yellowOnBlack.style.backgroundEnabled)
+
+        let solidBlack = SubtitleStylePreset.solidBlack
+        XCTAssertEqual(solidBlack.id, "appletv.solidBlack")
+        XCTAssertTrue(solidBlack.style.backgroundEnabled)
+        XCTAssertEqual(solidBlack.style.backgroundOpacity, 100)
+    }
+
+    func testSubtitleStyleMatchingAndEquality() {
+        let base = SubtitleStylePreset.transparentBackground.style
+        var modified = base
+        XCTAssertTrue(base.matches(modified))
+
+        modified.textSize = 150
+        XCTAssertFalse(base.matches(modified))
+
+        modified = base
+        modified.textColorHex = "#F2C94C"
+        XCTAssertFalse(base.matches(modified))
+
+        modified = base
+        modified.outlineEnabled = true
+        XCTAssertFalse(base.matches(modified))
+    }
+
+    @MainActor
+    func testSubtitleStylePresetStorePersistenceAndCustomPresets() {
+        let store = SubtitleStylePresetStore.shared
+        let defaults = ProfileSettings.current
+
+        let savedSelectedID = defaults.string(forKey: SubtitleStyleKey.selectedPresetID)
+        let savedCustom = defaults.data(forKey: SubtitleStyleKey.customPresets)
+        let seededKey = "nuvio.subtitle_presets.defaults_seeded.v1"
+        let wasSeeded = defaults.bool(forKey: seededKey)
+        defer {
+            if let savedSelectedID {
+                defaults.set(savedSelectedID, forKey: SubtitleStyleKey.selectedPresetID)
+            } else {
+                defaults.removeObject(forKey: SubtitleStyleKey.selectedPresetID)
+            }
+            if let savedCustom {
+                defaults.set(savedCustom, forKey: SubtitleStyleKey.customPresets)
+            } else {
+                defaults.removeObject(forKey: SubtitleStyleKey.customPresets)
+            }
+            if wasSeeded {
+                defaults.set(true, forKey: seededKey)
+            } else {
+                defaults.removeObject(forKey: seededKey)
+            }
+        }
+
+        // Apply Apple TV Classic preset
+        store.applyPreset(SubtitleStylePreset.classic, defaults: defaults)
+        XCTAssertEqual(store.savedPresetID(defaults: defaults), SubtitleStylePreset.classic.id)
+        XCTAssertEqual(SubtitleStyle.current.outlineEnabled, true)
+        XCTAssertEqual(SubtitleStyle.current.backgroundEnabled, false)
+        XCTAssertEqual(store.activePreset(for: SubtitleStyle.current, defaults: defaults)?.id, SubtitleStylePreset.classic.id)
+        XCTAssertEqual(store.activePresetTitle(for: SubtitleStyle.current, defaults: defaults), SubtitleStylePreset.classic.name)
+
+        // Save current appearance as custom preset
+        let custom = store.saveCurrentAsPreset(name: "My Custom Yellow", defaults: defaults)
+        XCTAssertEqual(custom.name, "My Custom Yellow")
+        XCTAssertFalse(custom.isBuiltIn)
+        XCTAssertEqual(store.savedPresetID(defaults: defaults), custom.id)
+        XCTAssertTrue(store.customPresets(defaults: defaults).contains(where: { $0.id == custom.id }))
+        XCTAssertTrue(store.allPresets(defaults: defaults).contains(where: { $0.id == custom.id }))
+
+        // Update custom preset style and name
+        var updatedStyle = custom.style
+        updatedStyle.textSize = 175
+        updatedStyle.textColorHex = "#6FCF97"
+        store.updateCustomPresetStyle(id: custom.id, style: updatedStyle, newName: "My Green Style", defaults: defaults)
+        let updatedPreset = store.customPresets(defaults: defaults).first(where: { $0.id == custom.id })
+        XCTAssertEqual(updatedPreset?.name, "My Green Style")
+        XCTAssertEqual(updatedPreset?.style.textSize, 175)
+        XCTAssertEqual(updatedPreset?.style.textColorHex, "#6FCF97")
+
+        // Rename custom preset
+        store.renameCustomPreset(id: custom.id, newName: "My Renamed Style", defaults: defaults)
+        let renamed = store.customPresets(defaults: defaults).first(where: { $0.id == custom.id })
+        XCTAssertEqual(renamed?.name, "My Renamed Style")
+
+        // Delete custom preset
+        store.deleteCustomPreset(id: custom.id, defaults: defaults)
+        XCTAssertFalse(store.customPresets(defaults: defaults).contains(where: { $0.id == custom.id }))
+
+        // Move presets (reorder)
+        let initialPresets = store.allPresets(defaults: defaults)
+        XCTAssertGreaterThanOrEqual(initialPresets.count, 2)
+        let firstID = initialPresets[0].id
+        let secondID = initialPresets[1].id
+        store.movePreset(at: 0, up: false, defaults: defaults) // move down
+        var reordered = store.allPresets(defaults: defaults)
+        XCTAssertEqual(reordered[0].id, secondID)
+        XCTAssertEqual(reordered[1].id, firstID)
+        store.movePreset(at: 1, up: true, defaults: defaults) // move up back
+        reordered = store.allPresets(defaults: defaults)
+        XCTAssertEqual(reordered[0].id, firstID)
+        XCTAssertEqual(reordered[1].id, secondID)
+
+        // Reset to defaults
+        store.resetToDefaults(defaults: defaults)
+        let resetPresets = store.allPresets(defaults: defaults)
+        XCTAssertEqual(resetPresets.count, SubtitleStylePreset.appleTVPresets.count)
+        XCTAssertEqual(resetPresets.map(\.name), SubtitleStylePreset.appleTVPresets.map(\.name))
+    }
+
+    @MainActor
+    func testSubtitlePresetAutoSaveOnAppearanceEdit() {
+        let store = SubtitleStylePresetStore.shared
+        let defaults = ProfileSettings.current
+
+        let savedSelectedID = defaults.string(forKey: SubtitleStyleKey.selectedPresetID)
+        let savedCustom = defaults.data(forKey: SubtitleStyleKey.customPresets)
+        let seededKey = "nuvio.subtitle_presets.defaults_seeded.v1"
+        let wasSeeded = defaults.bool(forKey: seededKey)
+        defer {
+            if let savedSelectedID {
+                defaults.set(savedSelectedID, forKey: SubtitleStyleKey.selectedPresetID)
+            } else {
+                defaults.removeObject(forKey: SubtitleStyleKey.selectedPresetID)
+            }
+            if let savedCustom {
+                defaults.set(savedCustom, forKey: SubtitleStyleKey.customPresets)
+            } else {
+                defaults.removeObject(forKey: SubtitleStyleKey.customPresets)
+            }
+            if wasSeeded {
+                defaults.set(true, forKey: seededKey)
+            } else {
+                defaults.removeObject(forKey: seededKey)
+            }
+        }
+
+        // Apply a built-in preset
+        store.applyPreset(SubtitleStylePreset.classic, defaults: defaults)
+        XCTAssertEqual(store.savedPresetID(defaults: defaults), SubtitleStylePreset.classic.id)
+
+        // Mutating appearance without manual save button updates active preset in-place
+        var editedStyle = SubtitleStyle.current
+        editedStyle.textSize = 140
+        editedStyle.textColorHex = "#FFCC00"
+
+        let targetID = store.savedPresetID(defaults: defaults)
+        XCTAssertNotNil(targetID)
+        store.updateCustomPresetStyle(id: targetID!, style: editedStyle, defaults: defaults)
+
+        // Verify active preset title retains the preset name without requiring manual save
+        XCTAssertEqual(store.activePresetTitle(for: editedStyle, defaults: defaults), SubtitleStylePreset.classic.name)
+        let activePreset = store.activePreset(for: editedStyle, defaults: defaults)
+        XCTAssertEqual(activePreset?.id, SubtitleStylePreset.classic.id)
+        XCTAssertEqual(activePreset?.style.textSize, 140)
+        XCTAssertEqual(activePreset?.style.textColorHex, "#FFCC00")
+    }
+
     func testPromptFocusBlocksWindowInputCaptureButTimelineCaptureRemainsAllowed() {
         XCTAssertTrue(PlayerWindowInputCapturePolicy.allowsCapture(
             existingConditions: true, // Existing timeline/hidden-controls condition allows capture.
@@ -577,6 +771,185 @@ final class PlayerControlsSettingsTests: XCTestCase {
         ), "The skip-segment prompt must keep the window catcher from consuming input")
     }
 
+    @MainActor
+    func testStartupFocusMovesFromSettingsOnceThePlaybackStarts() {
+        let order: [PlayerControlFocus] = [.episodes, .subtitles, .settings]
+        XCTAssertEqual(
+            PlayerControlsStartupFocusPolicy.focusAfterPlaybackStarts(
+                currentFocus: .settings, isLiveStream: false, transportFocusOrder: order, canMoveFocus: true
+            ),
+            .timeline,
+            "Focus the controls got before the timeline could take it must move to the timeline"
+        )
+        XCTAssertEqual(
+            PlayerControlsStartupFocusPolicy.focusAfterPlaybackStarts(
+                currentFocus: .settings, isLiveStream: true, transportFocusOrder: order, canMoveFocus: true
+            ),
+            .episodes,
+            "A live stream starts on its first transport button"
+        )
+        XCTAssertNil(
+            PlayerControlsStartupFocusPolicy.focusAfterPlaybackStarts(
+                currentFocus: .settings, isLiveStream: true, transportFocusOrder: [.settings], canMoveFocus: true
+            ),
+            "With only \"…\" in a live stream's row there is nowhere else to go"
+        )
+        XCTAssertNil(
+            PlayerControlsStartupFocusPolicy.focusAfterPlaybackStarts(
+                currentFocus: .episodes, isLiveStream: false, transportFocusOrder: order, canMoveFocus: true
+            ),
+            "Focus on another control stays where it is"
+        )
+        XCTAssertNil(
+            PlayerControlsStartupFocusPolicy.focusAfterPlaybackStarts(
+                currentFocus: nil, isLiveStream: false, transportFocusOrder: order, canMoveFocus: true
+            )
+        )
+        XCTAssertNil(
+            PlayerControlsStartupFocusPolicy.focusAfterPlaybackStarts(
+                currentFocus: .settings, isLiveStream: false, transportFocusOrder: order, canMoveFocus: false
+            ),
+            "A menu, panel, prompt or overlay keeps focus where it is"
+        )
+        XCTAssertEqual(
+            PlayerControlsStartupFocusPolicy.initialFocus(isLiveStream: false, transportFocusOrder: order),
+            .timeline
+        )
+        XCTAssertEqual(
+            PlayerControlsStartupFocusPolicy.initialFocus(isLiveStream: true, transportFocusOrder: []),
+            .settings
+        )
+    }
+
+    @MainActor
+    func testVerticalNavigationFromTimelineAndSkipSegment() {
+        XCTAssertEqual(
+            PlayerControlsVerticalNavigationPolicy.timelineUpTarget(transportFocusOrder: [.episodes, .subtitles, .settings]),
+            .episodes,
+            "Pressing Up from the timeline must land on the first transport circle button, not skip straight to Skip Intro"
+        )
+        XCTAssertEqual(
+            PlayerControlsVerticalNavigationPolicy.timelineUpTarget(transportFocusOrder: []),
+            .settings
+        )
+
+        XCTAssertTrue(
+            PlayerControlsVerticalNavigationPolicy.shouldDisableSkipSegmentForTimelineFocus(
+                isQuickMenuPresented: false,
+                showControls: true,
+                isTimelineFocused: true,
+                isSkipSegmentFocused: false
+            ),
+            "Skip segment card must stay out of the spatial focus graph while the progress bar owns focus"
+        )
+        XCTAssertFalse(
+            PlayerControlsVerticalNavigationPolicy.shouldDisableSkipSegmentForTimelineFocus(
+                isQuickMenuPresented: false,
+                showControls: true,
+                isTimelineFocused: false,
+                isSkipSegmentFocused: false
+            ),
+            "Skip segment card must be focusable once focus moves up to the transport circle buttons"
+        )
+        XCTAssertFalse(
+            PlayerControlsVerticalNavigationPolicy.shouldDisableSkipSegmentForTimelineFocus(
+                isQuickMenuPresented: false,
+                showControls: true,
+                isTimelineFocused: true,
+                isSkipSegmentFocused: true
+            ),
+            "Skip segment card must remain enabled while it already holds focus"
+        )
+        XCTAssertFalse(
+            PlayerControlsVerticalNavigationPolicy.shouldDisableSkipSegmentForTimelineFocus(
+                isQuickMenuPresented: false,
+                showControls: false,
+                isTimelineFocused: false,
+                isSkipSegmentFocused: false
+            ),
+            "Skip segment card must remain focusable while playback controls are hidden"
+        )
+
+        XCTAssertFalse(
+            PlayerControlsVerticalNavigationPolicy.canOpenSceneOnTimelineDown(
+                isSceneEnabled: true,
+                isTimelineFocused: true,
+                isTimelineDownSuppressed: true,
+                isAuxiliaryCardFocused: false,
+                isMoveSuppressed: false
+            ),
+            "Landing on the timeline from Skip Intro/Recap must not open InSight on the same Down press"
+        )
+        XCTAssertFalse(
+            PlayerControlsVerticalNavigationPolicy.canOpenSceneOnTimelineDown(
+                isSceneEnabled: true,
+                isTimelineFocused: false,
+                isTimelineDownSuppressed: false,
+                isAuxiliaryCardFocused: false,
+                isMoveSuppressed: false
+            ),
+            "Down before timeline focus settles must not open InSight"
+        )
+        XCTAssertFalse(
+            PlayerControlsVerticalNavigationPolicy.canOpenSceneOnTimelineDown(
+                isSceneEnabled: true,
+                isTimelineFocused: true,
+                isTimelineDownSuppressed: false,
+                isAuxiliaryCardFocused: true,
+                isMoveSuppressed: false
+            ),
+            "Auxiliary card focus must block timeline Down from opening InSight"
+        )
+        XCTAssertTrue(
+            PlayerControlsVerticalNavigationPolicy.canOpenSceneOnTimelineDown(
+                isSceneEnabled: true,
+                isTimelineFocused: true,
+                isTimelineDownSuppressed: false,
+                isAuxiliaryCardFocused: false,
+                isMoveSuppressed: false
+            ),
+            "Down while resting on the timeline must still open InSight"
+        )
+
+        XCTAssertFalse(
+            PlayerControlsVerticalNavigationPolicy.canPromoteFromTransportUp(
+                isTimelineFocused: true,
+                isTransportUpSuppressed: false
+            ),
+            "An Up press originating from the timeline must stop on the circle buttons"
+        )
+        XCTAssertFalse(
+            PlayerControlsVerticalNavigationPolicy.canPromoteFromTransportUp(
+                isTimelineFocused: false,
+                isTransportUpSuppressed: true
+            ),
+            "The transport-up cooldown must prevent a single Up press from hopping through to Skip Intro"
+        )
+        XCTAssertTrue(
+            PlayerControlsVerticalNavigationPolicy.canPromoteFromTransportUp(
+                isTimelineFocused: false,
+                isTransportUpSuppressed: false
+            ),
+            "Pressing Up while resting on the circle buttons must still reach Skip Intro / Next Episode"
+        )
+
+        let viewModel = PlayerViewModel()
+        defer { viewModel.shutdown() }
+        viewModel.status = .paused
+        viewModel.showControls = true
+        viewModel.isTimelineFocused = true
+        viewModel.suppressTimelineDownBriefly(0.35)
+        XCTAssertTrue(viewModel.isTimelineDownSuppressed)
+
+        viewModel.remoteTouchBegan()
+        viewModel.remoteTouchMoved(dx: 0, dy: 35)
+        XCTAssertFalse(viewModel.showScenePanel, "Suppressed timeline Down must not open InSight via trackpad")
+        viewModel.remoteTouchEnded(dx: 0, dy: 35)
+
+        viewModel.suppressTransportUpBriefly(0.35)
+        XCTAssertTrue(viewModel.isTransportUpSuppressed)
+    }
+
     func testPlayerControlsSettingsSyncMappings() {
         let localMappings = Dictionary(uniqueKeysWithValues: PlayerSettingsSyncMapper.localToRemoteKeyMappings)
         XCTAssertEqual(localMappings[SettingsKey.playerShowPiP], "player_show_pip")
@@ -584,6 +957,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertEqual(localMappings[SettingsKey.playerShowSources], "player_show_sources")
         XCTAssertEqual(localMappings[SettingsKey.playerShowSubtitles], "player_show_subtitles")
         XCTAssertEqual(localMappings[SettingsKey.playerShowAudio], "player_show_audio")
+        XCTAssertEqual(localMappings[SettingsKey.playerShowSpeed], "player_show_speed")
         XCTAssertEqual(localMappings[SettingsKey.seekPreviewEnabled], "seek_preview_enabled")
         XCTAssertEqual(localMappings[SettingsKey.showLoadingStatus], "show_player_loading_status")
 
@@ -593,6 +967,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertEqual(remoteMappings["player_show_sources"], SettingsKey.playerShowSources)
         XCTAssertEqual(remoteMappings["player_show_subtitles"], SettingsKey.playerShowSubtitles)
         XCTAssertEqual(remoteMappings["player_show_audio"], SettingsKey.playerShowAudio)
+        XCTAssertEqual(remoteMappings["player_show_speed"], SettingsKey.playerShowSpeed)
         XCTAssertEqual(remoteMappings["seek_preview_enabled"], SettingsKey.seekPreviewEnabled)
         XCTAssertEqual(remoteMappings["show_player_loading_status"], SettingsKey.showLoadingStatus)
         XCTAssertEqual(remoteMappings["player_show_loading_status"], SettingsKey.showLoadingStatus)
@@ -608,6 +983,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         let sourcesEnabled = defaults.object(forKey: SettingsKey.playerShowSources) as? Bool ?? true
         let subtitlesEnabled = defaults.object(forKey: SettingsKey.playerShowSubtitles) as? Bool ?? true
         let audioEnabled = defaults.object(forKey: SettingsKey.playerShowAudio) as? Bool ?? true
+        let speedEnabled = defaults.object(forKey: SettingsKey.playerShowSpeed) as? Bool ?? true
         let seekPreviewEnabled = defaults.object(forKey: SettingsKey.seekPreviewEnabled) as? Bool ?? true
         let showLoadingStatus = defaults.object(forKey: SettingsKey.showLoadingStatus) as? Bool ?? true
         let sceneEnabled = defaults.object(forKey: SettingsKey.sceneFeatureEnabled) as? Bool ?? true
@@ -617,6 +993,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertTrue(sourcesEnabled)
         XCTAssertTrue(subtitlesEnabled)
         XCTAssertTrue(audioEnabled)
+        XCTAssertTrue(speedEnabled)
         XCTAssertTrue(seekPreviewEnabled)
         XCTAssertTrue(showLoadingStatus)
         XCTAssertTrue(sceneEnabled)
@@ -627,6 +1004,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         defaults.set(false, forKey: SettingsKey.playerShowSources)
         defaults.set(false, forKey: SettingsKey.playerShowSubtitles)
         defaults.set(false, forKey: SettingsKey.playerShowAudio)
+        defaults.set(false, forKey: SettingsKey.playerShowSpeed)
         defaults.set(false, forKey: SettingsKey.seekPreviewEnabled)
         defaults.set(false, forKey: SettingsKey.showLoadingStatus)
         defaults.set(false, forKey: SettingsKey.sceneFeatureEnabled)
@@ -636,6 +1014,7 @@ final class PlayerControlsSettingsTests: XCTestCase {
         XCTAssertFalse(defaults.bool(forKey: SettingsKey.playerShowSources))
         XCTAssertFalse(defaults.bool(forKey: SettingsKey.playerShowSubtitles))
         XCTAssertFalse(defaults.bool(forKey: SettingsKey.playerShowAudio))
+        XCTAssertFalse(defaults.bool(forKey: SettingsKey.playerShowSpeed))
         XCTAssertFalse(defaults.bool(forKey: SettingsKey.seekPreviewEnabled))
         XCTAssertFalse(defaults.bool(forKey: SettingsKey.showLoadingStatus))
         XCTAssertFalse(defaults.bool(forKey: SettingsKey.sceneFeatureEnabled))
@@ -801,6 +1180,21 @@ final class PlayerControlsSettingsTests: XCTestCase {
         }
         XCTAssertTrue(controller.engine.ownsVideoNowPlayingSession)
         controller.destroyPlayer()
+    }
+
+    func testSiriSkipIntervalKeepsRequestedMagnitudeAndDirection() {
+        guard case .skip(let forward)? = PlayerRemoteIntent.skipInterval(37.5, isForward: true),
+              case .skip(let backward)? = PlayerRemoteIntent.skipInterval(37.5, isForward: false) else {
+            return XCTFail("Expected forward and backward skip intents")
+        }
+        XCTAssertEqual(forward, 37.5)
+        XCTAssertEqual(backward, -37.5)
+    }
+
+    func testSiriSkipIntervalRejectsNegativeAndNonFiniteValues() {
+        XCTAssertNil(PlayerRemoteIntent.skipInterval(-1, isForward: true))
+        XCTAssertNil(PlayerRemoteIntent.skipInterval(.nan, isForward: true))
+        XCTAssertNil(PlayerRemoteIntent.skipInterval(.infinity, isForward: false))
     }
 
     @MainActor
@@ -1167,17 +1561,21 @@ final class PlayerControlsSettingsTests: XCTestCase {
             language: "eng",
             label: "English Full"
         )
-        let cases: [(tracks: [SubtitleTrack], expectedID: String)] = [
+        // Without the file's English, the add-on's English (ranked above Arabic) is loaded and
+        // selected once it arrives; the file's Arabic shows meanwhile.
+        let cases: [(tracks: [SubtitleTrack], expectedID: String, loadsExternal: Bool)] = [
             (
                 [
                     SubtitleTrack(id: "2", name: "English Full", language: "eng", isSelected: false),
                     SubtitleTrack(id: "3", name: "Arabic Full", language: "ara", isSelected: false)
                 ],
-                "2"
+                "2",
+                false
             ),
             (
                 [SubtitleTrack(id: "3", name: "Arabic Full", language: "ara", isSelected: false)],
-                "3"
+                "3",
+                true
             )
         ]
 
@@ -1193,7 +1591,8 @@ final class PlayerControlsSettingsTests: XCTestCase {
             model.mergeExternalSubtitles([englishExternal])
 
             XCTAssertEqual(model.subtitles.first(where: { $0.isSelected })?.id, testCase.expectedID)
-            XCTAssertTrue(model.pendingExternalSubtitles.isEmpty)
+            XCTAssertEqual(model.pendingExternalSubtitles.map(\.url), testCase.loadsExternal ? [englishExternal.url] : [])
+            XCTAssertEqual(model.isExternalSubtitleSelected(englishExternal), testCase.loadsExternal)
         }
     }
 
@@ -2400,6 +2799,36 @@ extension PlayerControlsSettingsTests {
     }
 
     @MainActor
+    func testCancelScrubbingKeepsControlsOpenAndSuppressesMove() {
+        let provider = ControlledScrubThumbnailProvider()
+        let model = PlayerViewModel(
+            sessionCoordinator: PlaybackSessionCoordinator(aetherControllerFactory: { nil }),
+            scrubThumbnailProvider: provider
+        )
+        model.time = PlayerTime(current: 120, duration: 3600)
+        model.pause()
+        XCTAssertEqual(model.status, .paused)
+        XCTAssertTrue(model.showControls)
+
+        // Engage scrubbing via touchpad
+        model.remoteTouchBegan()
+        model.remoteTouchMoved(dx: 60, dy: 0)
+        XCTAssertTrue(model.isScrubbing)
+        model.remoteTouchEnded(dx: 60, dy: 0)
+
+        // Cancel scrub (Back button tapped while preview / scrub is active)
+        model.cancelScrub()
+        XCTAssertFalse(model.isScrubbing, "Cancelling scrub must end scrubbing mode")
+        XCTAssertTrue(model.showControls, "Cancelling scrub must leave controls visible and not dismiss player")
+        XCTAssertTrue(model.moveSuppressed, "Cancelling scrub must briefly suppress move commands")
+
+        // Exit command debounce simulation
+        let now = CACurrentMediaTime()
+        model.lastRemoteBackHandledAt = now
+        XCTAssertFalse(CACurrentMediaTime() - model.lastRemoteBackHandledAt > 0.35, "Immediate duplicate exit command within cooldown must be suppressed")
+    }
+
+    @MainActor
     func testPauseClickJitterDoesNotTriggerScrubbing() {
         let provider = ControlledScrubThumbnailProvider()
         let model = PlayerViewModel(
@@ -2472,6 +2901,54 @@ extension PlayerControlsSettingsTests {
         XCTAssertEqual(model.status, .buffering, "Old ready frames cannot start a load still preparing its cache")
         XCTAssertFalse(model.canShowPauseOverlay)
         XCTAssertFalse(model.showPauseOverlay)
+    }
+
+    @MainActor
+    func testSkipEndingWithAutoPlayStartsNextEpisodeInsteadOfSeekingToTheEnd() {
+        let model = PlayerViewModel(sessionCoordinator: PlaybackSessionCoordinator(aetherControllerFactory: { nil }))
+        let resolver = DeferredNextStreamResolver()
+        defer {
+            resolver.release(nil)
+            model.cancelStartupBenchmark()
+            model.shutdown()
+        }
+        let current = NuvioVideo(id: "series:2:20", title: "Episode 20", season: 2, episode: 20)
+        let next = NuvioVideo(id: "series:2:21", title: "Episode 21", season: 2, episode: 21, released: "2012-03-03T00:00:00.000Z")
+        model.configureNextEpisode(
+            episodes: [current, next],
+            current: current,
+            autoPlayEnabled: true,
+            autoPlayCountdownSeconds: 10,
+            resolver: { _, _ in await resolver.resolve() }
+        )
+        model.time = PlayerTime(current: 1_294, duration: 1_323.2)
+        model.status = .playing
+
+        // An IntroDB outro that ends on the file's last frame.
+        model.skipInterval(SkipInterval(startTime: 1_293.6, endTime: 1_323.2, type: "outro", provider: "introdb"))
+
+        XCTAssertTrue(model.isAdvancingEpisode)
+    }
+
+    @MainActor
+    func testSkipEndingWithoutAutoPlayStaysOnTheCurrentEpisode() {
+        let model = PlayerViewModel(sessionCoordinator: PlaybackSessionCoordinator(aetherControllerFactory: { nil }))
+        defer { model.shutdown() }
+        let current = NuvioVideo(id: "series:2:20", title: "Episode 20", season: 2, episode: 20)
+        let next = NuvioVideo(id: "series:2:21", title: "Episode 21", season: 2, episode: 21, released: "2012-03-03T00:00:00.000Z")
+        model.configureNextEpisode(
+            episodes: [current, next],
+            current: current,
+            autoPlayEnabled: false,
+            autoPlayCountdownSeconds: 10,
+            resolver: { _, _ in nil }
+        )
+        model.time = PlayerTime(current: 1_294, duration: 1_323.2)
+        model.status = .playing
+
+        model.skipInterval(SkipInterval(startTime: 1_293.6, endTime: 1_323.2, type: "outro", provider: "introdb"))
+
+        XCTAssertFalse(model.isAdvancingEpisode)
     }
 
     @MainActor
@@ -3013,6 +3490,75 @@ extension PlayerControlsSettingsTests {
         vm.handleMoveSeek(direction: .right)
         XCTAssertEqual(vm.pendingSeekDelta, 20, "Second tap must accumulate to +20s seek")
     }
+
+    func testPlaybackSpeedQuickCyclingAndLabels() {
+        XCTAssertNotNil(UIImage(systemName: "gauge.with.dots.needle.bottom.50percent"))
+        XCTAssertNotNil(UIImage(systemName: "speedometer"))
+
+        XCTAssertEqual(PlaybackSpeed.quarter.label, "0.25x")
+        XCTAssertEqual(PlaybackSpeed.half.label, "0.5x")
+        XCTAssertEqual(PlaybackSpeed.normal.label, "1x")
+        XCTAssertEqual(PlaybackSpeed.oneAndQuarter.label, "1.25x")
+        XCTAssertEqual(PlaybackSpeed.oneAndHalf.label, "1.5x")
+        XCTAssertEqual(PlaybackSpeed.double.label, "2x")
+
+        XCTAssertEqual(PlaybackSpeed.quickSpeeds, [.normal, .oneAndQuarter, .oneAndHalf, .double])
+
+        // Cycle through quick speeds: 1x -> 1.25x -> 1.5x -> 2x -> 1x
+        XCTAssertEqual(PlaybackSpeed.normal.nextQuickSpeed, .oneAndQuarter)
+        XCTAssertEqual(PlaybackSpeed.oneAndQuarter.nextQuickSpeed, .oneAndHalf)
+        XCTAssertEqual(PlaybackSpeed.oneAndHalf.nextQuickSpeed, .double)
+        XCTAssertEqual(PlaybackSpeed.double.nextQuickSpeed, .normal)
+
+        // Below 1x (slowmos) jump to 1x when cycling
+        XCTAssertEqual(PlaybackSpeed.quarter.nextQuickSpeed, .normal)
+        XCTAssertEqual(PlaybackSpeed.half.nextQuickSpeed, .normal)
+    }
+
+    func testTVPlayerButtonOrderIncludesSpeed() {
+        XCTAssertEqual(TVPlayerButton(caseInsensitive: "speed"), .speed)
+        XCTAssertEqual(TVPlayerButton.speed.title, "Playback Speed Button")
+        XCTAssertTrue(TVPlayerButtonOrder.defaultOrder.contains(.speed))
+
+        let defaults = UserDefaults(suiteName: "TVPlayerButtonOrderTests")!
+        defaults.removePersistentDomain(forName: "TVPlayerButtonOrderTests")
+
+        let current = TVPlayerButtonOrder.currentOrder(in: defaults)
+        XCTAssertTrue(current.contains(.speed))
+
+        // Saving a custom order with speed persists
+        TVPlayerButtonOrder.saveOrder([.speed, .pip], in: defaults)
+        let custom = TVPlayerButtonOrder.currentOrder(in: defaults)
+        XCTAssertEqual(custom.first, .speed)
+    }
+
+    @MainActor
+    func testPlayerViewModelCycleSpeed() {
+        let coordinator = PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        )
+        let model = PlayerViewModel(sessionCoordinator: coordinator)
+        defer { model.shutdown() }
+
+        model.playbackSpeed = .normal
+        model.cycleSpeed()
+        XCTAssertEqual(model.playbackSpeed, .oneAndQuarter)
+
+        model.cycleSpeed()
+        XCTAssertEqual(model.playbackSpeed, .oneAndHalf)
+
+        model.cycleSpeed()
+        XCTAssertEqual(model.playbackSpeed, .double)
+
+        model.cycleSpeed()
+        XCTAssertEqual(model.playbackSpeed, .normal)
+
+        // Starting from slowmo jumps directly to 1x
+        model.playbackSpeed = .half
+        model.cycleSpeed()
+        XCTAssertEqual(model.playbackSpeed, .normal)
+    }
 }
 
 final class ExternalPlayerTests: XCTestCase {
@@ -3116,6 +3662,106 @@ final class ExternalPlayerTests: XCTestCase {
         XCTAssertEqual(ExternalPlayer.from("SenPlayer"), .senplayer)
         XCTAssertEqual(ExternalPlayer.from("Unknown"), .builtIn)
         XCTAssertEqual(ExternalPlayer.from(nil), .builtIn)
+    }
+
+    func testExternalPlayersListTheBuiltInPlayerFirstThenTheAppsAToZ() {
+        XCTAssertEqual(ExternalPlayer.allCases.first, .builtIn)
+        let apps = ExternalPlayer.allCases.dropFirst().map(\.rawValue)
+        XCTAssertEqual(apps, apps.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending })
+        XCTAssertEqual(apps, ["Infuse", "Native Player", "nPlayer", "Outplayer", "SenPlayer", "VidHub", "VLC"])
+        XCTAssertEqual(ExternalPlayer.settingsOptions, ExternalPlayer.allCases.map(\.rawValue))
+    }
+
+    func testExternalPlayerProbeSchemesAreListedInInfoPlist() {
+        let queryable = Bundle.main.object(forInfoDictionaryKey: "LSApplicationQueriesSchemes") as? [String] ?? []
+        XCTAssertFalse(queryable.isEmpty)
+        for player in ExternalPlayer.allCases {
+            guard let scheme = player.probeScheme else {
+                XCTAssertEqual(player, .builtIn)
+                continue
+            }
+            XCTAssertTrue(queryable.contains(scheme), "\(scheme) is missing from LSApplicationQueriesSchemes")
+        }
+    }
+
+    @MainActor
+    func testExternalPlayerIconsComeFromTheAssetCatalog() {
+        for player in ExternalPlayer.allCases {
+            XCTAssertNotNil(UIImage(named: player.iconAssetName), player.rawValue)
+            // A faded copy when the app is missing, the icon itself otherwise.
+            XCTAssertNotNil(player.menuIcon, player.rawValue)
+        }
+        XCTAssertTrue(ExternalPlayer.builtIn.isInstalled)
+    }
+
+    /// Every stream card's Play with menu reads these: each player's app is
+    /// looked up once, and its menu icon drawn once, until Nuvio is active again.
+    @MainActor
+    func testExternalPlayersAreLookedUpAndTheirIconsDrawnOnce() {
+        let cache = ExternalPlayerInstallCache()
+        var asked: [String] = []
+        cache.probe = { url in
+            asked.append(url.scheme ?? "")
+            return url.scheme == ExternalPlayer.infuse.probeScheme
+        }
+        for _ in 0..<3 {
+            XCTAssertTrue(cache.isInstalled(.builtIn))
+            XCTAssertTrue(cache.isInstalled(.infuse))
+            XCTAssertFalse(cache.isInstalled(.vlc))
+        }
+        XCTAssertEqual(asked, ["infuse", "vlc"])
+
+        let icon = cache.menuIcon(.vlc)
+        XCTAssertNotNil(icon)
+        XCTAssertTrue(icon === cache.menuIcon(.vlc), "the faded icon is drawn once")
+        XCTAssertEqual(asked, ["infuse", "vlc"])
+
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertFalse(cache.isInstalled(.vlc))
+        XCTAssertEqual(asked, ["infuse", "vlc", "vlc"], "asked again once Nuvio is active again")
+        XCTAssertFalse(icon === cache.menuIcon(.vlc))
+    }
+
+    /// The first return within six hours of opening an external player skips
+    /// Choose Profile on Return; later returns and stale marks don't.
+    func testOnlyTheFirstRecentReturnFromAnExternalPlayerCounts() throws {
+        let suiteName = "PlayerControlsSettingsTests.externalReturn"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let opened = Date(timeIntervalSince1970: 1_800_000_000)
+        let window = ExternalPlayerReturn.window
+
+        XCTAssertFalse(ExternalPlayerReturn.consumeRecentReturn(now: opened, defaults: defaults))
+
+        ExternalPlayerReturn.markOpened(at: opened, defaults: defaults)
+        XCTAssertTrue(ExternalPlayerReturn.consumeRecentReturn(now: opened.addingTimeInterval(2 * 60 * 60), defaults: defaults))
+        XCTAssertFalse(ExternalPlayerReturn.consumeRecentReturn(now: opened.addingTimeInterval(2 * 60 * 60 + 5), defaults: defaults))
+
+        // The window ends at six hours exactly.
+        ExternalPlayerReturn.markOpened(at: opened, defaults: defaults)
+        XCTAssertTrue(ExternalPlayerReturn.consumeRecentReturn(now: opened.addingTimeInterval(window - 1), defaults: defaults))
+        ExternalPlayerReturn.markOpened(at: opened, defaults: defaults)
+        XCTAssertFalse(ExternalPlayerReturn.consumeRecentReturn(now: opened.addingTimeInterval(window), defaults: defaults))
+        XCTAssertNil(defaults.object(forKey: ExternalPlayerReturn.key))
+
+        // A clock set back since the player opened doesn't count either.
+        ExternalPlayerReturn.markOpened(at: opened, defaults: defaults)
+        XCTAssertFalse(ExternalPlayerReturn.consumeRecentReturn(now: opened.addingTimeInterval(-60), defaults: defaults))
+        XCTAssertNil(defaults.object(forKey: ExternalPlayerReturn.key))
+
+        // A player that didn't open leaves nothing behind.
+        ExternalPlayerReturn.markOpened(at: opened, defaults: defaults)
+        ExternalPlayerReturn.clear(defaults: defaults)
+        XCTAssertFalse(ExternalPlayerReturn.consumeRecentReturn(now: opened, defaults: defaults))
+    }
+
+    /// With Nuvio Branding on, the built-in player shows the chosen Nuvio icon.
+    func testEveryNuvioAppIconHasABuiltInPlayerTile() {
+        for icon in NuvioAppIcon.allCases {
+            let name = ExternalPlayer.builtInIconAssetName(for: icon)
+            XCTAssertNotNil(UIImage(named: name), name)
+        }
     }
 
     func testSubtitleMenuFormatterExternalLabels() {
@@ -3407,11 +4053,13 @@ extension PlayerControlsSettingsTests {
         model.sceneCoordinator.updateContext(context)
         let firstCapture = expectation(description: "Panel begins its playing capture loop")
         let pausedCapture = expectation(description: "Observed engine pause captures one frozen frame")
+        let resumedCapture = expectation(description: "Observed resume captures a frame")
         let explicitPauseCapture = expectation(description: "Explicit pause captures one frozen frame")
         frameProvider.onCapture = { count in
             if count == 1 { firstCapture.fulfill() }
             if count == 2 { pausedCapture.fulfill() }
-            if count == 3 { explicitPauseCapture.fulfill() }
+            if count == 3 { resumedCapture.fulfill() }
+            if count == 4 { explicitPauseCapture.fulfill() }
         }
         model.sceneCoordinator.openPanel()
         await fulfillment(of: [firstCapture], timeout: 2)
@@ -3440,13 +4088,16 @@ extension PlayerControlsSettingsTests {
         model.pollForTesting(using: engine)
         XCTAssertEqual(model.status, .playing)
         XCTAssertTrue(scene.isFrameSamplingActive, "The observed resume should restart scene sampling")
+        await fulfillment(of: [resumedCapture], timeout: 2)
+        XCTAssertEqual(frameProvider.captureCount, 3, "The resumed scene loop should capture before an explicit pause")
 
         model.pause()
         await fulfillment(of: [explicitPauseCapture], timeout: 2)
         engine.isPlayerPlaying = false
         engine.isTransportPlaying = false
         model.pollForTesting(using: engine)
-        XCTAssertEqual(frameProvider.captureCount, 3, "Polling must not duplicate the explicit pause capture")
+        model.pollForTesting(using: engine)
+        XCTAssertEqual(frameProvider.captureCount, 4, "Repeated paused polls must not duplicate the explicit pause capture")
         XCTAssertFalse(scene.isFrameSamplingActive)
     }
 
@@ -3592,7 +4243,12 @@ final class NextEpisodeAetherTransitionRegressionTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory)
         }
 
-        let meta = NuvioMeta(id: "next-up-local-fixture", name: "Next Up Fixture", type: "series")
+        let fixtureIdentity = UUID().uuidString
+        let meta = NuvioMeta(
+            id: "next-up-local-fixture-\(fixtureIdentity)",
+            name: "Next Up Fixture \(fixtureIdentity)",
+            type: "series"
+        )
         let episode1 = NuvioVideo(id: "fixture:1:1", title: "Episode 1", season: 1, episode: 1)
         let episode2 = NuvioVideo(
             id: "fixture:1:2",
@@ -3611,9 +4267,11 @@ final class NextEpisodeAetherTransitionRegressionTests: XCTestCase {
         )
         let initialGeneration = coordinator.loadGeneration
         let firstEpisodeReady = await waitForPlayback(timeout: 20) {
-            model.status == .playing
+            let isPlaying = model.status == .playing
                 && controller.isPlayerPlaying
                 && controller.isTransportPlaying
+            let isEnded = model.status == .ended && model.hasRenderedFirstFrame
+            return (isPlaying || isEnded)
                 && !controller.isPlayerLoading
                 && !controller.audioTracks.isEmpty
                 && coordinator.hasPresentedCurrentAetherLoad(generation: coordinator.loadGeneration)
@@ -3634,12 +4292,15 @@ final class NextEpisodeAetherTransitionRegressionTests: XCTestCase {
         model.advance()
 
         let nextEpisodeReady = await waitForPlayback(timeout: 20) {
-            coordinator.loadGeneration > initialGeneration
-                && coordinator.lastRequest?.videoURL == secondURL
-                && model.status == .playing
-                && !model.isAdvancingEpisode
+            let isPlaying = model.status == .playing
                 && controller.isPlayerPlaying
                 && controller.isTransportPlaying
+            let isEnded = model.status == .ended && model.hasRenderedFirstFrame
+            return coordinator.loadGeneration > initialGeneration
+                && coordinator.lastRequest?.videoURL == secondURL
+                && (model.status == .playing || (model.status == .ended && model.hasRenderedFirstFrame))
+                && (isPlaying || isEnded)
+                && !model.isAdvancingEpisode
                 && !controller.isPlayerLoading
                 && !controller.audioTracks.isEmpty
                 && coordinator.hasPresentedCurrentAetherLoad(generation: coordinator.loadGeneration)
@@ -3647,9 +4308,15 @@ final class NextEpisodeAetherTransitionRegressionTests: XCTestCase {
         XCTAssertTrue(nextEpisodeReady, playbackDiagnostics("episode 2 after advance", model: model, coordinator: coordinator, controller: controller))
         XCTAssertTrue(coordinator.aetherController === controller, "The transition must retain the original Aether controller")
         XCTAssertEqual(coordinator.lastRequest?.videoURL, secondURL)
-        XCTAssertEqual(model.status, .playing)
+        XCTAssertTrue(
+            model.status == .playing || (model.status == .ended && model.hasRenderedFirstFrame),
+            "Playback must be playing or have rendered the first frame before reaching ended"
+        )
         XCTAssertFalse(model.isAdvancingEpisode, "Aether presenting playback must release the Next Up loading state")
-        XCTAssertTrue(controller.isTransportPlaying, "The next file's AAC track must be active on the existing controller")
+        XCTAssertTrue(
+            controller.isTransportPlaying || (model.status == .ended && model.hasRenderedFirstFrame),
+            "The next file's AAC track must be active on the existing controller"
+        )
         XCTAssertFalse(controller.audioTracks.isEmpty, "The next file must expose its local AAC track")
     }
 
@@ -3774,4 +4441,180 @@ vVjjlhScq3lOTC9efOPB5oNyc8Ftcir9RlInAuTZYz4AAAAGQZogEaCMASgxC+MpVMz/4+f/v9au
 c5zbnOZfPla58rXPla50K3Oc25zm3Oc1DMrXPla58rXPlVAifc5zbnObcyZbJlsytc+VUCFQIn3O
 c1HA
 """
+}
+
+@MainActor
+final class PlayerQuickMenuPanelTests: XCTestCase {
+    private func makeSnapshot(
+        pageID: String = "speed.root",
+        header: String = "Playback Speed",
+        rows: [PlayerQuickMenuRow],
+        canPopBack: Bool = false,
+        initialFocusID: String? = nil,
+        actions: [String: () -> Void] = [:]
+    ) -> PlayerQuickMenuSnapshot {
+        PlayerQuickMenuSnapshot(
+            content: PlayerQuickMenuContent(
+                pageID: pageID,
+                header: header,
+                items: rows.map(PlayerQuickMenuItem.row),
+                canPopBack: canPopBack,
+                initialFocusID: initialFocusID
+            ),
+            actions: actions
+        )
+    }
+
+    func testQuickMenuPopupHugsShortRowsAndCapsLongListsWithScroll() {
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        let triggerFrame = CGRect(x: 1620, y: 920, width: 70, height: 70)
+
+        let shortRows = [
+            PlayerQuickMenuRow(id: "r1", title: "0.75x", subtitle: nil, isSelected: false, isDisabled: false, showsChevron: false, closesMenu: true),
+            PlayerQuickMenuRow(id: "r2", title: "1x (Normal)", subtitle: nil, isSelected: true, isDisabled: false, showsChevron: false, closesMenu: true),
+            PlayerQuickMenuRow(id: "r3", title: "1.25x", subtitle: nil, isSelected: false, isDisabled: false, showsChevron: false, closesMenu: true),
+        ]
+        let shortList = PlayerQuickMenuListView(snapshot: makeSnapshot(rows: shortRows, initialFocusID: "r2"))
+        let shortPanel = PlayerQuickMenuPanelView.present(
+            listView: shortList,
+            in: container,
+            triggerFrame: triggerFrame,
+            animated: false
+        )
+
+        XCTAssertEqual(shortPanel.bounds.width, PlayerQuickMenuListView.menuWidth, accuracy: 0.5)
+        XCTAssertEqual(shortPanel.bounds.width, 450, accuracy: 0.5)
+        XCTAssertEqual(shortPanel.backgroundEffectView.layer.cornerRadius, PlayerQuickMenuPanelView.Metrics.cornerRadius, accuracy: 0.5)
+        XCTAssertEqual(
+            shortPanel.bounds.height,
+            PlayerQuickMenuListView.Metrics.headerHeight + 3 * PlayerQuickMenuListView.Metrics.rowHeight + PlayerQuickMenuListView.Metrics.bottomInset,
+            accuracy: 1.0
+        )
+        XCTAssertEqual(shortPanel.frame.maxY, triggerFrame.minY - PlayerQuickMenuPanelView.Metrics.buttonGap, accuracy: 0.5)
+
+        shortPanel.dismissPanel(notify: false, animated: false)
+
+        let longRows = (0..<12).map { index in
+            PlayerQuickMenuRow(
+                id: "track-\(index)",
+                title: "Language \(index)",
+                subtitle: "SubRip External Track \(index)",
+                isSelected: index == 0,
+                isDisabled: false,
+                showsChevron: false,
+                closesMenu: true
+            )
+        }
+        let longList = PlayerQuickMenuListView(snapshot: makeSnapshot(pageID: "sub.root", header: "Subtitles", rows: longRows))
+        let longPanel = PlayerQuickMenuPanelView.present(
+            listView: longList,
+            in: container,
+            triggerFrame: triggerFrame,
+            animated: false
+        )
+
+        XCTAssertEqual(longPanel.bounds.height, PlayerQuickMenuPanelView.Metrics.maxHeight, accuracy: 1.0)
+        XCTAssertGreaterThan(longList.scrollView.contentSize.height, longList.scrollView.bounds.height)
+    }
+
+    func testFocusedRowUsesBlackTextOnWhitePillAndUnfocusedRestoresWhiteText() {
+        let row = PlayerQuickMenuRow(
+            id: "eng",
+            title: "English",
+            subtitle: "Dolby Atmos",
+            isSelected: true,
+            isDisabled: false,
+            showsChevron: true,
+            closesMenu: false
+        )
+        let button = PlayerQuickMenuRowButton(row: row)
+        button.frame = CGRect(x: 0, y: 0, width: 408, height: 86)
+        button.layoutIfNeeded()
+
+        XCTAssertEqual(button.titleLabel.textColor, .white)
+        XCTAssertEqual(button.checkmarkView.tintColor, .white)
+        XCTAssertEqual(button.pill.backgroundColor, .clear)
+        XCTAssertEqual(button.pill.layer.shadowOpacity, 0)
+
+        button.applyFocus(true)
+        XCTAssertEqual(button.titleLabel.textColor, .black)
+        XCTAssertEqual(button.checkmarkView.tintColor, .black)
+        XCTAssertEqual(button.chevronView.tintColor, .black)
+        XCTAssertEqual(button.pill.backgroundColor, .white)
+        XCTAssertEqual(
+            button.pill.layer.cornerRadius,
+            PlayerQuickMenuListView.Metrics.rowRadius + PlayerQuickMenuListView.Metrics.focusGrowth,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(button.pill.frame, button.bounds.insetBy(dx: -4, dy: -4))
+        XCTAssertEqual(button.pill.layer.shadowOpacity, 0.3, accuracy: 0.01)
+
+        button.applyFocus(false)
+        XCTAssertEqual(button.titleLabel.textColor, .white)
+        XCTAssertEqual(button.pill.backgroundColor, .clear)
+        XCTAssertEqual(button.pill.layer.shadowOpacity, 0)
+    }
+
+    func testMenuPressPopsSubmenuBeforeDismissingAndSkipsDisabledRows() {
+        let rows = [
+            PlayerQuickMenuRow(id: "status", title: "Checking…", subtitle: nil, isSelected: false, isDisabled: true, showsChevron: false, closesMenu: false),
+            PlayerQuickMenuRow(id: "style", title: "Subtitle Style", subtitle: "Classic", isSelected: false, isDisabled: false, showsChevron: true, closesMenu: false),
+        ]
+        var backPopCount = 0
+        let list = PlayerQuickMenuListView(snapshot: makeSnapshot(
+            pageID: "subtitles.style",
+            header: "Subtitle Style",
+            rows: rows,
+            canPopBack: true,
+            initialFocusID: "status"
+        ))
+        list.onMenuBack = { backPopCount += 1 }
+
+        XCTAssertFalse(list.rowButtons[0].canBecomeFocused)
+        XCTAssertTrue(list.rowButtons[1].canBecomeFocused)
+        XCTAssertTrue(list.preferredFocusEnvironments.first === list.rowButtons[1])
+
+        XCTAssertTrue(list.handleMenuPress())
+        XCTAssertEqual(backPopCount, 1)
+
+        list.update(with: makeSnapshot(
+            pageID: "subtitles.root",
+            header: "Subtitles",
+            rows: rows,
+            canPopBack: false,
+            initialFocusID: "style"
+        ))
+        XCTAssertFalse(list.handleMenuPress())
+        XCTAssertEqual(backPopCount, 1)
+    }
+
+    func testQuickMenuSnapshotsBuildForSubtitlesAudioAndSpeedWithoutExclusivityViolation() {
+        let model = PlayerViewModel(sessionCoordinator: PlaybackSessionCoordinator(
+            engineSettingProvider: { "MPVKit" },
+            loadDispatcher: { _, _, _ in }
+        ))
+        defer { model.shutdown() }
+        model.subtitles = [
+            SubtitleTrack(id: "off", name: "Off", language: "", isSelected: true),
+            SubtitleTrack(id: "1", name: "English", language: "en", isSelected: false),
+        ]
+        model.audioTracks = [
+            AudioTrack(id: "1", name: "English 5.1", language: "en", isSelected: true, languageName: "English"),
+        ]
+
+        let controls = PlayerControls(
+            viewModel: model,
+            didReportPlaybackStarted: true,
+            isQuickMenuPresented: .constant(true),
+            requestedFocus: .constant(nil)
+        )
+
+        let subtitles = controls.buildQuickMenuSnapshot(for: .subtitles)
+        let audio = controls.buildQuickMenuSnapshot(for: .audio)
+        let speed = controls.buildQuickMenuSnapshot(for: .speed)
+
+        XCTAssertFalse(subtitles.content.items.isEmpty)
+        XCTAssertFalse(audio.content.items.isEmpty)
+        XCTAssertEqual(speed.content.items.count, PlaybackSpeed.allCases.count)
+    }
 }

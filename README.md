@@ -1,3 +1,5 @@
+<p align="center"><a href="https://discord.gg/2YnNr2xmnJ"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white&style=for-the-badge" alt="Join the NuvioTVOS Discord" /></a><br />Chat, get help, report bugs, and share feature ideas.</p>
+
 <div align="center">
 
   <img src="https://github.com/tapframe/NuvioTV/blob/main/assets/brand/app_logo_wordmark.png" alt="Nuvio" width="300" />
@@ -48,22 +50,22 @@ Download the latest Apple TV `.ipa` from [Releases](https://github.com/bobsupra/
 ## Latest tvOS Beta
 
 <!-- BEGIN LATEST_BETA -->
-**Beta 3.5.0** is the latest tvOS release.
+**Beta 3.5.3** is the latest tvOS release.
 
-[Quick download (.ipa)](https://github.com/bobsupra/NuvioTVOS/releases/download/tvos-beta-3.5.0/NuvioTV-3.5.0-unsigned-release.ipa) · [Read the release notes](https://github.com/bobsupra/NuvioTVOS/releases/tag/tvos-beta-3.5.0) · [Report a bug or suggest an idea](https://github.com/bobsupra/NuvioTVOS/issues/new/choose)
+[Quick download (.ipa)](https://github.com/bobsupra/NuvioTVOS/releases/download/tvos-beta-3.5.3/NuvioTV-3.5.3-unsigned-release.ipa) · [Read the release notes](https://github.com/bobsupra/NuvioTVOS/releases/tag/tvos-beta-3.5.3) · [Report a bug or suggest an idea](https://github.com/bobsupra/NuvioTVOS/issues/new/choose)
 <!-- END LATEST_BETA -->
 
 The IPA requires a compatible tvOS development or sideloading signing workflow before installation.
 
-### New in Beta 3.5.0
+### New in Beta 3.5.3
 
-- **AutoSubSync & Sync by Audio:** Lines add-on subtitles up with the video automatically using embedded MKV Cues index range requests. When no embedded subtitle reference exists, Sync by Audio listens to speech patterns through AetherEngine's shared audio tap to dynamically line lines up and track delay.
-- **Siri Remote Custom Gestures & Expert Mode:** Gesture recognition in the player with 8 ready-made shortcuts (chapter skips, intro/outro jump, -30s rewind, subtitle toggle, audio track switch, and next episode), plus an Expert Mode to record custom gestures and draw touchpad shapes for 11 actions.
-- **Watch Party Sidebar Toggle:** Customizable setting in **Settings → General** to show or hide the Watch Party tab in the sidebar navigation.
-- **MDBList Integration & Filters:** Direct MDBList catalog sources and dynamic filtering support across Collections.
-- **Profile Cloud Sync:** Synchronizes custom profile background art and add-on names to your cloud account.
-- **Native IMDb Trailer Streams:** Directly resolves high-definition trailer playback sources from IMDb on Details screens.
-- **Top Shelf & Focus Hardening:** Remote library items on Apple TV Top Shelf, focus-safe Back routing in Calendar, day panel scroll stabilization, and clamped episode guide index on long series.
+- **Native IPTV & Programme Guide (EPG):** Full browsable live TV guide grid, multi-feed XMLTV merging, and per-source channel preferences.
+- **Plex Multi-Library Scalability:** Shared 150k-item server limit preventing high memory usage, isolated per-library saves on serial background queues, and connection timeout retries.
+- **Anime & Metadata Discovery (AniList, MAL & Kitsu):** User reviews in anime details, long-press card menu ("Find on AniList / MAL / Kitsu"), native metadata for Kitsu and MAL, voice actor pages, and clean season chains.
+- **Core Animation Smoothness:** Details, catalog rows, Home rows, and episode strips migrated to Core Animation with locked title alignment; focus outline restoration and tab switch memory leak fix.
+- **Playback, Usenet & Subtitles:** Usenet read-ahead disk cache for zero-stall forward skipping, dynamic add-on subtitle upgrade, MPVKit cache-accurate bar and Siri/Control Center overlay retention, and official stream badges.
+- **AIOStreams & Plugins (r2):** Removed 15-addon limit, preserved plugin Usenet streams, configurable Node.js memory limits, and ARMv8.0 V8 snapshot.
+- **Authentication & Profiles:** Sign in with short device code, sign-out confirmation dialog, restored sidebar profile switcher, and diagnostic URL redaction.
 
 ### Built-in Player
 
@@ -76,9 +78,13 @@ Nuvio's free built-in **AetherEngine** is the default in Auto mode. **MPVKit** i
 
 For supported 48 kHz TrueHD Atmos and DTS:X VOD, **Settings → Playback → Player → Atmos & DTS:X Spatial Audio (Beta)** opts into a fixed 9.1.6 render on tvOS 26+. It is off by default. The engine delivers 24-bit PCM to the system for HDMI and AirPods Spatial Audio, or lossy APAC for AirPlay; this is not TrueHD or DTS-HD bitstream passthrough. See [the spatial audio notes](docs/truehd-spatial-audio.md) for supported sources and fallback behavior.
 
+### Supported Media Servers & Sources
+
+[Plex](https://plex.tv) · [Jellyfin](https://jellyfin.org) · Live TV (IPTV / M3U) · SMB (NAS / Network Shares) · [Usenet (NNTP)](https://en.wikipedia.org/wiki/Usenet) · [AIOStreams](https://github.com/Viren070/AIOStreams) · [Stremio Add-ons](https://stremio.com)
+
 ### Supported Tracking Services
 
-[Trakt](https://trakt.tv) · [Simkl](https://simkl.com) · [WeTrakr](https://wetrakr.com) · [MDBList](https://mdblist.com)
+[Trakt](https://trakt.tv) · [Simkl](https://simkl.com) · [AniList](https://anilist.co) · [MyAnimeList](https://myanimelist.net) · [WeTrakr](https://wetrakr.com) · [MDBList](https://mdblist.com)
 
 ### Notes
 
@@ -93,7 +99,7 @@ The shared mobile code remains in [composeApp](./composeApp), alongside the iOS 
 
 ## Current tvOS App
 
-Native SwiftUI Apple TV app with configurable catalogs; profile-scoped Nuvio libraries, Jellyfin libraries, and SMB shares; Calendar and follows; and Watch Party. Top Shelf supports configurable content in carousel, landscape, and poster layouts. Optional Seekr seek previews show frames near the playhead. Playback uses AetherEngine, with MPVKit for demanding cases; the app also supports native Usenet/NNTP playback and opt-in P2P torrent streaming. See the [tvOS source](./tvosApp/NuvioTV) and [Tuist project](./tvosApp/Project.swift).
+Native SwiftUI Apple TV app with configurable catalogs; profile-scoped Nuvio libraries, Plex servers, Jellyfin libraries, and SMB shares; Calendar and follows; and Watch Party. Top Shelf supports configurable content in carousel, landscape, and poster layouts. Optional Seekr seek previews show frames near the playhead. Playback uses AetherEngine, with MPVKit for demanding cases; the app also supports native Usenet/NNTP playback. See the [tvOS source](./tvosApp/NuvioTV) and [Tuist project](./tvosApp/Project.swift).
 
 ## Contributing
 
