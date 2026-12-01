@@ -132,22 +132,20 @@ jobs:
                   labels_enum + "/// Profile-scoped memory of the exact playable link",
               ),
               (
-                  "        let savedAt: Date?\n    }\n",
-                  "        let savedAt: Date?\n        let streamName: String?\n        let addonName: String?\n    }\n",
+                  "        let sourceID: String?\n    }\n",
+                  "        let sourceID: String?\n        let streamName: String?\n        let addonName: String?\n    }\n",
               ),
               (
                   "        savedAt: Date = Date()\n    ) {\n        let cleanUrl",
                   "        savedAt: Date = Date(),\n        streamName: String? = nil,\n        addonName: String? = nil\n    ) {\n        let cleanUrl",
               ),
               (
-                  "            episode: episode,\n            savedAt: savedAt\n        )\n",
-                  "            episode: episode,\n            savedAt: savedAt,\n            streamName: streamName,\n            addonName: addonName\n        )\n",
+                  "            sourceID: (sourceID ?? \"\").isEmpty ? nil : sourceID\n        )\n",
+                  "            sourceID: (sourceID ?? \"\").isEmpty ? nil : sourceID,\n            streamName: streamName,\n            addonName: addonName\n        )\n",
               ),
               (
-                  "        var records = loadRecords(profileId: profileId)\n        let keys = candidateKeys(for: trimmedMetaId, meta: meta)\n        for key in keys {\n            records[key] = record\n        }\n        persistRecords(records, profileId: profileId)\n",
-                  """        var records = loadRecords(profileId: profileId)
-                  let keys = candidateKeys(for: trimmedMetaId, meta: meta)
-                  for key in keys {
+                  "        for key in keys {\n            records[key] = record\n        }\n",
+                    """        for key in keys {
                       var merged = record
                       if streamName == nil, addonName == nil,
                          let existing = records[key], existing.url == cleanUrl {
@@ -157,17 +155,21 @@ jobs:
                               season: record.season,
                               episode: record.episode,
                               savedAt: record.savedAt,
+                              sourceID: record.sourceID,
                               streamName: existing.streamName,
                               addonName: existing.addonName
                           )
                       }
                       records[key] = merged
                   }
-                  persistRecords(records, profileId: profileId)
           """,
-              ),
-              (
-                  "    static func remove(\n        metaId: String,\n        season: Int? = nil,\n        episode: Int? = nil,\n        meta: NuvioMeta? = nil,\n        profileId: String? = nil\n    ) {\n",
+                ),
+                (
+                    "            record.sourceID ?? \"-\"\n        ].joined(separator: \"|\")\n",
+                    "            record.sourceID ?? \"-\",\n            streamName ?? \"-\",\n            addonName ?? \"-\"\n        ].joined(separator: \"|\")\n",
+                ),
+                (
+                    "    static func remove(\n        metaId: String,\n        season: Int? = nil,\n        episode: Int? = nil,\n        meta: NuvioMeta? = nil,\n        profileId: String? = nil\n    ) {\n",
                   """    static func labels(
                   metaId: String,
                   season: Int?,
@@ -210,8 +212,8 @@ jobs:
                   "        let stream = NuvioStream(\n            url: parsed.directURL,\n            name: displayName,\n",
               ),
               (
-                  "            notPlayable: isNotPlayable ? true : nil\n        )\n    }\n",
-                  "            notPlayable: isNotPlayable ? true : nil\n        )\n        StreamSourceLabels.record(stream)\n        return stream\n    }\n",
+                  "            releaseInfo: streamData?.releaseInfo\n        )\n    }\n",
+                  "            releaseInfo: streamData?.releaseInfo\n        )\n        StreamSourceLabels.record(stream)\n        return stream\n    }\n",
               ),
           ])
 
