@@ -215,6 +215,9 @@ actor PlaybackStreamDiskCache {
     private let freeSpaceProvider: FreeSpaceProvider
     private var cachedChunkIndices: Set<Int> = []
     private var chunkAccessOrder: [Int] = []
+    /// True when the most recent write was skipped because free space is at the reserve boundary.
+    /// Cleared on the next successful write. Surfaced to the debug HUD as a "low disk" indicator.
+    private(set) var lastWriteBlockedByFreeSpace = false
 
     init(
         sessionID: String,
@@ -262,6 +265,7 @@ actor PlaybackStreamDiskCache {
                 freeSpaceReserve: freeSpaceReserveBytes, freeSpaceProvider: resolvedProvider
             )
         }
+        PlaybackStreamDiskBudget.cleanupLeftoverPrunedDirectories(in: root)
     }
 
     nonisolated static func manifestURL(for directory: URL) -> URL {
@@ -440,6 +444,7 @@ actor PlaybackStreamDiskCache {
                 let rechecked = freeSpaceProvider(cacheDirectory)
                 if rechecked >= 0 && rechecked - writeOverhead < freeSpaceReserveBytes {
                     diskCacheLog.warning("Free-space reserve boundary reached (\(rechecked) bytes free). Skipping disk write for chunk \(index).")
+                    lastWriteBlockedByFreeSpace = true
                     return false
                 }
             }
@@ -451,6 +456,7 @@ actor PlaybackStreamDiskCache {
                 try data.write(to: fileURL, options: .atomic)
                 cachedChunkIndices.insert(index)
                 touchChunk(index)
+                lastWriteBlockedByFreeSpace = false
                 return enforceBudget(playheadOffset: playheadOffset)
             } catch {
                 diskCacheLog.error("Failed to write chunk \(index): \(error.localizedDescription)")
@@ -642,6 +648,17 @@ final class PlaybackStreamDiskBudget: @unchecked Sendable {
     let lock = NSLock()
     private var sizes: [URL: (date: Date?, bytes: Int64)] = [:]
 
+    static func cleanupLeftoverPrunedDirectories(in root: URL) {
+        DispatchQueue.global(qos: .utility).async {
+            guard let entries = try? FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: nil, options: []
+            ) else { return }
+            for entry in entries where entry.lastPathComponent.hasPrefix(".pruning-") {
+                try? FileManager.default.removeItem(at: entry)
+            }
+        }
+    }
+
     func record(_ directory: URL, bytes: Int64) {
         let date = try? directory.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         sizes[directory] = (date, bytes)
@@ -708,6 +725,17 @@ final class PlaybackStreamDiskBudget: @unchecked Sendable {
             let isOverBudget = totalCached.overflow || totalCached.partialValue > limit
             let isUnderReserve = volumeFree >= 0 && volumeFree < freeSpaceReserve
             guard isOverBudget || isUnderReserve else { break }
+            if !isUnderReserve {
+                let trashURL = root.appendingPathComponent(".pruning-\(UUID().uuidString)", isDirectory: true)
+                if (try? FileManager.default.moveItem(at: session.url, to: trashURL)) != nil {
+                    otherBytes -= session.bytes
+                    sizes.removeValue(forKey: session.url)
+                    DispatchQueue.global(qos: .utility).async {
+                        try? FileManager.default.removeItem(at: trashURL)
+                    }
+                    continue
+                }
+            }
             do {
                 try FileManager.default.removeItem(at: session.url)
                 otherBytes -= session.bytes

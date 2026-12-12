@@ -12,6 +12,7 @@ struct ScenePanelWatchPartyFocusContext {
 
 struct ScenePanelView: View {
     @ObservedObject var viewModel: SceneViewModel
+    @ObservedObject private var speedHistory = PlaybackSpeedHistory.shared
     var isAdvancing: Bool = false
     let onDismiss: () -> Void
     let onPlayNextEpisode: (() -> Void)?
@@ -503,7 +504,7 @@ struct ScenePanelView: View {
         .padding(.vertical, 16)
         .padding(.horizontal, 12)
         .frame(width: 184, height: 256)
-        .modifier(TvCardGlassBackground(isFocused: false, shape: RoundedRectangle(cornerRadius: 32, style: .continuous)))
+        .modifier(TvCardGlassBackground(isFocused: false, shape: AppPanelStyle.shape()))
     }
     
     // MARK: - Info Tab Content (Horizontal Playback Telemetry)
@@ -518,6 +519,7 @@ struct ScenePanelView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         infoRow(label: "Engine", value: info.engine)
                         infoRow(label: "Version", value: info.version)
+                        networkSpeedSection
                     }
                 }
                 
@@ -528,6 +530,9 @@ struct ScenePanelView: View {
                         infoRow(label: "Resolution", value: info.resolution)
                         if let upscaling = info.upscaling, !upscaling.isEmpty {
                             infoRow(label: "Upscaling", value: upscaling)
+                        }
+                        if let stereo = info.videoStereo, !stereo.isEmpty {
+                            infoRow(label: "3D", value: stereo)
                         }
                         infoRow(label: "Frame Rate", value: info.frameRate)
                         infoRow(label: "Dynamic Range", value: info.dynamicRange)
@@ -584,9 +589,31 @@ struct ScenePanelView: View {
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
         .frame(width: width, height: height, alignment: .topLeading)
-        .modifier(TvCardGlassBackground(isFocused: false, shape: RoundedRectangle(cornerRadius: 32, style: .continuous)))
+        .modifier(TvCardGlassBackground(isFocused: false, shape: AppPanelStyle.shape()))
     }
     
+    private var networkSpeedSection: some View {
+        let samples = speedHistory.samples
+        let peak = samples.max() ?? 0
+        let current = samples.last ?? 0
+        return VStack(alignment: .leading, spacing: 6) {
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(height: 1)
+                .padding(.vertical, 4)
+
+            infoRow(label: "Download", value: current > 0 ? String(format: "%.1f Mbit/s", current) : "--")
+
+            if samples.count > 1 {
+                SpeedSparkline(samples: samples, peak: peak)
+                    .frame(height: 64)
+                Text(String(format: "peak %.1f Mbit/s", peak))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(Color.white.opacity(0.65))
+            }
+        }
+    }
+
     private func infoRow(label: String, value: String, lineLimit: Int = 1) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 14) {
             Text(label)

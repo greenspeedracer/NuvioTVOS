@@ -43,29 +43,27 @@
 
 Download the latest Apple TV `.ipa` from [Releases](https://github.com/bobsupra/NuvioTVOS/releases), then sideload it with Xcode, Apple Configurator, or your preferred tool. See the release notes for known issues.
 
-> **AltStore / SideStore / Feather Source:** Add `https://raw.githubusercontent.com/bobsupra/NuvioTVOS/main/apps.json` · [Add to AltStore](altstore://source?url=https://raw.githubusercontent.com/bobsupra/NuvioTVOS/main/apps.json) · [Add to SideStore](sidestore://source?url=https://raw.githubusercontent.com/bobsupra/NuvioTVOS/main/apps.json)
+> **AltStore / SideStore / Feather Source:** Add `https://raw.githubusercontent.com/bobsupra/NuvioTVOS/main/apps.json` · [Add to AltStore](altstore://source?url=https://raw.githubusercontent.com/bobsupra/NuvioTVOS/main/apps.json) · [Add to SideStore](sidestore://source?url=https://raw.githubusercontent.com/bobsupra/NuvioTVOS/main/apps.json) · [Install with BeamIPA (macOS & Windows)](https://beamipa.app/install?repo=bobsupra/NuvioTVOS)
 
 > **New beta alerts:** [Manage notifications](https://github.com/bobsupra/NuvioTVOS/subscription) → choose **Custom → Releases**.
 
 ## Latest tvOS Beta
 
 <!-- BEGIN LATEST_BETA -->
-**Beta 3.5.3** is the latest tvOS release.
+**Beta 3.5.8** is the latest tvOS release.
 
-[Quick download (.ipa)](https://github.com/bobsupra/NuvioTVOS/releases/download/tvos-beta-3.5.3/NuvioTV-3.5.3-unsigned-release.ipa) · [Read the release notes](https://github.com/bobsupra/NuvioTVOS/releases/tag/tvos-beta-3.5.3) · [Report a bug or suggest an idea](https://github.com/bobsupra/NuvioTVOS/issues/new/choose)
+[Quick download (.ipa)](https://github.com/bobsupra/NuvioTVOS/releases/download/tvos-beta-3.5.8/NuvioTV-3.5.8-unsigned-release.ipa) · [Read the release notes](https://github.com/bobsupra/NuvioTVOS/releases/tag/tvos-beta-3.5.8) · [Report a bug or suggest an idea](https://github.com/bobsupra/NuvioTVOS/issues/new/choose)
 <!-- END LATEST_BETA -->
 
 The IPA requires a compatible tvOS development or sideloading signing workflow before installation.
 
-### New in Beta 3.5.3
+### New in Beta 3.5.8
 
-- **Native IPTV & Programme Guide (EPG):** Full browsable live TV guide grid, multi-feed XMLTV merging, and per-source channel preferences.
-- **Plex Multi-Library Scalability:** Shared 150k-item server limit preventing high memory usage, isolated per-library saves on serial background queues, and connection timeout retries.
-- **Anime & Metadata Discovery (AniList, MAL & Kitsu):** User reviews in anime details, long-press card menu ("Find on AniList / MAL / Kitsu"), native metadata for Kitsu and MAL, voice actor pages, and clean season chains.
-- **Core Animation Smoothness:** Details, catalog rows, Home rows, and episode strips migrated to Core Animation with locked title alignment; focus outline restoration and tab switch memory leak fix.
-- **Playback, Usenet & Subtitles:** Usenet read-ahead disk cache for zero-stall forward skipping, dynamic add-on subtitle upgrade, MPVKit cache-accurate bar and Siri/Control Center overlay retention, and official stream badges.
-- **AIOStreams & Plugins (r2):** Removed 15-addon limit, preserved plugin Usenet streams, configurable Node.js memory limits, and ARMv8.0 V8 snapshot.
-- **Authentication & Profiles:** Sign in with short device code, sign-out confirmation dialog, restored sidebar profile switcher, and diagnostic URL redaction.
+- **Yearly Viewing Recap:** Added a **Year Recap** experience in **Library** powered by a new watch session log store and soundtrack playback.
+- **Searchable Settings:** Added **Search settings** with 690+ indexed options across categories and nested setup pages (including AIOStreams & Plugins), typo tolerance, inline switch toggles, and Back-to-result focus restoration.
+- **Speech Subtitles & Tracker Ratings:** Added real-time on-device speech-to-text subtitles, dual-subtitle display, seamless engine switching, and direct rating across **Trakt**, **Simkl**, **WeTrakr**, **MDBList**, **AniList**, **MAL**, and **Kitsu**.
+- **AetherEngine 7.82.0 & EWA Lanczos Upscaling:** Added radial **EWA Lanczos** upscaling presets (**Balanced**, **Sharp**, **Sharpest 4-Tap**), remote HLS audio renditions, audio-only Atmos/DTS:X rendering, letterbox clean-aperture (`clap`) zoom support, and FFmpegBuild 4.1.2/4.1.3 updates.
+- **Node.js r3, Plex Collections & Polish:** Fixed AIOStreams 2.39.0 `spawn()` crashes on tvOS, added personal Plex collections on Home, sized Skip capsules dynamically (#910), fixed seek-as-pause (#898), Trakt 401 refresh (#899), and Grid hero focus restoration (#891).
 
 ### Built-in Player
 

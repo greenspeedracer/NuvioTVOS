@@ -5,6 +5,8 @@ import SwiftUI
 enum PlayerSidePanel: Equatable {
     case episodes
     case sources
+    case secondaryAudioSources
+    case liveChannels
 }
 
 // MARK: - Chrome
@@ -12,10 +14,11 @@ enum PlayerSidePanel: Equatable {
 /// Right-anchored in-player side sheet (episodes / sources).
 struct PlayerSidePanelChrome<Content: View>: View {
     let title: String
+    var width: CGFloat = 640
     var onExit: () -> Void = {}
     @ViewBuilder var content: Content
 
-    private let panelCornerRadius: CGFloat = 34
+    private let panelCornerRadius: CGFloat = AppPanelStyle.outerCornerRadius
 
     var body: some View {
         HStack(spacing: 0) {
@@ -34,7 +37,7 @@ struct PlayerSidePanelChrome<Content: View>: View {
                     .frame(maxHeight: .infinity)
             }
             .padding(28)
-            .frame(width: 640, alignment: .topLeading)
+            .frame(width: width, alignment: .topLeading)
             .frame(maxHeight: .infinity, alignment: .topLeading)
             .background {
                 RoundedRectangle(cornerRadius: panelCornerRadius, style: .continuous)
@@ -61,12 +64,7 @@ struct PlayerSidePanelChrome<Content: View>: View {
 struct PlayerPanelRow: View {
     let title: String
     var subtitle: String?
-    var trailing: String?
-    var selected: Bool = false
     var isFocused: Bool = false
-    /// Formatter emoji in the title and subtitle become system symbols, as in the stream list
-    /// (Settings > Layout > Stream List > Symbols Instead of Emoji).
-    var symbols: Bool = false
 
     @AppStorage(SettingsKey.cardCornerRadius) private var cardCornerRadiusSetting = AppCardStyle.defaultCornerRadiusRaw
 
@@ -77,13 +75,13 @@ struct PlayerPanelRow: View {
     var body: some View {
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                StreamSymbolText.text(title, symbols: symbols)
+                Text(title)
                     .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(isFocused ? .black : .white)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                 if let subtitle, !subtitle.isEmpty {
-                    StreamSymbolText.text(subtitle, symbols: symbols)
+                    Text(subtitle)
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(isFocused ? .black.opacity(0.55) : .white.opacity(0.55))
                         .lineLimit(4)
@@ -92,22 +90,6 @@ struct PlayerPanelRow: View {
             }
             .layoutPriority(1)
             Spacer(minLength: 8)
-            if let trailing, !trailing.isEmpty {
-                Text(trailing)
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(isFocused ? .black.opacity(0.7) : .white.opacity(0.75))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule().fill(isFocused ? Color.black.opacity(0.08) : Color.white.opacity(0.12))
-                    )
-                    .fixedSize()
-            }
-            if selected {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(isFocused ? .black : .white)
-            }
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
@@ -154,7 +136,7 @@ struct PlayerEpisodesPanel: View {
 
     var body: some View {
         let revealableKey = self.revealableNextEpisodeKey
-        PlayerSidePanelChrome(title: "Episodes", onExit: { viewModel.closeSidePanel() }) {
+        PlayerSidePanelChrome(title: L10n.string("settings_meta_episodes", fallback: "Episodes"), onExit: { viewModel.closeSidePanel() }) {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 12) {
@@ -163,8 +145,8 @@ struct PlayerEpisodesPanel: View {
                         } else if episodes.isEmpty {
                             Button {} label: {
                                 PlayerPanelRow(
-                                    title: "Episodes unavailable",
-                                    subtitle: "No episode list for this session.",
+                                    title: L10n.string("player_episodes_unavailable", fallback: "Episodes unavailable"),
+                                    subtitle: L10n.string("player_episodes_unavailable_subtitle", fallback: "No episode list for this session."),
                                     isFocused: focusedID == "empty"
                                 )
                             }
@@ -406,51 +388,205 @@ struct PlayerEpisodesPanel: View {
 // MARK: - Sources
 
 struct PlayerSourcesPanel: View {
+    enum Mode: Equatable {
+        case primaryVideo
+        case secondaryAudio
+    }
+
     @ObservedObject var viewModel: PlayerViewModel
+    var mode: Mode = .primaryVideo
     @FocusState private var focusedID: String?
     @State private var visibleSourceLimit: Int = 20
     @State private var didSeedSourceFocus = false
     @AppStorage(SettingsKey.cardCornerRadius) private var cardCornerRadiusSetting = AppCardStyle.defaultCornerRadiusRaw
-    @AppStorage(SettingsKey.streamListSymbolIcons) private var streamListSymbolIcons = false
+    @AppStorage(SettingsKey.prioritizeSecondaryAudioLanguage) private var prioritizeSecondaryAudioLanguage = true
+    @AppStorage(SettingsKey.secondaryAudioLanguage) private var secondaryAudioLanguageSetting = SubtitleLanguagePreferences.secondaryAudioDefaultOption
+    @AppStorage(SettingsKey.audioLanguage) private var preferredAudioLanguageSetting = "System"
+    @State private var cachedSecondaryRanking = ExternalAudioSourceRanker.RankedResult(
+        streams: [],
+        exactMatchCount: 0,
+        multiMatchCount: 0
+    )
+    /// The sources use the stream list's own cards, so its style and badges apply here too
+    /// (Settings > Layout > Stream List).
+    @StateObject private var cards = PlayerSourceCards()
+
+    /// Wide enough for the stream list's cards, add-on logo included.
+    private static let panelWidth: CGFloat = 900
+    private static let sortToggleID = "secondary-sort-toggle"
 
     private var rowCornerRadius: CGFloat {
         AppCardStyle.cornerRadius(for: cardCornerRadiusSetting, fallback: 18)
     }
 
+    private var secondaryRankingSignature: String {
+        let isSecondary = mode == .secondaryAudio
+        guard isSecondary else { return "primary" }
+        let ids = viewModel.availableSources.map(\.id).joined(separator: "|")
+        let currentSourceID = viewModel.availableSources.first(where: { viewModel.isCurrentSource($0) })?.id ?? ""
+        return "\(prioritizeSecondaryAudioLanguage)|\(secondaryAudioLanguageSetting)|\(preferredAudioLanguageSetting)|\(currentSourceID)|\(ids)"
+    }
+
+    private var candidateSources: [NuvioStream] {
+        if mode == .secondaryAudio {
+            if cachedSecondaryRanking.streams.isEmpty && !viewModel.availableSources.isEmpty {
+                return viewModel.availableSources.filter { !viewModel.isCurrentSource($0) }
+            }
+            return cachedSecondaryRanking.streams
+        }
+        return viewModel.availableSources
+    }
+
     private var targetSourceId: String? {
-        if let current = viewModel.availableSources.first(where: { viewModel.isCurrentSource($0) }) {
+        let candidates = candidateSources
+        if mode == .secondaryAudio {
+            if let current = candidates.first(where: { viewModel.isCurrentExternalAudioSource($0) }) {
+                return current.id
+            }
+            return candidates.first?.id
+        }
+        if let current = candidates.first(where: { viewModel.isCurrentSource($0) }) {
             return current.id
         }
-        return viewModel.availableSources.first?.id
+        return candidates.first?.id
     }
 
     private var sourcesToShow: [NuvioStream] {
-        Array(viewModel.availableSources.prefix(visibleSourceLimit))
+        Array(candidateSources.prefix(visibleSourceLimit))
     }
 
     private func loadMoreSources() {
-        guard visibleSourceLimit < viewModel.availableSources.count else { return }
-        visibleSourceLimit = min(visibleSourceLimit + 20, viewModel.availableSources.count)
+        let count = candidateSources.count
+        guard visibleSourceLimit < count else { return }
+        visibleSourceLimit = min(visibleSourceLimit + 20, count)
     }
 
     private func ensureTargetSourceVisible() {
         if let target = targetSourceId,
-           let index = viewModel.availableSources.firstIndex(where: { $0.id == target }) {
+           let index = candidateSources.firstIndex(where: { $0.id == target }) {
             if index >= visibleSourceLimit {
                 visibleSourceLimit = max(visibleSourceLimit, index + 10)
             }
         }
     }
 
+    private func recomputeSecondarySources(resetVisibleLimit: Bool = false) {
+        guard mode == .secondaryAudio else {
+            cachedSecondaryRanking = ExternalAudioSourceRanker.RankedResult(
+                streams: [],
+                exactMatchCount: 0,
+                multiMatchCount: 0
+            )
+            return
+        }
+        let filtered = viewModel.availableSources.filter { !viewModel.isCurrentSource($0) }
+        cachedSecondaryRanking = ExternalAudioSourceRanker.rank(
+            filtered,
+            preferredLanguage: viewModel.resolvedPreferredSecondaryAudioLanguage,
+            prioritizeLanguage: prioritizeSecondaryAudioLanguage
+        )
+        if resetVisibleLimit {
+            visibleSourceLimit = 20
+        }
+    }
+
+    @ViewBuilder
+    private var secondarySortOrderBar: some View {
+        let resolvedLanguage = viewModel.resolvedPreferredSecondaryAudioLanguage
+        let isFocused = focusedID == Self.sortToggleID
+        let orderTitle: String = {
+            if prioritizeSecondaryAudioLanguage, let resolvedLanguage {
+                return "Order: \(resolvedLanguage) First"
+            }
+            return "Order: Video Quality"
+        }()
+        let statusSubtitle: String = {
+            if prioritizeSecondaryAudioLanguage, let resolvedLanguage {
+                if cachedSecondaryRanking.exactMatchCount > 0 {
+                    return "\(cachedSecondaryRanking.exactMatchCount) matched"
+                }
+                if cachedSecondaryRanking.multiMatchCount > 0 {
+                    return "\(cachedSecondaryRanking.multiMatchCount) multi-audio"
+                }
+                return "No \(resolvedLanguage) tag found (quality order)"
+            }
+            if resolvedLanguage == nil {
+                return "Set Preferred Audio in Settings to rank by language"
+            }
+            return "Ranked by video quality"
+        }()
+        let trailingHint: String = {
+            guard let resolvedLanguage else { return "" }
+            if prioritizeSecondaryAudioLanguage {
+                return "Switch to Quality"
+            }
+            return "Switch to \(resolvedLanguage) First"
+        }()
+
+        Button {
+            prioritizeSecondaryAudioLanguage.toggle()
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: prioritizeSecondaryAudioLanguage && resolvedLanguage != nil ? "line.3.horizontal.decrease.circle.fill" : "arrow.up.arrow.down.circle")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(isFocused ? .black : .white.opacity(0.85))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(orderTitle)
+                        .font(.system(size: 21, weight: .bold))
+                        .foregroundStyle(isFocused ? .black : .white)
+                        .lineLimit(1)
+                    Text(statusSubtitle)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(isFocused ? .black.opacity(0.72) : .white.opacity(0.6))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 12)
+                if !trailingHint.isEmpty {
+                    Text(trailingHint)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(isFocused ? .black.opacity(0.75) : .white.opacity(0.72))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
+                    .fill(isFocused ? Color.white : Color.white.opacity(0.08))
+            )
+        }
+        .buttonStyle(PosterCardButtonStyle())
+        .focusEffectDisabledIfAvailable()
+        .focused($focusedID, equals: Self.sortToggleID)
+        .id(Self.sortToggleID)
+        .disabled(resolvedLanguage == nil)
+    }
+
     var body: some View {
-        let totalCount = viewModel.availableSources.count
+        let totalCount = candidateSources.count
         let displayedCount = sourcesToShow.count
         let hasMore = totalCount > displayedCount
+        let panelTitle = mode == .secondaryAudio
+            ? L10n.string("player_secondary_audio_panel_title", fallback: "Secondary Audio")
+            : L10n.string("player_sources_panel_title", fallback: "Sources")
 
-        PlayerSidePanelChrome(title: "Sources", onExit: { viewModel.closeSidePanel() }) {
+        PlayerSidePanelChrome(title: panelTitle, width: Self.panelWidth, onExit: { viewModel.closeSidePanel() }) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 12) {
+                    LazyVStack(spacing: cards.style.metrics.cardSpacing) {
+                        if mode == .secondaryAudio {
+                            Text(L10n.string(
+                                "player_secondary_audio_panel_subtitle",
+                                fallback: "Choose another source to play its audio track automatically synced with the current video."
+                            ))
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.bottom, 2)
+                            secondarySortOrderBar
+                                .padding(.bottom, 4)
+                        }
                         if viewModel.isLoadingSources && sourcesToShow.isEmpty {
                             Button {} label: {
                                 HStack(spacing: 14) {
@@ -473,11 +609,15 @@ struct PlayerSourcesPanel: View {
                             .focusEffectDisabledIfAvailable()
                             .focused($focusedID, equals: "loading")
                             .id("loading")
-                        } else if viewModel.availableSources.isEmpty {
+                        } else if candidateSources.isEmpty {
                             Button {} label: {
                                 PlayerPanelRow(
-                                    title: L10n.string("player_no_sources_found", fallback: "No sources found"),
-                                    subtitle: L10n.string("player_no_sources_found_subtitle", fallback: "None of your stream add-ons returned a link."),
+                                    title: mode == .secondaryAudio
+                                        ? "No alternate sources found"
+                                        : L10n.string("player_no_sources_found", fallback: "No sources found"),
+                                    subtitle: mode == .secondaryAudio
+                                        ? "Another source is needed to pull a secondary audio track."
+                                        : L10n.string("player_no_sources_found_subtitle", fallback: "None of your stream add-ons returned a link."),
                                     isFocused: focusedID == "empty"
                                 )
                             }
@@ -487,22 +627,25 @@ struct PlayerSourcesPanel: View {
                             .id("empty")
                         } else {
                             ForEach(sourcesToShow, id: \.id) { stream in
-                                let selected = viewModel.isCurrentSource(stream)
-                                Button {
-                                    viewModel.selectSource(stream)
-                                } label: {
-                                    PlayerPanelRow(
-                                        title: stream.panelTitle,
-                                        subtitle: stream.panelSubtitle,
-                                        trailing: stream.panelResolutionLabel,
-                                        selected: selected,
-                                        isFocused: focusedID == stream.id,
-                                        symbols: streamListSymbolIcons
-                                    )
-                                }
-                                .buttonStyle(PosterCardButtonStyle())
-                                .focusEffectDisabledIfAvailable()
-                                .focused($focusedID, equals: stream.id)
+                                // The same card as the stream list on the Details page.
+                                TvStreamCard(
+                                    stream: stream,
+                                    presentation: cards.presentation(for: stream),
+                                    style: cards.style,
+                                    focusID: stream.id,
+                                    isPlaying: mode == .secondaryAudio
+                                        ? viewModel.isCurrentExternalAudioSource(stream)
+                                        : viewModel.isCurrentSource(stream),
+                                    externalFocus: $focusedID,
+                                    action: {
+                                        if mode == .secondaryAudio {
+                                            viewModel.attachExternalAudioSource(stream)
+                                        } else {
+                                            viewModel.selectSource(stream)
+                                        }
+                                    }
+                                )
+                                .equatable()
                                 .id(stream.id)
                                 .onAppear {
                                     if let index = sourcesToShow.firstIndex(where: { $0.id == stream.id }),
@@ -541,21 +684,43 @@ struct PlayerSourcesPanel: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 10)
+                    // Room for the focused card's 1.025 scale and 4-point outline,
+                    // which the scroll view would otherwise clip at the sides.
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 12)
                 }
                 .focusSection()
+                // The badges of the cards being shown, matched off the main thread.
+                .task(id: sourcesToShow) { await cards.match(sourcesToShow, around: targetSourceId) }
                 .onAppear {
                     didSeedSourceFocus = false
+                    recomputeSecondarySources(resetVisibleLimit: false)
                     viewModel.loadSourcesIfNeeded()
                     if sourcesToShow.isEmpty && viewModel.isLoadingSources {
                         focusedID = "loading"
                     }
                     seedSourceFocus(proxy: proxy)
                 }
+                .onChange(of: secondaryRankingSignature) { oldValue, newValue in
+                    guard mode == .secondaryAudio else { return }
+                    let oldPrefix = oldValue.split(separator: "|", maxSplits: 1).first
+                    let newPrefix = newValue.split(separator: "|", maxSplits: 1).first
+                    let toggledSortOrder = oldPrefix != newPrefix
+                    recomputeSecondarySources(resetVisibleLimit: toggledSortOrder)
+                    if !didSeedSourceFocus && focusedID != Self.sortToggleID {
+                        seedSourceFocus(proxy: proxy)
+                    }
+                }
                 .onChange(of: viewModel.availableSources.map(\.id)) { _, sourceIDs in
                     guard !sourceIDs.isEmpty else { return }
-                    seedSourceFocus(proxy: proxy)
+                    if mode == .secondaryAudio {
+                        recomputeSecondarySources(resetVisibleLimit: false)
+                        if !didSeedSourceFocus && focusedID != Self.sortToggleID {
+                            seedSourceFocus(proxy: proxy)
+                        }
+                    } else {
+                        seedSourceFocus(proxy: proxy)
+                    }
                 }
             }
         }
@@ -584,39 +749,58 @@ struct PlayerSourcesPanel: View {
     }
 }
 
-// MARK: - Stream display helpers
+/// The Sources panel's cards. The stream list's style and badge settings are read once, when
+/// the panel opens. The badges of the cards being shown are matched off the main thread, as on
+/// the Details page, and a card is matched again when its stream changes.
+@MainActor
+private final class PlayerSourceCards: ObservableObject {
+    let style = StreamListStyle.current()
+    let badgeSettings = StreamBadgeSettingsStore.snapshot
+    @Published private var matched: [String: Match] = [:]
 
-private extension NuvioStream {
-    var panelTitle: String {
-        let raw = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let raw, !raw.isEmpty { return raw }
-        if let filename, !filename.isEmpty { return filename }
-        return "Stream"
+    private struct Match {
+        let stream: NuvioStream
+        let presentation: TvStreamCardPresentation
     }
 
-    var panelSubtitle: String {
-        var parts: [String] = []
-        if debridCacheStatusUnavailable == true {
-            parts.append(L10n.string(
-                "debrid_cache_status_unavailable",
-                fallback: "Cache status unavailable"
-            ))
-        }
-        if let addonName, !addonName.isEmpty { parts.append(addonName) }
-        if let description, !description.isEmpty,
-           description.caseInsensitiveCompare(panelTitle) != .orderedSame {
-            parts.append(description)
-        }
-        if isDebridResolvable { parts.append("Debrid") }
-        return parts.joined(separator: " · ")
+    /// The card's badges once they are matched for this stream, and none until then.
+    func presentation(for stream: NuvioStream) -> TvStreamCardPresentation {
+        if let match = matched[stream.id], match.stream == stream { return match.presentation }
+        return TvStreamCardPresentation(pending: badgeSettings)
     }
 
-    var panelResolutionLabel: String? {
-        let blob = [name, description, filename].compactMap { $0 }.joined(separator: " ").lowercased()
-        if blob.contains("2160") || blob.contains("4k") || blob.contains("uhd") { return "4K" }
-        if blob.contains("1080") { return "1080p" }
-        if blob.contains("720") { return "720p" }
-        if blob.contains("480") { return "480p" }
-        return nil
+    /// The panel opens on the playing card, so the cards around `focusID` are matched first.
+    /// As on the Details page, the cards go in batches, so the ones on screen get their badges,
+    /// and their final height, soonest.
+    func match(_ streams: [NuvioStream], around focusID: String?) async {
+        var missing = streams.enumerated().filter { matched[$0.element.id]?.stream != $0.element }
+        guard !missing.isEmpty else { return }
+        if let target = focusID.flatMap({ id in streams.firstIndex(where: { $0.id == id }) }) {
+            let window = (target - 2)..<(target + 4)
+            missing.sort { lhs, rhs in
+                (window.contains(lhs.offset) ? 0 : 1, lhs.offset) < (window.contains(rhs.offset) ? 0 : 1, rhs.offset)
+            }
+        }
+        let ordered = missing.map(\.element)
+        var start = 0
+        var batchSize = 6
+        while start < ordered.count {
+            let batch = Array(ordered[start..<min(start + batchSize, ordered.count)])
+            let built = await TvStreamCardPresentationBuilder.shared.build(
+                streams: batch,
+                rowFocusIDs: batch.map(\.id),
+                settings: badgeSettings
+            )
+            guard !Task.isCancelled else { return }
+            var next = matched
+            for stream in batch {
+                if let presentation = built[stream.id] {
+                    next[stream.id] = Match(stream: stream, presentation: presentation)
+                }
+            }
+            matched = next
+            start += batchSize
+            batchSize = 16
+        }
     }
 }

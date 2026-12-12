@@ -22,6 +22,8 @@ struct UsenetStreamStats: Equatable, Sendable {
     /// Articles no server had an intact copy of (bad CRC), played as they came.
     var damagedArticles = 0
     var fallbackArticles = 0
+    /// Articles each server sharing them sent, when more than one does (same priority).
+    var serverShares: [UsenetServerShare] = []
     /// Connections closed and opened again (idle too long, or dropped).
     var reconnects = 0
     var server = ""
@@ -63,6 +65,7 @@ struct UsenetStreamStats: Equatable, Sendable {
         parts.append("missing \(missingArticles)")
         if damagedArticles > 0 { parts.append("damaged \(damagedArticles)") }
         if fallbackArticles > 0 { parts.append("backup \(fallbackArticles)") }
+        if let shares = sharesText { parts.append(shares) }
         if reconnects > 0 { parts.append("reconnect \(reconnects)") }
         return parts.joined(separator: " · ")
     }
@@ -79,7 +82,27 @@ struct UsenetStreamStats: Equatable, Sendable {
         return line
     }
 
+    /// How the servers sharing the articles split them: "eweka 52% / easynews 48%".
+    var sharesText: String? {
+        let total = serverShares.reduce(0) { $0 + $1.articles }
+        guard serverShares.count > 1, total > 0 else { return nil }
+        return serverShares.map { share in
+            // The provider's name: "news.eweka.nl" → "eweka".
+            let labels = share.host.split(separator: ".")
+            let name = labels.count > 2 ? String(labels[1]) : (labels.first.map(String.init) ?? share.host)
+            return "\(name) \(Int((Double(share.articles) * 100 / Double(total)).rounded()))%"
+        }.joined(separator: " / ")
+    }
+
     var summary: String { connectionLine + " · " + cacheLine }
+}
+
+/// A file of the playing Blu-ray folder: its path from the disc's root, its size and where the
+/// stream server serves it.
+struct UsenetDiscListing: Sendable, Equatable {
+    var path: String
+    var size: Int64
+    var url: URL
 }
 
 /// Starts and stops the one active Usenet stream, the way
@@ -101,6 +124,12 @@ final class UsenetEngineManager: ObservableObject {
     private var pool: UsenetConnectionPool?
     private var statsTask: Task<Void, Never>?
     private(set) var activeStreamURL: URL?
+    /// The playing release's subtitle files, as the player offers them.
+    private var activeSubtitles: [NuvioSubtitle] = []
+    /// The playing Blu-ray folder's files and where the server serves them (the player opens
+    /// them as a disc), and the sessions streaming them.
+    private var activeDisc: [UsenetDiscListing] = []
+    private var activeServedStreams: [UsenetServedStream] = []
     /// The playing stream, for remembering it damaged.
     private var activeSpec: UsenetStreamSpec?
     /// The uploads (`uploadIDs(of:)`) that failed to start or played damaged in this run of the
@@ -181,16 +210,29 @@ final class UsenetEngineManager: ObservableObject {
                 Task { @MainActor in self?.reportDamage(generation: current) }
             }
             try await session.prepare()
+            let startupReads = UsenetNZBCache.startupReads(spec.nzbURL, file: source.name)
+            if !startupReads.isEmpty {
+                await session.warm(offsets: startupReads)
+                usenetLog.notice("usenet: fetching \(startupReads.count) place(s) the player read at the last start")
+            }
             guard current == generation, !Task.isCancelled else {
                 await session.stop()
                 throw CancellationError()
             }
             let server = UsenetStreamServer(session: session, fileName: source.name, fileLength: source.totalSize)
-            let url = try await server.start()
+            let serverURL = try await server.start()
+            let subtitles = Self.servedSubtitles(source.subtitles, on: server, at: serverURL, pool: pool)
+            let disc = Self.servedDisc(source, session: session, on: server, at: serverURL, pool: pool, generation: current)
+            await server.serve(subtitles.served.merging(disc?.served ?? [:]) { first, _ in first })
+            // A Blu-ray folder plays as a disc: its address names the folder, not the clip.
+            let url = disc?.url ?? serverURL
             self.session = session
             self.server = server
             self.pool = pool
             self.activeStreamURL = url
+            self.activeSubtitles = subtitles.list
+            self.activeDisc = disc?.files ?? []
+            self.activeServedStreams = disc?.streams ?? []
             self.activeSpec = spec
             self.activeUploadIDs = uploadIDs
             self.activeServers = servers
@@ -225,6 +267,95 @@ final class UsenetEngineManager: ObservableObject {
             throw error
         }
     }
+
+    /// The playing release's subtitle files (posted beside the video), for the player to offer
+    /// with the stream's own subtitles; none for any other URL.
+    func subtitles(for url: URL) -> [NuvioSubtitle] {
+        url == activeStreamURL ? activeSubtitles : []
+    }
+
+    /// The playing Blu-ray folder's files (path from the disc's root, size, address), for the
+    /// player to open as a disc; nil for any other URL.
+    func discFiles(for url: URL) -> [UsenetDiscListing]? {
+        guard url == activeStreamURL, !activeDisc.isEmpty else { return nil }
+        return activeDisc
+    }
+
+    /// `files` as served beside the stream at `url`, each read whole when the player first asks
+    /// for it, and as the player lists subtitles.
+    private static func servedSubtitles(_ files: [UsenetSubtitleFile], on server: UsenetStreamServer,
+                                        at url: URL, pool: UsenetConnectionPool) -> (served: [String: UsenetServedFile], list: [NuvioSubtitle]) {
+        guard !files.isEmpty, let port = url.port.flatMap(UInt16.init(exactly:)) else { return ([:], []) }
+        var served: [String: UsenetServedFile] = [:]
+        var subtitles: [NuvioSubtitle] = []
+        for (index, file) in files.enumerated() {
+            let ext = (file.name as NSString).pathExtension.lowercased()
+            let path = "subtitle/\(index).\(ext)"
+            guard let fileURL = server.url(ofServed: path, port: port) else { continue }
+            served[path] = .whole(UsenetWholeFile(name: file.name, file: file.file, pool: pool))
+            subtitles.append(NuvioSubtitle(
+                url: fileURL.absoluteString,
+                language: file.language,
+                label: (file.name as NSString).lastPathComponent,
+                source: "Usenet"
+            ))
+        }
+        return (served, subtitles)
+    }
+
+    /// The Blu-ray folder of `source` served file by file under `disc/` (the played clip
+    /// through the stream's own session, every other file through one of its own made when the
+    /// player first asks for it), with the folder's address; nil when it's no disc.
+    private static func servedDisc(_ source: UsenetStreamSource, session: UsenetStreamSession, on server: UsenetStreamServer,
+                                   at url: URL, pool: UsenetConnectionPool, generation: Int)
+        -> (url: URL, served: [String: UsenetServedFile], files: [UsenetDiscListing], streams: [UsenetServedStream])? {
+        guard !source.disc.isEmpty, let port = url.port.flatMap(UInt16.init(exactly:)),
+              let discURL = server.url(ofServed: "disc.bdmv", port: port) else { return nil }
+        let profile = UsenetSettings.profile()
+        let articles = UsenetDiscArticles(pool: pool)
+        var served: [String: UsenetServedFile] = [:]
+        var files: [UsenetDiscListing] = []
+        var streams: [UsenetServedStream] = []
+        for file in source.disc {
+            let path = "disc/" + file.path.split(separator: "/").map {
+                $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
+            }.joined(separator: "/")
+            guard let fileURL = server.url(ofServed: path, port: port) else { continue }
+            let name = (file.path as NSString).lastPathComponent
+            let isClip = (name as NSString).pathExtension.lowercased() == "m2ts"
+            files.append(UsenetDiscListing(path: file.path, size: file.source.totalSize, url: fileURL))
+            if !file.isPlayed, !isClip, file.source.totalSize <= Self.wholeDiscFileBytes {
+                // A playlist or clip index: read whole, from the articles the folder's small files share.
+                let fileSource = file.source
+                served[path] = .whole(UsenetWholeFile(name: name) { try await articles.contents(of: fileSource) })
+                continue
+            }
+            let stream: UsenetServedStream
+            if file.isPlayed {
+                stream = UsenetServedStream(name: name, length: source.totalSize, session: session)
+                // Anything reading the folder's own address gets the played clip.
+                served["disc.bdmv"] = .stream(stream)
+            } else {
+                let fileSource = file.source
+                // Another clip plays like the main one; anything else bigger gets the smallest buffers.
+                let fileProfile = isClip ? profile : .lowMemory
+                stream = UsenetServedStream(name: name, length: fileSource.totalSize) {
+                    let made = UsenetStreamSession(source: fileSource, pool: pool, profile: fileProfile, diskReadAhead: nil) {
+                        Task { @MainActor in UsenetEngineManager.shared.reportDamage(generation: generation) }
+                    }
+                    try await made.prepare()
+                    return made
+                }
+            }
+            served[path] = .stream(stream)
+            streams.append(stream)
+        }
+        return (discURL, served, files, streams)
+    }
+
+    /// A disc's file up to this size that is no clip is read whole (playlists, clip indexes,
+    /// menus' pictures); bigger ones stream.
+    static let wholeDiscFileBytes: Int64 = 8 << 20
 
     /// What a start that failed for missing articles showed, for the stream list to remember:
     /// the release check's numbers, or that it wouldn't start (its files' first articles gone).
@@ -303,7 +434,8 @@ final class UsenetEngineManager: ObservableObject {
         let shared = servers == activeServers ? self.pool : nil
         let preparationPool = shared ?? UsenetConnectionPool(servers: servers.map {
             UsenetServerConfig(host: $0.host, port: $0.port, useSSL: $0.useSSL, username: $0.username,
-                               password: $0.password, maxConnections: min($0.maxConnections, Self.preparationConnections))
+                               password: $0.password, maxConnections: min($0.maxConnections, Self.preparationConnections),
+                               priority: $0.priority)
         })
         do {
             let ready = try await Self.readyRelease(
@@ -360,7 +492,8 @@ final class UsenetEngineManager: ObservableObject {
     private var connectedAhead: ConnectedAhead?
     private var connectedAheadKeeper: Task<Void, Never>?
 
-    /// Connections opened ahead, to the first server: the ones a start needs first.
+    /// Connections opened ahead, to the first server (or spread over the first ones sharing the
+    /// articles): the ones a start needs first.
     static let connectAheadCount = 4
     /// How long they stay after the stream list last showed Usenet streams.
     static let connectAheadLifetime: TimeInterval = 5 * 60
@@ -369,7 +502,7 @@ final class UsenetEngineManager: ObservableObject {
     static let keepAliveAfter: Duration = .seconds(25)
     static let keepAliveCheckEvery: Duration = .seconds(10)
 
-    /// The stream list shows Usenet streams: opens a few connections to their first server
+    /// The stream list shows Usenet streams: opens a few connections to their first server(s)
     /// ahead and keeps them alive, so playing one skips connecting, TLS and the login (about
     /// 0.2 s each). Nothing while a stream plays: it holds its own connections.
     func connectAhead(for spec: UsenetStreamSpec) {
@@ -388,7 +521,7 @@ final class UsenetEngineManager: ObservableObject {
         if let old = connectedAhead { Task { await old.pool.shutdown() } }
         let pool = UsenetConnectionPool(servers: servers, speedLimitMbps: speedLimit, pipelineDepth: pipelineDepth)
         connectedAhead = ConnectedAhead(servers: servers, speedLimitMbps: speedLimit, pipelineDepth: pipelineDepth, pool: pool, until: until)
-        let count = min(Self.connectAheadCount, first.maxConnections)
+        let count = Self.connectAheadCount
         let host = first.host
         Task {
             let opened = await pool.connectAhead(count: count)
@@ -455,10 +588,17 @@ final class UsenetEngineManager: ObservableObject {
         statsTask = nil
         let session = self.session
         let server = self.server
+        let startedSpec = activeSpec
+        let startedFile = activeStats.fileName
+        // Everything is cleared before the first wait, so a stream started meanwhile keeps its own.
         self.session = nil
         self.server = nil
         self.pool = nil
         activeStreamURL = nil
+        activeSubtitles = []
+        let servedStreams = activeServedStreams
+        activeDisc = []
+        activeServedStreams = []
         activeSpec = nil
         activeUploadIDs = []
         activeServers = []
@@ -467,7 +607,12 @@ final class UsenetEngineManager: ObservableObject {
         activeStats = UsenetStreamStats()
         damagedStreamURL = nil
         damagedGeneration = nil
+        if let server, let startedSpec, !startedFile.isEmpty {
+            let reads = await server.recordedStartupReads()
+            UsenetNZBCache.noteStartupReads(reads, url: startedSpec.nzbURL, file: startedFile)
+        }
         await server?.stop()
+        for stream in servedStreams { await stream.stop(keeping: session) }
         await session?.stop()
     }
 
@@ -570,6 +715,7 @@ final class UsenetEngineManager: ObservableObject {
                 stats.totalConnections = poolStats.totalConnections
                 stats.configuredConnections = poolStats.configuredConnections
                 stats.fallbackArticles = poolStats.fallbackArticles
+                stats.serverShares = poolStats.shares
                 stats.reconnects = poolStats.reconnects
                 stats.bufferedAheadBytes = sessionStats.bufferedAheadBytes
                 stats.bufferedAheadSeconds = sessionStats.bufferedAheadSeconds
@@ -587,19 +733,42 @@ final class UsenetEngineManager: ObservableObject {
         }
     }
 
-    /// The NZB from the disk cache, else from the indexer (then cached).
+    /// The NZB from the disk cache, else from the indexer (then cached). An NZB the indexer
+    /// refused with HTTP 429 isn't asked for again until its Retry-After (`UsenetNZBCache`).
     nonisolated static func loadNZB(_ url: URL) async throws -> UsenetNZB {
         if let data = UsenetNZBCache.cached(url) {
-            if let nzb = try? UsenetNZB.parse(data) { return nzb }
+            if let nzb = try? parseTimed(data, from: "cache") { return nzb }
             UsenetNZBCache.remove(url)
+        }
+        if let until = UsenetNZBCache.refusedUntil(url) {
+            let wait = Int(until.timeIntervalSinceNow.rounded(.up))
+            usenetLog.notice("usenet: the indexer refused this NZB (429), not asking again for \(wait) s")
+            throw UsenetError.nzbDownloadFailed(429)
         }
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("application/x-nzb, */*", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        if status == 429 {
+            UsenetNZBCache.noteRefused(url, retryAfter: http?.value(forHTTPHeaderField: "Retry-After"))
+        }
         guard (200..<300).contains(status) else { throw UsenetError.nzbDownloadFailed(status) }
-        let nzb = try UsenetNZB.parse(data)
+        let nzb = try parseTimed(data, from: "indexer")
         UsenetNZBCache.store(data, for: url)
+        return nzb
+    }
+
+    /// Parses an NZB and logs how long it took: a large season pack is read again for each
+    /// episode, which shows whether keeping it parsed would be worth it.
+    private nonisolated static func parseTimed(_ data: Data, from source: String) throws -> UsenetNZB {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let nzb = try UsenetNZB.parse(data)
+        let elapsed = clock.now - start
+        let milliseconds = Int(Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15)
+        let segments = nzb.files.reduce(0) { $0 + $1.segments.count }
+        usenetLog.notice("usenet: NZB from \(source, privacy: .public) parsed in \(milliseconds) ms — \(data.count / 1024) KB, \(nzb.files.count) file(s), \(segments) articles")
         return nzb
     }
 }
