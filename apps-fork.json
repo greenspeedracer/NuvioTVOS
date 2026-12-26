@@ -13,10 +13,10 @@
       "versions": [
         {
           "version": "3.6.1",
-          "date": "2026-12-25T21:43:59Z",
+          "date": "2026-12-26T13:48:06Z",
           "localizedDescription": "Automated build for upstream release [tvos-beta-3.6.1](https://github.com/bobsupra/NuvioTVOS/releases/tag/tvos-beta-3.6.1).\nPatched App Group: `group.M3HWHXLPC7.com.pyksel.nuviotvos`.\n",
           "downloadURL": "https://github.com/greenspeedracer/NuvioTVOS/releases/download/tvos-beta-3.6.1/NuvioTV-3.6.1-unsigned-release.ipa",
-          "size": 129063473
+          "size": 129071761
         },
         {
           "version": "3.6.0",
