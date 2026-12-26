@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, nuvio-mac]
     timeout-minutes: 60
     steps:
       - name: Determine Upstream Release Tag
