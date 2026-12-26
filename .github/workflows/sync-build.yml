@@ -66,7 +66,7 @@ jobs:
           ref: ${{ steps.get_tag.outputs.target_tag }}
           submodules: recursive
 
-      - name: Show source info on the paused controls
+      - name: Show source info on the player controls
         if: steps.get_tag.outputs.should_build == 'true'
         run: |
           python3 - <<'PY'
@@ -263,7 +263,11 @@ jobs:
                   if let bitrate = Self.sourceAverageBitrateText(info.vBitrate) {
                       parts.append(bitrate)
                   }
-                  sourceMeasuredLine = parts.isEmpty ? nil : parts.joined(separator: "  •  ")
+                  guard !parts.isEmpty else { return }
+                  let line = parts.joined(separator: "  •  ")
+                  if sourceMeasuredLine != line {
+                      sourceMeasuredLine = line
+                  }
               }
 
               private static func sourceResolutionText(_ value: String) -> String? {
@@ -330,6 +334,10 @@ jobs:
                   "        showPauseOverlay = false\n        refreshSourceMeasuredLine()\n        // Show progress bar and transport controls when paused\n        showControls = true\n",
               ),
               (
+                  "        let playbackStarted = controller.isPlayerPlaying\n            || controller.hasCoherentTimeSample\n            || (status == .paused && !controller.isPlayerLoading)\n",
+                  "        let playbackStarted = controller.isPlayerPlaying\n            || controller.hasCoherentTimeSample\n            || (status == .paused && !controller.isPlayerLoading)\n        if playbackStarted, sourceMeasuredLine?.hasSuffix(\"Mbps\") != true {\n            refreshSourceMeasuredLine()\n        }\n",
+              ),
+              (
                   "    func isCurrentSource(_ stream: NuvioStream) -> Bool {\n",
                   vm_methods + "    func isCurrentSource(_ stream: NuvioStream) -> Bool {\n",
               ),
@@ -343,38 +351,25 @@ jobs:
                       }
           """
           controls_new = controls_old + """
-                      if viewModel.status == .paused {
-                          if let line = viewModel.sourceNameLine {
-                              Text(line)
-                                  .font(.system(size: 21, weight: .medium))
-                                  .foregroundColor(.white.opacity(0.76))
-                                  .lineLimit(1)
-                          }
-                          if let line = viewModel.sourceMeasuredLine {
-                              Text(line)
-                                  .font(.system(size: 21, weight: .medium))
-                                  .foregroundColor(.white.opacity(0.76))
-                                  .lineLimit(1)
-                          }
+                      if let line = viewModel.sourceNameLine {
+                          Text(line)
+                              .font(.system(size: 21, weight: .medium))
+                              .foregroundColor(.white.opacity(0.76))
+                              .lineLimit(1)
+                      }
+                      if let line = viewModel.sourceMeasuredLine {
+                          Text(line)
+                              .font(.system(size: 21, weight: .medium))
+                              .foregroundColor(.white.opacity(0.76))
+                              .lineLimit(1)
                       }
           """
           patch("UI/Player/PlayerControls.swift", [(controls_old, controls_new)])
           PY
 
-
-      - name: Show Xcode version
-        if: steps.get_tag.outputs.should_build == 'true'
-        run: xcodebuild -version
-
-      - name: Install mise
-        if: steps.get_tag.outputs.should_build == 'true'
-        run: curl https://mise.run | sh
-
       - name: Install pinned tool versions (Tuist)
         if: steps.get_tag.outputs.should_build == 'true'
-        run: |
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/mise" install
+        run: mise install
 
       - name: Build IPA
         if: steps.get_tag.outputs.should_build == 'true'
