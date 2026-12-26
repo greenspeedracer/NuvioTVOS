@@ -71,7 +71,7 @@ final class SettingsSearchIndexTests: XCTestCase {
         let connections = index.entries.filter { $0.title == "usenet_connections" }
         XCTAssertEqual(connections.count, 1)
         XCTAssertEqual(connections.first?.focus?.titleText, "Add Server")
-        XCTAssertEqual(connections.first.map(index.path(of:)), ["Integrations", "Usenet", "Edit Server", "Connection"])
+        XCTAssertEqual(connections.first.map(index.path(of:)), ["Media", "Content & Discovery", "Usenet", "Edit Server", "Connection"])
         let serverURL = index.entries.filter { $0.title == "jellyfin_server_url" }
         XCTAssertEqual(Set(serverURL.compactMap(\.focus?.groupText)), ["Jellyfin", "Emby"])
     }
@@ -89,10 +89,36 @@ final class SettingsSearchIndexTests: XCTestCase {
         }
     }
 
+    /// A switch nobody touched shows its default: Settings and the list must show the one
+    /// Details plays with, or they say Off while trailers play behind every details page.
+    func testBackgroundTrailersShowTheDefaultDetailsPlaysWith() throws {
+        let entry = try XCTUnwrap(bundledIndex().entries.first { $0.valueKey == SettingsKey.backgroundTrailersEnabled })
+        let details = try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("NuvioTV/Sources/UI/Details/DetailsScreen.swift"), encoding: .utf8)
+        let declaration = "@AppStorage(SettingsKey.backgroundTrailersEnabled) private var backgroundTrailersEnabled = "
+        let played = try XCTUnwrap(
+            details.range(of: declaration).flatMap { Bool(String(details[$0.upperBound...].prefix(while: \.isLetter))) },
+            "Details no longer declares the setting's default this way"
+        )
+        XCTAssertEqual(entry.valueDefault, .bool(played),
+                       "Settings shows another default than the one Details plays with; after fixing it, \(Self.regenerate)")
+    }
+
     func testTheRealListFindsASettingByItsEnglishName() throws {
         let results = SettingsSearchEngine.results(for: "ass ssa", in: try bundledIndex())
         XCTAssertEqual(results.first?.entry.titleText, "ASS/SSA Override")
         XCTAssertEqual(results.first?.entry.settingsCategory, .playback)
+    }
+
+    func testTheRealListFindsVoiceSearchByTheNameOfItsGuide() throws {
+        let index = try bundledIndex()
+        for query in ["voice control", "voice commands", "siri", "microphone", "hlasové povely"] {
+            let found = SettingsSearchEngine.results(for: query, in: index).map(\.entry.titleText)
+            XCTAssertTrue(found.contains("All Commands"), "expected All Commands for '\(query)'")
+            XCTAssertTrue(found.contains("Voice Search"), "expected the Voice Search group for '\(query)'")
+        }
     }
 
     func testTheRealListFindsLiveTVByIPTVAliases() throws {
@@ -114,10 +140,23 @@ final class SettingsSearchIndexTests: XCTestCase {
         XCTAssertEqual(SettingsSearchEngine.results(for: "speech", in: index).first?.entry.titleText, "Generated Subtitles (English)")
         XCTAssertEqual(SettingsSearchEngine.results(for: "xray", in: index).first?.entry.titleText, "InSight Sections")
         XCTAssertEqual(SettingsSearchEngine.results(for: "samba", in: index).first?.entry.titleText, "Add Server")
-        XCTAssertEqual(SettingsSearchEngine.results(for: "jellyfin", in: index).first?.entry.titleText, "Add Server")
-        XCTAssertEqual(SettingsSearchEngine.results(for: "emby", in: index).first?.entry.titleText, "Add Server")
+        let jellyfinFirst = SettingsSearchEngine.results(for: "jellyfin", in: index).first?.entry
+        XCTAssertEqual(jellyfinFirst?.titleText, "Add Server")
+        XCTAssertEqual(jellyfinFirst?.groupText, "Jellyfin")
+        let embyFirst = SettingsSearchEngine.results(for: "emby", in: index).first?.entry
+        XCTAssertEqual(embyFirst?.titleText, "Add Server")
+        XCTAssertEqual(embyFirst?.groupText, "Emby")
         XCTAssertTrue(SettingsSearchEngine.results(for: "cs3", in: index).map(\.entry.titleText).contains("CloudStream Plugins"))
         XCTAssertTrue(SettingsSearchEngine.results(for: "nzb", in: index).map(\.entry.titleText).contains("Usenet"))
+    }
+
+    func testTheRealListFindsDownloadsByWhatTheyDo() throws {
+        let index = try bundledIndex()
+        for query in ["download movie", "download to nas", "save to nas", "webdav", "record tv", "record iptv", "dvr", "free space", "nahrávání"] {
+            let found = SettingsSearchEngine.results(for: query, in: index).map(\.entry.titleText)
+            XCTAssertTrue(found.contains("Downloads"), "expected Downloads for '\(query)'")
+        }
+        XCTAssertEqual(SettingsSearchEngine.results(for: "nas", in: index).first?.entry.titleText, "Add Server")
     }
 
     // MARK: Matching
@@ -193,6 +232,15 @@ final class SettingsSearchIndexTests: XCTestCase {
         XCTAssertEqual(titles("xtreem", list), ["Live TV"])
     }
 
+    func testASettingMatchedByKeywordRanksAheadOfItsGroup() throws {
+        let list = try index([
+            ["titleText": "Jellyfin", "kind": "group", "category": "Integrations"],
+            ["titleText": "Add Server", "groupText": "Jellyfin", "kind": "action", "category": "Integrations", "keywords": ["jellyfin"]],
+            ["titleText": "Server URL", "subtitleText": "URL of the Jellyfin server", "groupText": "Connection", "category": "Integrations"],
+        ])
+        XCTAssertEqual(titles("jellyfin", list), ["Add Server", "Jellyfin", "Server URL"])
+    }
+
     // MARK: Going to a setting
 
     @MainActor
@@ -233,5 +281,49 @@ final class SettingsSearchIndexTests: XCTestCase {
         XCTAssertTrue(navigator.returnsToResults)
         navigator.cancel()
         XCTAssertFalse(navigator.returnsToResults)
+    }
+
+    @MainActor
+    func testTheWaitForARowStartsWhenItsCategoryShows() async throws {
+        let list = try index([["titleText": "Performance Profile", "groupText": "Usenet", "category": "Integrations", "kind": "choice"]])
+        let navigator = SettingsSearchNavigator.shared
+        navigator.go(to: list.entries[0])
+        // Integrations is built lazily: a jump into it builds the whole of it, Usenet too.
+        XCTAssertTrue(navigator.isGoing(into: .integrations))
+        XCTAssertFalse(navigator.isGoing(into: .playback))
+        // A big category can take longer than the row's wait to show: the wait hasn't started.
+        try await Task.sleep(nanoseconds: 1_300_000_000)
+        XCTAssertNotNil(navigator.target)
+        navigator.categoryShown(.playback)
+        try await Task.sleep(nanoseconds: 1_300_000_000)
+        XCTAssertNotNil(navigator.target, "another category's rows don't start the wait")
+        navigator.categoryShown(.integrations)
+        try await Task.sleep(nanoseconds: 1_300_000_000)
+        XCTAssertNil(navigator.target)
+        XCTAssertNotNil(navigator.notice)
+        // The row shows a moment later after all: it takes the focus and the note goes.
+        XCTAssertTrue(navigator.isWaitingForRow)
+        XCTAssertTrue(navigator.rowShown(title: "Performance Profile", group: "Usenet"))
+        XCTAssertNil(navigator.notice)
+        XCTAssertFalse(navigator.rowShown(title: "Performance Profile", group: "Usenet"))
+        XCTAssertTrue(navigator.returnsToResults)
+        navigator.cancel()
+    }
+
+    @MainActor
+    func testWhatsNewOpenTargetsResolveAndHighlightWithoutReturningToSearchResults() throws {
+        let index = try bundledIndex()
+        let autoSync = try XCTUnwrap(WhatsNewSettings.searchEntry(title: "tvos_settings_subtitle_autosync", in: index))
+        XCTAssertEqual(autoSync.settingsCategory, .playback)
+
+        let aiProvider = try XCTUnwrap(WhatsNewSettings.searchEntry(title: "surprise_me_ai_provider", page: .surpriseMe, in: index))
+        XCTAssertEqual(aiProvider.settingsCategory, .integrations)
+        XCTAssertEqual(aiProvider.pages, [.surpriseMe])
+
+        let navigator = SettingsSearchNavigator.shared
+        navigator.go(to: aiProvider, returnsToResults: false)
+        XCTAssertFalse(navigator.returnsToResults)
+        XCTAssertTrue(navigator.isGoing(into: .integrations))
+        navigator.cancel()
     }
 }

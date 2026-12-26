@@ -570,7 +570,7 @@ enum LastStreamQualityStore {
 enum LastPlaybackStreamStore {
     private static let prefix = "nuvio.tv.lastPlaybackStream."
     private static let storageDirectoryName = "lastPlaybackStream"
-    private static let maxEntries = 300
+    static let maxEntries = 300
     private static let lock = NSLock()
     /// What the last `save` wrote and when, guarded by `lock`.
     ///
@@ -684,7 +684,7 @@ enum LastPlaybackStreamStore {
 
         let record = Record(
             url: cleanUrl,
-            httpHeaders: httpHeaders.isEmpty ? nil : httpHeaders,
+            httpHeaders: httpHeaders.isEmpty || NASFolder.has(cleanUrl) ? nil : httpHeaders,
             season: season,
             episode: episode,
             savedAt: savedAt,
@@ -762,7 +762,9 @@ enum LastPlaybackStreamStore {
                         return nil
                     }
                 }
-                return (record.url, record.httpHeaders ?? [:])
+                // A download is played from its file for as long as that is there.
+                guard let url = DownloadFiles.current(record.url) else { return nil }
+                return (url, record.httpHeaders ?? (NASFolder.has(url) ? NASFolder.saved?.headers() : nil) ?? [:])
             }
         }
 
@@ -899,7 +901,13 @@ enum LastPlaybackStreamStore {
             LargePayloadStore.remove(key: key, directory: storageDirectoryName)
             return
         }
-        let bounded = Dictionary(uniqueKeysWithValues: records.prefix(maxEntries).map { ($0.key, $0.value) })
+        // One save writes the same `savedAt` under every id of a title: the key settles the order.
+        let bounded = Dictionary(
+            uniqueKeysWithValues: records
+                .sorted { ($0.value.savedAt ?? .distantPast, $0.key) > ($1.value.savedAt ?? .distantPast, $1.key) }
+                .prefix(maxEntries)
+                .map { ($0.key, $0.value) }
+        )
         guard let data = try? JSONEncoder().encode(bounded) else { return }
         LargePayloadStore.write(data, key: key, directory: storageDirectoryName)
     }

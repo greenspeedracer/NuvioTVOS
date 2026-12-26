@@ -23,6 +23,7 @@ enum SettingsSearchPage: String, CaseIterable, Codable, Sendable {
     case mdbList
     case aiSubtitles
     case surpriseMe
+    case settingsAssistant
     case addons
     case plugins
     case playerButtons
@@ -32,6 +33,7 @@ enum SettingsSearchPage: String, CaseIterable, Codable, Sendable {
     case subtitlePresets
     case sideloadUpdates
     case aioStreams
+    case usenetSettings
     case pluginWebSetup
 }
 
@@ -69,6 +71,10 @@ struct SettingsSearchEntry: Decodable, Hashable, Sendable, Identifiable {
     let valueDefault: SettingsSearchValue?
     /// The switch can be flipped from the results: nothing else reacts to it or gates it.
     let quickToggle: Bool?
+    /// The grouped Settings page (a `SettingsLeaf` case) the setting is placed on, and its
+    /// section there. A setting on a page Settings opens has the place of what opens it.
+    let leaf: String?
+    let section: String?
     /// The editor of one item (a server, a collection) the setting is in, which a search
     /// can't open: it lands on `focus` (or the page) and says so.
     let editor: SettingsSearchPageInfo?
@@ -83,6 +89,8 @@ struct SettingsSearchEntry: Decodable, Hashable, Sendable, Identifiable {
     }
 
     var settingsCategory: SettingsCategory? { SettingsCategory(rawValue: category) }
+    var settingsLeaf: SettingsLeaf? { leaf.flatMap(SettingsLeaf.init(rawValue:)) }
+    var isAside: Bool { kind == .group || kind == .info }
 
     /// The title as the row shows it, in the app's language.
     var localizedTitle: String { Self.text(title, titleText) }
@@ -162,10 +170,24 @@ struct SettingsSearchIndex: Decodable, Sendable {
         pages[page.rawValue]
     }
 
-    /// Category › page › (section › editor ›) group, as a result shows where its setting is.
+    /// Where a result's setting is. A setting placed on a grouped Settings page: group › pages ›
+    /// section, as the pages show them. Any other: its category. Then the pages a row opens,
+    /// the editor of one item with the section it is opened from, and the group the setting is
+    /// in, which a grouped page shows only on pages a row opens.
     func path(of entry: SettingsSearchEntry) -> [String] {
         var parts: [String] = []
-        if let category = entry.settingsCategory { parts.append(category.title) }
+        let route = entry.settingsLeaf.flatMap(SettingsPageGroup.route(to:))
+        if let route {
+            parts.append(route.group.title)
+            parts += route.pages.map(\.title)
+            if let section = entry.section {
+                // A page draws its section headings in capitals.
+                let heading = L10n.string(SettingsLeaf.sectionKey(section), fallback: section).uppercased()
+                if heading != parts.last?.uppercased() { parts.append(heading) }
+            }
+        } else if let category = entry.settingsCategory {
+            parts.append(category.title)
+        }
         for page in entry.pages {
             if let info = pageInfo(page) { parts.append(info.localizedTitle) }
         }
@@ -173,7 +195,10 @@ struct SettingsSearchIndex: Decodable, Sendable {
             if let section = entry.focus?.localizedGroup, parts.last != section { parts.append(section) }
             parts.append(editor.localizedTitle)
         }
-        if entry.kind != .group, let group = entry.localizedGroup, parts.last != group {
+        // A grouped page shows its groups as sections, so the group is named only for a setting
+        // on a page a row opens or in an editor.
+        if entry.kind != .group, route == nil || !entry.pages.isEmpty || entry.editor != nil,
+           let group = entry.localizedGroup, parts.last != group {
             parts.append(group)
         }
         return parts
@@ -210,8 +235,8 @@ enum SettingsSearchEngine {
         found.sort {
             if $0.score != $1.score { return $0.score > $1.score }
             // A setting before its group or a value shown, then the shorter title.
-            let lhsAside = $0.entry.kind == .group || $0.entry.kind == .info
-            let rhsAside = $1.entry.kind == .group || $1.entry.kind == .info
+            let lhsAside = $0.entry.isAside
+            let rhsAside = $1.entry.isAside
             if lhsAside != rhsAside { return rhsAside }
             return $0.entry.localizedTitle.count < $1.entry.localizedTitle.count
         }
@@ -224,6 +249,7 @@ enum SettingsSearchEngine {
         let description: [String]
         let place: [String]
         let keywords: [String]
+        let isAside: Bool
 
         init(entry: SettingsSearchEntry, path: [String]) {
             func both(_ key: String?, _ fallback: String?) -> String {
@@ -236,6 +262,7 @@ enum SettingsSearchEngine {
             description = SearchText.words(both(entry.subtitle, entry.subtitleText))
             place = SearchText.words(path.joined(separator: " ") + " " + both(entry.group, entry.groupText))
             keywords = SearchText.words((entry.keywords ?? []).joined(separator: " "))
+            isAside = entry.isAside
         }
 
         /// The score of a match, or nil when one of the words isn't found.
@@ -244,9 +271,10 @@ enum SettingsSearchEngine {
             for (index, word) in words.enumerated() {
                 var best = 0
                 if title.first?.hasPrefix(word) == true, index == 0 {
-                    best = 120
+                    // Groups and info rows tie with keyword matches so actionable settings rank ahead.
+                    best = isAside ? 60 : 120
                 } else if title.contains(where: { $0.hasPrefix(word) }) {
-                    best = 100
+                    best = isAside ? 60 : 100
                 } else if keywords.contains(where: { $0.hasPrefix(word) }) {
                     best = 60
                 } else if description.contains(where: { $0.hasPrefix(word) }) {
@@ -356,10 +384,29 @@ final class SettingsSearchNavigator: ObservableObject {
     private var highlightTask: Task<Void, Never>?
     private var noticeTask: Task<Void, Never>?
     private var pageCloseTask: Task<Void, Never>?
+    private var landingTask: Task<Void, Never>?
+    /// A target given up on too early: its row still takes the focus if it shows soon after.
+    private var lateTarget: (target: Target, until: Date)?
+    /// The row was reached and is about to take the focus: the rows stay unlocked till then.
+    @Published private(set) var isLanding = false
+    /// Counts up to ask every row on screen whether it's the one, as `onAppear` alone
+    /// misses rows that were already there, or that tvOS showed before the jump began.
+    @Published private(set) var checkRequest = 0
+    private var recheckTask: Task<Void, Never>?
 
-    var isNavigating: Bool { target != nil || standIn != nil }
+    /// How long the target's category may take to show its rows before the jump gives up.
+    static let categoryWait: TimeInterval = 5
+    /// How long a row given up on may still show and take the focus.
+    static let lateWait: TimeInterval = 3
 
-    func go(to entry: SettingsSearchEntry) {
+    var isNavigating: Bool { target != nil || standIn != nil || isLanding }
+
+    /// A row that shows now may still be the one to focus.
+    var isWaitingForRow: Bool {
+        target != nil || (lateTarget.map { $0.until > Date() } ?? false)
+    }
+
+    func go(to entry: SettingsSearchEntry, returnsToResults: Bool = true) {
         fallbackTask?.cancel()
         let row = entry.anchorTitle.map { Row(title: $0, group: entry.anchorGroup) }
         let group = entry.editor != nil ? entry.focus?.localizedGroup
@@ -367,13 +414,46 @@ final class SettingsSearchNavigator: ObservableObject {
         shown = []
         standIn = nil
         notice = nil
+        lateTarget = nil
         forgetPages()
-        returnsToResults = true
+        self.returnsToResults = returnsToResults
         target = Target(entry: entry, row: row, group: group)
+        // The wait for the row starts once its category shows (`categoryShown`): a big
+        // category, or Settings built again as the keyboard goes, can take a while.
+        // A category already on screen never reports, so the jump gives up after a while.
+        startWait(Self.categoryWait)
+        askRowsAgain()
+    }
+
+    /// The rows on screen say whether they're the one, a few times while the page settles.
+    private func askRowsAgain() {
+        recheckTask?.cancel()
+        recheckTask = Task { [weak self] in
+            for delay in [0.25, 0.6, 1.2] as [TimeInterval] {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled, let self, self.target != nil else { return }
+                self.checkRequest &+= 1
+            }
+        }
+    }
+
+    /// A jump is on its way into `category`.
+    func isGoing(into category: SettingsCategory) -> Bool {
+        target?.entry.settingsCategory == category
+    }
+
+    /// The rows of `category` are on screen (it opened, or Settings was built again).
+    func categoryShown(_ category: SettingsCategory) {
+        guard let target, target.entry.settingsCategory == category else { return }
         // A group has no row of its own: its first row takes the focus sooner.
-        let wait = (row == nil ? 0.5 : 0.9) + 0.8 * Double(entry.pages.count)
+        startWait((target.row == nil ? 0.5 : 0.9) + 0.8 * Double(target.pages.count))
+        askRowsAgain()
+    }
+
+    private func startWait(_ seconds: TimeInterval) {
+        fallbackTask?.cancel()
         fallbackTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
             self?.fallBack()
         }
@@ -381,8 +461,17 @@ final class SettingsSearchNavigator: ObservableObject {
 
     /// A row is on screen. True when it's the one to focus.
     func rowShown(title: String, group: String?) -> Bool {
-        guard let target else { return false }
         let row = Row(title: title, group: group)
+        guard let target else {
+            // Given up on a moment ago: the row showed after all.
+            guard let late = lateTarget, late.until > Date(), let wanted = late.target.row,
+                  wanted.matches(title: title, group: group) else { return false }
+            lateTarget = nil
+            noticeTask?.cancel()
+            notice = nil
+            reached(row)
+            return true
+        }
         if let wanted = target.row, wanted.matches(title: title, group: group) {
             reached(row)
             if target.entry.editor != nil { showEditorNotice(for: target.entry) }
@@ -405,13 +494,18 @@ final class SettingsSearchNavigator: ObservableObject {
         fallbackTask?.cancel()
         target = nil
         standIn = nil
+        lateTarget = nil
         forgetPages()
         returnsToResults = false
     }
 
-    /// The jump opened `page`.
-    func pageOpened(_ page: SettingsSearchPage) {
-        if !openPages.contains(page) { openPages.append(page) }
+    /// The jump opened `page`. False when it had opened it already: grouped Settings draws a
+    /// view once for each section of a page, and only one of them presents the page.
+    @discardableResult
+    func pageOpened(_ page: SettingsSearchPage) -> Bool {
+        guard !openPages.contains(page) else { return false }
+        openPages.append(page)
+        return true
     }
 
     /// A page closed. When the jump opened it, Back goes on: the page the jump opened
@@ -444,6 +538,7 @@ final class SettingsSearchNavigator: ObservableObject {
         fallbackTask?.cancel()
         target = nil
         standIn = nil
+        land()
         highlighted = row
         highlightTask?.cancel()
         highlightTask = Task { [weak self] in
@@ -473,6 +568,9 @@ final class SettingsSearchNavigator: ObservableObject {
             first = shown.first(where: { $0.group == target.group })
         }
         self.target = nil
+        if target.row != nil, target.entry.editor == nil {
+            lateTarget = (target, Date().addingTimeInterval(Self.lateWait))
+        }
         if let first {
             standIn = first
         }
@@ -482,6 +580,17 @@ final class SettingsSearchNavigator: ObservableObject {
             show(notice: L10n.string("tvos_settings_search_hidden", fallback: "This setting appears once the setting it depends on is on"))
         } else if first == nil, target.row != nil {
             show(notice: L10n.string("tvos_settings_search_not_shown", fallback: "This setting isn't shown right now"))
+        }
+    }
+
+    /// The rows stay unlocked while the reached row takes the focus (`focusSoon`).
+    private func land() {
+        isLanding = true
+        landingTask?.cancel()
+        landingTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.isLanding = false
         }
     }
 
@@ -498,6 +607,7 @@ final class SettingsSearchNavigator: ObservableObject {
     func standInReached(_ row: Row) {
         guard standIn == row else { return }
         standIn = nil
+        land()
         highlighted = row
         highlightTask?.cancel()
         highlightTask = Task { [weak self] in
@@ -573,6 +683,7 @@ private struct SettingsSearchAnchor: ViewModifier {
             .animation(.easeInOut(duration: 0.3), value: navigator.highlighted == row)
             .onAppear { check() }
             .onChange(of: navigator.target?.id) { _, _ in check() }
+            .onChange(of: navigator.checkRequest) { _, _ in check() }
             .onChange(of: navigator.standIn) { _, standIn in
                 guard let standIn, standIn.title == title, standIn.group == nil || standIn.group == group else { return }
                 focusSoon { navigator.standInReached(standIn) }
@@ -580,7 +691,7 @@ private struct SettingsSearchAnchor: ViewModifier {
     }
 
     private func check() {
-        guard navigator.target != nil, navigator.rowShown(title: title, group: group) else { return }
+        guard navigator.isWaitingForRow, navigator.rowShown(title: title, group: group) else { return }
         focusSoon {}
     }
 
@@ -589,6 +700,39 @@ private struct SettingsSearchAnchor: ViewModifier {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             takeFocus()
             then()
+        }
+    }
+}
+
+/// A category's column of groups, built lazily as it scrolls. A jump into it builds it
+/// whole: a row far down is otherwise never built, so it can't show and take the focus.
+struct SettingsSearchStack<Content: View>: View {
+    let category: SettingsCategory
+    let spacing: CGFloat
+    let content: Content
+
+    @ObservedObject private var navigator = SettingsSearchNavigator.shared
+    /// Once whole, it stays whole: built lazily again, it would lose the focus.
+    @State private var isWhole: Bool
+
+    init(category: SettingsCategory, spacing: CGFloat, @ViewBuilder content: () -> Content) {
+        self.category = category
+        self.spacing = spacing
+        self.content = content()
+        _isWhole = State(initialValue: SettingsSearchNavigator.shared.isGoing(into: category))
+    }
+
+    var body: some View {
+        Group {
+            if isWhole {
+                VStack(alignment: .leading, spacing: spacing) { content }
+            } else {
+                LazyVStack(alignment: .leading, spacing: spacing) { content }
+            }
+        }
+        // A jump into the category already on screen.
+        .onChange(of: navigator.target?.id) { _, _ in
+            if !isWhole, navigator.isGoing(into: category) { isWhole = true }
         }
     }
 }
@@ -620,8 +764,7 @@ private struct SettingsSearchPagePresenter: ViewModifier {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            guard navigator.target?.id == target.id else { return }
-            navigator.pageOpened(page)
+            guard navigator.target?.id == target.id, navigator.pageOpened(page) else { return }
             isPresented = true
         }
     }

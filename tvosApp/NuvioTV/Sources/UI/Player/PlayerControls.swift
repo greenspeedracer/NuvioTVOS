@@ -885,16 +885,11 @@ struct PlayerControls: View {
             }
 
         case .audioDialogue:
-            for mode in EnhanceDialogueMode.allCases {
-                builder.addRow(
-                    id: "audio.dialogue.\(mode.rawValue)",
-                    title: mode.title,
-                    isSelected: viewModel.enhanceDialogueMode == mode,
-                    closesMenu: true
-                ) {
-                    viewModel.setEnhanceDialogueMode(mode)
-                }
+            let dialogue = Self.dialogueMenuItems(selectedMode: viewModel.enhanceDialogueMode) { [weak viewModel] in
+                viewModel?.setEnhanceDialogueMode($0)
             }
+            builder.items = dialogue.items
+            builder.actions = dialogue.actions
 
         case .audioLoudness:
             for preset in ["standard", "night", "boost"] {
@@ -920,6 +915,24 @@ struct PlayerControls: View {
             ),
             actions: builder.actions
         )
+    }
+
+    static func dialogueMenuItems(
+        selectedMode: EnhanceDialogueMode,
+        onSelect: @escaping (EnhanceDialogueMode) -> Void
+    ) -> (items: [PlayerQuickMenuItem], actions: [String: () -> Void]) {
+        var builder = QuickMenuBuilder()
+        for mode in EnhanceDialogueMode.allCases {
+            builder.addRow(
+                id: "audio.dialogue.\(mode.rawValue)",
+                title: mode.title,
+                isSelected: selectedMode == mode,
+                closesMenu: false
+            ) {
+                onSelect(mode)
+            }
+        }
+        return (builder.items, builder.actions)
     }
 
     private func appendSubtitleRootItems(into builder: inout QuickMenuBuilder) {
@@ -1885,12 +1898,12 @@ struct PlayerControls: View {
         }
         let preferredLanguages = SubtitleLanguagePreferences.orderedFromDefaults()
         let sortedLanguages = order.sorted { lhs, rhs in
-            let lhsRank = preferredLanguages.firstIndex {
-                SubtitleLanguagePreferences.matches(lhs, target: $0)
-            }
-            let rhsRank = preferredLanguages.firstIndex {
-                SubtitleLanguagePreferences.matches(rhs, target: $0)
-            }
+            let lhsRank = preferredLanguages.enumerated().compactMap { idx, target in
+                SubtitleLanguagePreferences.matchRank(lhs, target: target).map { (idx, $0) }
+            }.min(by: <)
+            let rhsRank = preferredLanguages.enumerated().compactMap { idx, target in
+                SubtitleLanguagePreferences.matchRank(rhs, target: target).map { (idx, $0) }
+            }.min(by: <)
             switch (lhsRank, rhsRank) {
             case let (left?, right?) where left != right:
                 return left < right
@@ -1912,9 +1925,18 @@ struct PlayerControls: View {
     private var orderedAudioTracks: [AudioTrack] {
         let preferred = SubtitleLanguagePreferences.preferredAudioLanguage(meta: viewModel.activeMeta)
         return viewModel.audioTracks.enumerated().sorted { lhs, rhs in
-            let lhsPreferred = preferred.map { audioTrack(lhs.element, matches: $0) } ?? false
-            let rhsPreferred = preferred.map { audioTrack(rhs.element, matches: $0) } ?? false
-            if lhsPreferred != rhsPreferred { return lhsPreferred }
+            let lhsRank = preferred.flatMap { audioTrackMatchRank(lhs.element, matches: $0) }
+            let rhsRank = preferred.flatMap { audioTrackMatchRank(rhs.element, matches: $0) }
+            switch (lhsRank, rhsRank) {
+            case let (left?, right?) where left != right:
+                return left < right
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                break
+            }
 
             let lhsLanguage = lhs.element.languageName.isEmpty ? lhs.element.name : lhs.element.languageName
             let rhsLanguage = rhs.element.languageName.isEmpty ? rhs.element.name : rhs.element.languageName
@@ -1926,9 +1948,11 @@ struct PlayerControls: View {
     }
 
     private func audioTrack(_ track: AudioTrack, matches language: String) -> Bool {
-        SubtitleLanguagePreferences.matches(track.language, target: language) ||
-        SubtitleLanguagePreferences.matches(track.languageName, target: language) ||
-        SubtitleLanguagePreferences.matches(track.name, target: language)
+        audioTrackMatchRank(track, matches: language) != nil
+    }
+
+    private func audioTrackMatchRank(_ track: AudioTrack, matches language: String) -> Int? {
+        SubtitleLanguagePreferences.trackMatchRank([track.language, track.languageName, track.name], target: language)
     }
 
     // MARK: - Timeline
@@ -3571,6 +3595,7 @@ struct NextEpisodeOverlay: View {
     /// The series plays in shuffle: this is a random episode, not the following one.
     var isShuffled: Bool = false
     var isPlayableOverride: Bool? = nil
+    var seriesEpisodes: [NuvioVideo]? = nil
 
     @AppStorage(SettingsKey.cardCornerRadius) private var cardCornerRadiusSetting = AppCardStyle.defaultCornerRadiusRaw
     @AppStorage(SettingsKey.blurUnwatchedEpisodes) private var blurUnwatchedEpisodes = false
@@ -3595,11 +3620,13 @@ struct NextEpisodeOverlay: View {
     }
 
     private var isPlayable: Bool {
-        isPlayableOverride ?? EpisodeReleasePolicy.hasAired(episode.released)
+        isPlayableOverride ?? EpisodeReleasePolicy.hasAired(episode.released, in: seriesEpisodes)
     }
 
     private var airDateText: String {
-        EpisodeReleasePolicy.airDateText(for: episode.released).map { "Airs \($0)" } ?? "Upcoming"
+        EpisodeReleasePolicy.airDateText(for: episode.released).map {
+            L10n.format("details_airs_date", fallback: "Airs %@", $0)
+        } ?? L10n.string("details_upcoming", fallback: "Upcoming")
     }
 
     var body: some View {
@@ -3721,10 +3748,13 @@ struct SkipSegmentOverlay: View {
                 Text(interval.label(targetsPostCredits: targetsPostCredits))
                     .font(.system(size: 26, weight: .bold))
                     .foregroundColor(isFocused ? .black : .white)
-                Text(detailText)
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundColor(isFocused ? .black.opacity(0.62) : .white.opacity(0.62))
-                    .contentTransition(.numericText())
+                // Where another season's opening ends in this one isn't known until it was heard.
+                if interval.provider != OpeningSound.unsureProvider {
+                    Text(detailText)
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundColor(isFocused ? .black.opacity(0.62) : .white.opacity(0.62))
+                        .contentTransition(.numericText())
+                }
             }
         }
         .padding(.leading, 14)
@@ -4070,6 +4100,7 @@ struct PlayerSettingsPanel: View {
         case extOffsetMinus, extOffsetPlus
         case ampMinus, ampPlus
         case persist
+        case persistPerDevice
         case secondaryPick
         case secondaryResync
         case secondaryRemove
@@ -4090,6 +4121,7 @@ struct PlayerSettingsPanel: View {
         case seekPreview
         case loadingStatus
         case debugOverlay
+        case refused(PlaybackChapters.Kind)
         case aspect(String)
         case style(StyleControl)
         /// A font in the Font list: a built-in option's name, or "custom:" and an added family.
@@ -4234,6 +4266,12 @@ struct PlayerSettingsPanel: View {
                     DispatchQueue.main.async { focus = .gestureGallery }
                 }
             }
+        }
+        .onChange(of: viewModel.spokenPanel, initial: true) { _, panel in
+            guard let panel else { return }
+            viewModel.spokenPanel = nil
+            tab = panel == .audio ? .audio : panel == .speed ? .speed : .subtitles
+            focus = .tab(tab)
         }
         .onAppear {
             style = SubtitleStyle.current
@@ -4444,12 +4482,12 @@ struct PlayerSettingsPanel: View {
         return order
             .map { (name: $0, count: counts[$0] ?? 0) }
             .sorted { lhs, rhs in
-                let lhsRank = preferredLanguages.firstIndex {
-                    SubtitleLanguagePreferences.matches(lhs.name, target: $0)
-                }
-                let rhsRank = preferredLanguages.firstIndex {
-                    SubtitleLanguagePreferences.matches(rhs.name, target: $0)
-                }
+                let lhsRank = preferredLanguages.enumerated().compactMap { idx, target in
+                    SubtitleLanguagePreferences.matchRank(lhs.name, target: target).map { (idx, $0) }
+                }.min(by: <)
+                let rhsRank = preferredLanguages.enumerated().compactMap { idx, target in
+                    SubtitleLanguagePreferences.matchRank(rhs.name, target: target).map { (idx, $0) }
+                }.min(by: <)
                 switch (lhsRank, rhsRank) {
                 case let (left?, right?) where left != right:
                     return left < right
@@ -5418,9 +5456,18 @@ struct PlayerSettingsPanel: View {
     private var orderedAudioTracks: [AudioTrack] {
         let preferred = SubtitleLanguagePreferences.preferredAudioLanguage(meta: viewModel.activeMeta)
         return viewModel.audioTracks.enumerated().sorted { lhs, rhs in
-            let lhsPreferred = preferred.map { audioTrack(lhs.element, matches: $0) } ?? false
-            let rhsPreferred = preferred.map { audioTrack(rhs.element, matches: $0) } ?? false
-            if lhsPreferred != rhsPreferred { return lhsPreferred }
+            let lhsRank = preferred.flatMap { audioTrackMatchRank(lhs.element, matches: $0) }
+            let rhsRank = preferred.flatMap { audioTrackMatchRank(rhs.element, matches: $0) }
+            switch (lhsRank, rhsRank) {
+            case let (left?, right?) where left != right:
+                return left < right
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                break
+            }
 
             let lhsLanguage = lhs.element.languageName.isEmpty ? lhs.element.name : lhs.element.languageName
             let rhsLanguage = rhs.element.languageName.isEmpty ? rhs.element.name : rhs.element.languageName
@@ -5432,9 +5479,11 @@ struct PlayerSettingsPanel: View {
     }
 
     private func audioTrack(_ track: AudioTrack, matches language: String) -> Bool {
-        SubtitleLanguagePreferences.matches(track.language, target: language) ||
-        SubtitleLanguagePreferences.matches(track.languageName, target: language) ||
-        SubtitleLanguagePreferences.matches(track.name, target: language)
+        audioTrackMatchRank(track, matches: language) != nil
+    }
+
+    private func audioTrackMatchRank(_ track: AudioTrack, matches language: String) -> Int? {
+        SubtitleLanguagePreferences.trackMatchRank([track.language, track.languageName, track.name], target: language)
     }
 
     private func audioTrackCard(_ track: AudioTrack) -> some View {
@@ -5542,6 +5591,14 @@ struct PlayerSettingsPanel: View {
                         focusKey: .audioControl(.persist)
                     ) {
                         viewModel.setAudioDelayPersistEnabled(!viewModel.isAudioDelayPersistEnabled)
+                    }
+
+                    toggleRow(
+                        title: L10n.string("player_remember_audio_delay_per_device", fallback: "Remember per audio device"),
+                        isOn: viewModel.isAudioDelayPerDeviceEnabled,
+                        focusKey: .audioControl(.persistPerDevice)
+                    ) {
+                        viewModel.setAudioDelayPerDeviceEnabled(!viewModel.isAudioDelayPerDeviceEnabled)
                     }
 
                     audioOutputSection
@@ -5691,6 +5748,9 @@ struct PlayerSettingsPanel: View {
                 columnHeader(L10n.string("player_options", fallback: "Options"))
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 12) {
+                        refuseRow(.opening, title: L10n.string("player_opening_does_not_fit", fallback: "Opening Doesn't Fit"))
+                        refuseRow(.ending, title: L10n.string("player_ending_does_not_fit", fallback: "Ending Doesn't Fit"))
+
                         toggleRow(
                             title: L10n.string("playback_show_loading_status", fallback: "Show loading status"),
                             isOn: viewModel.isShowLoadingStatusEnabled,
@@ -5722,6 +5782,14 @@ struct PlayerSettingsPanel: View {
             .frame(width: 420, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Only while the episode has such a time, or it was refused.
+    @ViewBuilder
+    private func refuseRow(_ kind: PlaybackChapters.Kind, title: String) -> some View {
+        if let isRefused = viewModel.isRefused(kind) {
+            simpleRow(title: title, isSelected: isRefused, focusKey: .refused(kind)) { viewModel.refuse(kind) }
+        }
     }
 
     // MARK: Gestures
@@ -6170,40 +6238,51 @@ private struct PlaybackLogsPage: View {
     @State private var exportURL: URL?
     @State private var exportQRImage: UIImage?
     @State private var exportMessage = ""
+    @State private var exportRequestID = UUID()
 
     private func startDiagnosticsExport() {
         exportServer.stop()
+        let requestID = UUID()
+        exportRequestID = requestID
         exportURL = nil
         exportQRImage = nil
         exportMessage = L10n.string("diagnostic_export_preparing", fallback: "Preparing local download…")
-        let report = PlaybackDiagnosticsSnapshotStore.shared.makeExportReport(timeline: nil)
-        guard let data = report.encoded() else {
-            exportMessage = L10n.string("diagnostic_export_prepare_failed", fallback: "The diagnostic report could not be prepared.")
-            return
-        }
-        exportServer.start(report: data) { state in
+        DispatchQueue.global(qos: .utility).async {
+            let report = PlaybackDiagnosticsSnapshotStore.shared.makeExportReport(timeline: nil)
+            let data = report.encoded()
             Task { @MainActor in
-                switch state {
-                case .starting:
-                    exportMessage = L10n.string("diagnostic_export_preparing", fallback: "Preparing local download…")
-                case .ready(let url):
-                    exportURL = url
-                    exportQRImage = QRCode.image(from: url.absoluteString)
-                    exportMessage = L10n.string("diagnostic_export_ready", fallback: "Scan on the same local network to download redacted JSON (credentials and tokens removed).")
-                case .failed:
-                    exportURL = nil
-                    exportQRImage = nil
-                    exportMessage = L10n.string("diagnostic_export_failed", fallback: "Local download could not start. Check the Apple TV network connection.")
-                case .stopped:
-                    exportURL = nil
-                    exportQRImage = nil
-                    exportMessage = ""
+                guard exportRequestID == requestID else { return }
+                guard let data else {
+                    exportMessage = L10n.string("diagnostic_export_prepare_failed", fallback: "The diagnostic report could not be prepared.")
+                    return
+                }
+                exportServer.start(report: data) { state in
+                    Task { @MainActor in
+                        guard exportRequestID == requestID else { return }
+                        switch state {
+                        case .starting:
+                            exportMessage = L10n.string("diagnostic_export_preparing", fallback: "Preparing local download…")
+                        case .ready(let url):
+                            exportURL = url
+                            exportQRImage = QRCode.image(from: url.absoluteString)
+                            exportMessage = L10n.string("diagnostic_export_ready", fallback: "Scan on the same local network to download redacted JSON (credentials and tokens removed).")
+                        case .failed:
+                            exportURL = nil
+                            exportQRImage = nil
+                            exportMessage = L10n.string("diagnostic_export_failed", fallback: "Local download could not start. Check the Apple TV network connection.")
+                        case .stopped:
+                            exportURL = nil
+                            exportQRImage = nil
+                            exportMessage = ""
+                        }
+                    }
                 }
             }
         }
     }
 
     private func stopDiagnosticsExport() {
+        exportRequestID = UUID()
         exportServer.stop()
         exportURL = nil
         exportQRImage = nil

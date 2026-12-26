@@ -177,6 +177,7 @@ final class NuvioSyncManager: ObservableObject {
     /// and custom names that tvOS doesn't render. `sync_push_addons` replaces
     /// the whole set, so a reorder must round-trip these untouched.
     private var lastPulledAddonRows: [RemoteAddon] = []
+    private var providerCredentialPushTask: Task<Void, Never>?
 
     // These are lifetime dependencies, not callbacks. Retaining them guarantees
     // that a delayed sync always sees the same live profile storage attached by
@@ -590,8 +591,9 @@ final class NuvioSyncManager: ObservableObject {
     /// whatever the last pull left behind, and a title deleted elsewhere stayed
     /// until the app was backgrounded or the profile switched.
     ///
-    /// Startup already owns its initial pull, so only refresh an account/profile
-    /// whose bootstrap completed, and never replace an in-flight pull.
+    /// Startup already owns its initial pull, so an account/profile whose bootstrap
+    /// has not completed is refreshed only once that pull has failed without a
+    /// visible error (the error has its own Retry). Never replace an in-flight pull.
     ///
     /// Rate-limited per account+profile, matching the Android client's
     /// `FORCE_RESYNC_MIN_INTERVAL_MS`. Returning to Home is a hint that the row
@@ -601,13 +603,29 @@ final class NuvioSyncManager: ObservableObject {
     /// window the row keeps rendering from the local ledger, which a local edit
     /// updates immediately anyway.
     func refreshAccountIfIdle() {
-        guard let key = currentSyncKey(), completedInitialPullKeys.contains(key) else { return }
-        guard pullTask == nil else { return }
-        if let lastPulledAt = lastCompletedPullAt[key],
-           Date().timeIntervalSince(lastPulledAt) < Self.minimumRefreshInterval {
-            return
-        }
+        guard let key = currentSyncKey() else { return }
+        guard Self.shouldRefreshIdleAccount(
+            completedInitialPull: completedInitialPullKeys.contains(key),
+            // The profile picker's own recovery holds the gate without a `pullTask`.
+            isPulling: pullTask != nil || isPullingAccountProfiles,
+            hasVisibleError: profileSyncError != nil,
+            lastPulledAt: lastCompletedPullAt[key],
+            now: Date()
+        ) else { return }
         schedulePull(force: true)
+    }
+
+    nonisolated static func shouldRefreshIdleAccount(
+        completedInitialPull: Bool,
+        isPulling: Bool,
+        hasVisibleError: Bool,
+        lastPulledAt: Date?,
+        now: Date
+    ) -> Bool {
+        guard !isPulling else { return false }
+        if !completedInitialPull, hasVisibleError { return false }
+        guard let lastPulledAt else { return completedInitialPull }
+        return now.timeIntervalSince(lastPulledAt) >= minimumRefreshInterval
     }
 
     /// Retries the complete account bootstrap, not just the profile list. This
@@ -732,7 +750,7 @@ final class NuvioSyncManager: ObservableObject {
         schedulePull(force: true)
     }
 
-    private func verifyRemoteProfilePin(profileId: String, pin: String) async throws -> Bool {
+    private func verifyRemoteProfilePin(profileId: String, pin: String) async throws -> ProfilePinCheck {
         guard let authManager,
               let profileViewModel,
               let profile = profileViewModel.profiles.first(where: { $0.id == profileId }),
@@ -749,12 +767,12 @@ final class NuvioSyncManager: ObservableObject {
             remoteProfileId: remoteProfileId,
             pin: pin
         )
-        return result.unlocked
+        return result.check
     }
 
     func verifyProfilePin(profileId: String, pin: String) async -> Bool {
         do {
-            return try await verifyRemoteProfilePin(profileId: profileId, pin: pin)
+            return try await verifyRemoteProfilePin(profileId: profileId, pin: pin) == .unlocked
         } catch {
             print("Remote profile PIN verification failed: \(error.localizedDescription)")
             return false
@@ -1146,6 +1164,58 @@ final class NuvioSyncManager: ObservableObject {
             print("Nuvio watch progress push failed: \(error.localizedDescription)")
             return false
         }
+    }
+
+    /// Reads a short-lived account snapshot for a Top Shelf resume. This does
+    /// not reconcile or mutate the local ledger; the caller selects the newest
+    /// matching item-local, ledger, or account checkpoint.
+    func pullTopShelfResumeWatchProgress(profileId: String) async -> [WatchProgressRecord]? {
+        guard canReadTopShelfResumeWatchProgress(profileId: profileId) else { return nil }
+
+        do {
+            return try await withThrowingTaskGroup(of: [WatchProgressRecord]?.self) { group in
+                group.addTask {
+                    try await self.fetchTopShelfResumeWatchProgress(profileId: profileId)
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    return nil
+                }
+
+                let result = try await group.next() ?? nil
+                group.cancelAll()
+                return result
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    private func fetchTopShelfResumeWatchProgress(profileId: String) async throws -> [WatchProgressRecord]? {
+        guard canReadTopShelfResumeWatchProgress(profileId: profileId),
+              let target = await currentSyncTarget(for: profileId) else { return nil }
+
+        try ensureStillSyncing(profileId: profileId, accountId: target.session.userId)
+        guard canReadTopShelfResumeWatchProgress(profileId: profileId) else { return nil }
+
+        let records = try await client.pullWatchProgress(
+            session: target.session,
+            remoteProfileId: target.remoteProfileId
+        )
+
+        try ensureStillSyncing(profileId: profileId, accountId: target.session.userId)
+        guard canReadTopShelfResumeWatchProgress(profileId: profileId) else { return nil }
+        return records
+    }
+
+    private func canReadTopShelfResumeWatchProgress(profileId: String) -> Bool {
+        guard WatchedStore.activeProfileId == profileId,
+              ProfileSettings.activeProfileID == profileId,
+              Self.watchStateSyncEnabled(for: profileId),
+              TraktSettingsStore.watchProgressSource(in: ProfileSettings.store(for: profileId)) == .nuvioSync else {
+            return false
+        }
+        return true
     }
 
     /// Retires specific progress rows on the account.
@@ -2070,8 +2140,9 @@ final class NuvioSyncManager: ObservableObject {
         return nil
     }
 
-    /// Applies the account's MDBList and TMDB keys (non-empty ones only).
-    /// A failure leaves the stored keys as they are.
+    /// Applies the account's provider credentials (MDBList, TMDB, debrid,
+    /// Trakt app, and Simkl app — non-empty values only).
+    /// A failure leaves the stored values as they are.
     private func pullProviderCredentials(session: AuthSession, remoteProfileId: Int, localProfileId: String) async {
         do {
             let rows = try await client.pullProviderCredentials(session: session, remoteProfileId: remoteProfileId)
@@ -2093,40 +2164,59 @@ final class NuvioSyncManager: ObservableObject {
     /// Sends a key saved on this Apple TV to the account, merged into the
     /// rows the account already has.
     func pushProviderCredential(_ provider: ProviderCredentialSync.Provider) {
+        pushProviderCredentials([provider])
+    }
+
+    /// Sends one or more provider credentials saved on this Apple TV in a
+    /// single serialized pull-merge-push so concurrent or multi-field saves
+    /// never overwrite each other.
+    func pushProviderCredentials(_ providers: [ProviderCredentialSync.Provider]) {
         guard NSClassFromString("XCTestCase") == nil else { return }
-        guard provider.isPushed else { return }
-        Task { @MainActor in
+        let pushable = providers.filter(\.isPushed)
+        guard !pushable.isEmpty else { return }
+        let previousTask = providerCredentialPushTask
+        let task = Task { @MainActor in
+            await previousTask?.value
             guard let authManager, let profileViewModel,
                   let key = currentSyncKey(), completedInitialPullKeys.contains(key),
                   let session = await authManager.validSessionForSync(),
                   let activeProfile = profileViewModel.activeProfile ?? profileViewModel.profiles.first else { return }
             let remoteProfileId = ProfileSyncIndexStore.remoteId(for: activeProfile, in: profileViewModel.profiles)
-            let value = ProviderCredentialStore.string(
-                forKey: provider.localKey,
-                in: ProfileSettings.store(for: activeProfile.id),
-                profileScope: activeProfile.id
-            )?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            // An empty field never clears the account's key: leaving the field
-            // without typing commits it too.
-            guard !value.isEmpty else { return }
+            let store = ProfileSettings.store(for: activeProfile.id)
+            var valuesToPush: [ProviderCredentialSync.Provider: String] = [:]
+            for provider in pushable {
+                let value = ProviderCredentialSync.localValue(
+                    for: provider,
+                    in: store,
+                    profileScope: activeProfile.id
+                )
+                // An empty field never clears the account's key: leaving the field
+                // without typing commits it too.
+                guard !value.isEmpty else { continue }
+                valuesToPush[provider] = value
+            }
+            guard !valuesToPush.isEmpty else { return }
             do {
                 try ensureStillSyncing(profileId: activeProfile.id, accountId: session.userId)
                 let rows = try await client.pullProviderCredentials(session: session, remoteProfileId: remoteProfileId)
-                guard ProviderCredentialSync.remoteKeys(in: rows)[provider] != value else { return }
+                let remoteKeys = ProviderCredentialSync.remoteKeys(in: rows)
+                let changed = valuesToPush.filter { remoteKeys[$0.key] != $0.value }
+                guard !changed.isEmpty else { return }
                 try ensureStillSyncing(profileId: activeProfile.id, accountId: session.userId)
                 try await client.pushProviderCredentials(
                     session: session,
                     remoteProfileId: remoteProfileId,
-                    rows: ProviderCredentialSync.pushRows(merging: provider, value: value, into: rows)
+                    rows: ProviderCredentialSync.pushRows(merging: changed, into: rows)
                 )
-                print("Nuvio sync pushed provider credential: \(provider.rawValue)")
+                let pushedNames = changed.keys.map(\.rawValue).sorted().joined(separator: ", ")
+                print("Nuvio sync pushed provider credentials: \(pushedNames)")
             } catch is CancellationError {
                 return
             } catch {
                 print("Nuvio provider credential push failed: \(error.localizedDescription)")
             }
         }
+        providerCredentialPushTask = task
     }
 
     private func pushLocalSnapshots(scopes: SyncPushScope = .all) async {
@@ -2528,7 +2618,7 @@ final class NuvioSyncManager: ObservableObject {
     }
 }
 
-private enum ProfileSyncIndexStore {
+enum ProfileSyncIndexStore {
     private static let prefix = "nuvio.tv.sync.profileIndex."
 
     static func eraseAll() {
@@ -2596,7 +2686,8 @@ private enum ProfileSyncIndexStore {
                     usesPrimaryAddons: remote.usesPrimaryAddons,
                     usesPrimaryPlugins: remote.usesPrimaryPlugins,
                     profileBackgroundId: remote.profileBackgroundId,
-                    profileBackgroundUrl: remote.profileBackgroundUrl
+                    profileBackgroundUrl: remote.profileBackgroundUrl,
+                    avatarColorHex: remote.avatarColorHex
                 )
             }
     }
@@ -3366,7 +3457,7 @@ final class NuvioAPIClient {
         )
     }
 
-    fileprivate func pullProfiles(session: AuthSession) async throws -> [RemoteProfile] {
+    func pullProfiles(session: AuthSession) async throws -> [RemoteProfile] {
         let rows: LossyRows<RemoteProfile> = try await rpcRows(
             "sync_pull_profiles",
             session: session,
@@ -3808,7 +3899,9 @@ final class NuvioAPIClient {
             var payload: [String: Any] = [
                 "profile_index": ProfileSyncIndexStore.remoteId(for: profile, in: profiles),
                 "name": profile.name,
-                "avatar_color_hex": "#1E88E5",
+                // The server stores whatever is sent, even a missing key as
+                // the default blue, so return the color the account holds.
+                "avatar_color_hex": profile.avatarColorHex ?? "#1E88E5",
                 "uses_primary_addons": profile.usesPrimaryAddons,
                 "uses_primary_plugins": profile.usesPrimaryPlugins
             ]
@@ -3821,6 +3914,9 @@ final class NuvioAPIClient {
                 payload["avatar_url"] = avatarURL
             } else if !avatarValue.isEmpty {
                 payload["avatar_id"] = avatarValue
+                // A stored custom link wins over avatar_id on pull, so a
+                // catalog choice has to clear it or the old link comes back.
+                payload["avatar_url"] = NSNull()
             }
             if let bgId = profile.profileBackgroundId?.trimmingCharacters(in: .whitespacesAndNewlines), !bgId.isEmpty {
                 payload["profile_background_id"] = bgId
@@ -4256,7 +4352,9 @@ final class NuvioAPIClient {
         return allItems.map { remote in
             LibraryStoreItem(
                 meta: remote.meta,
-                addedAt: Self.date(fromMilliseconds: remote.addedAt)
+                addedAt: Self.date(fromMilliseconds: remote.addedAt),
+                status: LibraryListStatus.fromWireValue(remote.status),
+                statusUpdatedAt: remote.statusUpdatedAt.map(Self.date(fromMilliseconds:))
             )
         }
     }
@@ -4283,6 +4381,10 @@ final class NuvioAPIClient {
             ]
             if let rating = item.meta.rating {
                 row["imdb_rating"] = rating
+            }
+            if let status = item.status {
+                row["status"] = status.rawValue
+                row["status_updated_at"] = Self.milliseconds(from: item.statusUpdatedAt ?? item.addedAt)
             }
             return row
         }
@@ -5455,6 +5557,7 @@ struct RemoteProfile: Decodable {
     let name: String
     let avatarId: String?
     let avatarUrl: String?
+    let avatarColorHex: String?
     let profileBackgroundId: String?
     let profileBackgroundUrl: String?
     let usesPrimaryAddons: Bool
@@ -5471,6 +5574,7 @@ struct RemoteProfile: Decodable {
         case name
         case avatarId
         case avatarUrl
+        case avatarColorHex
         case profileBackgroundId
         case profileBackgroundUrl
         case usesPrimaryAddons
@@ -5484,6 +5588,7 @@ struct RemoteProfile: Decodable {
         name = (try? container.decode(String.self, forKey: .name)) ?? ""
         avatarId = try? container.decodeIfPresent(String.self, forKey: .avatarId)
         avatarUrl = try? container.decodeIfPresent(String.self, forKey: .avatarUrl)
+        avatarColorHex = try? container.decodeIfPresent(String.self, forKey: .avatarColorHex)
         profileBackgroundId = try? container.decodeIfPresent(String.self, forKey: .profileBackgroundId)
         profileBackgroundUrl = try? container.decodeIfPresent(String.self, forKey: .profileBackgroundUrl)
         usesPrimaryAddons = (try? container.decode(Bool.self, forKey: .usesPrimaryAddons)) ?? false
@@ -5496,6 +5601,7 @@ struct RemoteProfile: Decodable {
         name = profile.name
         avatarId = profile.avatarId
         avatarUrl = profile.avatarUrl
+        avatarColorHex = profile.avatarColorHex
         profileBackgroundId = profile.profileBackgroundId
         profileBackgroundUrl = profile.profileBackgroundUrl
         usesPrimaryAddons = profile.usesPrimaryAddons
@@ -5513,9 +5619,14 @@ private struct RemoteProfileLockState: Decodable {
     let pinEnabled: Bool
 }
 
-private struct RemoteProfilePinVerification: Decodable {
+struct RemoteProfilePinVerification: Decodable {
     let unlocked: Bool
     let retryAfterSeconds: Int
+
+    var check: ProfilePinCheck {
+        if unlocked { return .unlocked }
+        return retryAfterSeconds > 0 ? .locked(retryAfterSeconds: retryAfterSeconds) : .incorrect
+    }
 }
 
 /// The account's Home catalog layout blob (`sync_pull_home_catalog_settings`).
@@ -5628,6 +5739,8 @@ private struct RemoteLibraryItem: Decodable {
     let imdbRating: Double?
     let genres: [String]
     let addedAt: Int64
+    let status: String?
+    let statusUpdatedAt: Int64?
 
     var meta: NuvioMeta {
         let parsedYear = releaseInfo.flatMap { Int(String($0.prefix(4))) }
@@ -5666,6 +5779,8 @@ private struct RemoteLibraryItem: Decodable {
         case imdbRating
         case genres
         case addedAt
+        case status
+        case statusUpdatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -5680,6 +5795,8 @@ private struct RemoteLibraryItem: Decodable {
         imdbRating = try? container.decodeIfPresent(Double.self, forKey: .imdbRating)
         genres = (try? container.decode([String].self, forKey: .genres)) ?? []
         addedAt = (try? container.decode(Int64.self, forKey: .addedAt)) ?? 0
+        status = try? container.decodeIfPresent(String.self, forKey: .status)
+        statusUpdatedAt = try? container.decodeIfPresent(Int64.self, forKey: .statusUpdatedAt)
     }
 }
 

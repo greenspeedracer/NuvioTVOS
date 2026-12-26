@@ -91,7 +91,8 @@ enum AppLanguage: String, CaseIterable, Identifiable, Hashable {
         case .italian: return "Italian"
         case .norwegian: return "Norwegian"
         case .polish: return "Polish"
-        case .portuguesePortugal, .portugueseBrazil: return "Portuguese"
+        case .portugueseBrazil: return "Portuguese (Brazil)"
+        case .portuguesePortugal: return "Portuguese (Portugal)"
         case .turkish: return "Turkish"
         case .ukrainian: return "Ukrainian"
         case .czech: return "Czech"
@@ -197,6 +198,8 @@ enum AppLanguage: String, CaseIterable, Identifiable, Hashable {
         "Norwegian": .norwegian,
         "Polish": .polish,
         "Portuguese": .portuguesePortugal,
+        "Portuguese (Brazil)": .portugueseBrazil,
+        "Portuguese (Portugal)": .portuguesePortugal,
         "Romanian": .romanian,
         "Russian": .russian,
         "Serbian": .serbianLatin,
@@ -393,6 +396,8 @@ enum L10n {
             return string("tvos_settings_option_compact", fallback: "Compact")
         case "Grid View":
             return string("tvos_settings_option_grid_view", fallback: "Grid View")
+        case "TV App":
+            return string("tvos_settings_option_tv_app", fallback: "TV App")
         case "Search":
             return string("nav_search", fallback: "Search")
         case "Home":
