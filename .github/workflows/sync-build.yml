@@ -60,7 +60,7 @@ jobs:
 
       - name: Checkout Upstream Tag
         if: steps.get_tag.outputs.should_build == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: 'bobsupra/NuvioTVOS'
           ref: ${{ steps.get_tag.outputs.target_tag }}
@@ -300,10 +300,19 @@ jobs:
               }
 
               private static func sourceAverageBitrateText(_ value: String) -> String? {
-                  guard let regex = try? NSRegularExpression(pattern: #"avg mux ([0-9]+(?:\.[0-9]+)?) Mbit/s"#),
-                        let match = regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
-                        let range = Range(match.range(at: 1), in: value) else { return nil }
-                  return "\(value[range]) Mbps"
+                  let unit = " Mbit/s"
+                  let segments = value
+                      .components(separatedBy: " · ")
+                      .map { $0.trimmingCharacters(in: .whitespaces) }
+                  for prefix in ["avg mux ", "avg ", ""] {
+                      for segment in segments where segment.hasPrefix(prefix) && segment.hasSuffix(unit) {
+                          let number = String(segment.dropFirst(prefix.count).dropLast(unit.count))
+                          if let mbps = Double(number), mbps > 0 {
+                              return "\(number) Mbps"
+                          }
+                      }
+                  }
+                  return nil
               }
 
           '''
@@ -375,14 +384,6 @@ jobs:
         if: steps.get_tag.outputs.should_build == 'true'
         run: bash scripts/build-ipa.sh
 
-      - name: Upload IPA
-        if: steps.get_tag.outputs.should_build == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: NuvioTV-${{ steps.get_tag.outputs.target_tag }}-unsigned-ipa
-          path: build-ipa/*.ipa
-          if-no-files-found: error
-
       - name: Delete existing release for this tag
         if: steps.get_tag.outputs.should_build == 'true'
         env:
@@ -411,20 +412,20 @@ jobs:
 
       - name: Publish Fork Release
         if: steps.get_tag.outputs.should_build == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.get_tag.outputs.target_tag }}
           name: Nuvio tvOS ${{ steps.get_tag.outputs.target_tag }} (Patched Group)
           body: |
             Automated build for upstream release [${{ steps.get_tag.outputs.target_tag }}](https://github.com/bobsupra/NuvioTVOS/releases/tag/${{ steps.get_tag.outputs.target_tag }}).
             Patched App Group: `group.M3HWHXLPC7.com.pyksel.nuviotvos`.
-          files: build-ipa/*.ipa
+          files: build-ipa/NuvioTV-*-unsigned-release.ipa
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Checkout main for AltStore source
         if: steps.get_tag.outputs.should_build == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           path: altstore
@@ -465,4 +466,3 @@ jobs:
             git commit -m "chore(altstore): sync releases to apps-fork.json [skip ci]"
             git push origin main
           fi
-
