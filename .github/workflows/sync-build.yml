@@ -9,6 +9,11 @@ on:
         description: 'Specific upstream tag to build (leave empty for latest)'
         required: false
         type: string
+      apply_source_info:
+        description: 'Apply the source info patch'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -45,18 +50,30 @@ jobs:
           echo "Target tag resolved: $TAG"
           echo "target_tag=$TAG" >> "$GITHUB_OUTPUT"
 
-          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/tags/$TAG")
+          release_exists() {
+            curl -s -o /dev/null -w "%{http_code}" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/tags/$1"
+          }
 
-          if [ "$HTTP_STATUS" = "200" ] && [ -z "${{ github.event.inputs.force_tag }}" ]; then
-            echo "Release $TAG already exists in this repository. Skipping build."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Release $TAG needs to be built."
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          REL_TAG="$TAG"
+          if [ "$(release_exists "$TAG")" = "200" ]; then
+            if [ -z "${{ github.event.inputs.force_tag }}" ]; then
+              echo "Release $TAG already exists in this repository. Skipping build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            N=1
+            while [ "$(release_exists "$TAG.$N")" = "200" ]; do
+              N=$((N + 1))
+            done
+            REL_TAG="$TAG.$N"
           fi
+
+          echo "Release $REL_TAG needs to be built."
+          echo "release_tag=$REL_TAG" >> "$GITHUB_OUTPUT"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Upstream Tag
         if: steps.get_tag.outputs.should_build == 'true'
@@ -67,7 +84,7 @@ jobs:
           submodules: recursive
 
       - name: Show source info on the player controls
-        if: steps.get_tag.outputs.should_build == 'true'
+        if: steps.get_tag.outputs.should_build == 'true' && github.event.inputs.apply_source_info != 'false'
         run: |
           python3 - <<'PY'
           import sys
@@ -384,38 +401,12 @@ jobs:
         if: steps.get_tag.outputs.should_build == 'true'
         run: bash scripts/build-ipa.sh
 
-      - name: Delete existing release for this tag
-        if: steps.get_tag.outputs.should_build == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ steps.get_tag.outputs.target_tag }}"
-          API="https://api.github.com/repos/${{ github.repository }}"
-
-          RELEASE_ID=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "$API/releases/tags/$TAG" | jq -r '.id // empty')
-
-          if [ -n "$RELEASE_ID" ]; then
-            echo "Deleting existing release $TAG (id $RELEASE_ID)"
-            STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "$API/releases/$RELEASE_ID")
-            if [ "$STATUS" != "204" ]; then
-              echo "::error::Failed to delete release $TAG (HTTP $STATUS)"
-              exit 1
-            fi
-          else
-            echo "No existing release for $TAG"
-          fi
-
       - name: Publish Fork Release
         if: steps.get_tag.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.get_tag.outputs.target_tag }}
-          name: Nuvio tvOS ${{ steps.get_tag.outputs.target_tag }} (Patched Group)
+          tag_name: ${{ steps.get_tag.outputs.release_tag }}
+          name: Nuvio tvOS ${{ steps.get_tag.outputs.release_tag }} (Patched Group)
           body: |
             Automated build for upstream release [${{ steps.get_tag.outputs.target_tag }}](https://github.com/bobsupra/NuvioTVOS/releases/tag/${{ steps.get_tag.outputs.target_tag }}).
             Patched App Group: `group.M3HWHXLPC7.com.pyksel.nuviotvos`.
