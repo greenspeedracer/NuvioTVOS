@@ -1,5 +1,5 @@
 {
-  "version": 20,
+  "version": 22,
   "guides": [
     {
       "id": "aiostreams",
@@ -414,6 +414,7 @@
         "rpdb",
         "branding",
         "liquid glass",
+        "card depth",
         "barva",
         "barvy",
         "ikona",
@@ -449,6 +450,13 @@
         "catalog",
         "katalog",
         "hero",
+        "series premiere",
+        "premieres",
+        "first episode",
+        "pilot",
+        "s1e1",
+        "premiéra",
+        "premiera",
         "continue watching",
         "dissolve",
         "pokračovat",
@@ -470,6 +478,14 @@
         "ambient",
         "live tv",
         "home screen rows",
+        "quality badges",
+        "4k",
+        "blu-ray",
+        "bluray",
+        "remux",
+        "digital",
+        "hdr",
+        "hero badges",
         "řádky",
         "radky",
         "domovská",
@@ -660,7 +676,9 @@
         "ukázk",
         "ukazk",
         "whole file",
-        "second connection"
+        "second connection",
+        "skip source",
+        "show skip source"
       ]
     },
     {
@@ -1085,7 +1103,9 @@
         "nova verze",
         "changelog",
         "release notes",
-        "what's new"
+        "what's new",
+        "skip source",
+        "show skip source"
       ]
     },
     {
@@ -1181,7 +1201,15 @@
         "v rohu",
         "free up space",
         "delete download",
-        "smazat stažen"
+        "smazat stažen",
+        "speed limit",
+        "download speed",
+        "limit speed",
+        "bandwidth",
+        "omezit rychlost",
+        "omezení rychlosti",
+        "download usenet",
+        "download torrent"
       ]
     },
     {
@@ -1439,6 +1467,28 @@
         "phrases",
         "say",
         "siri"
+      ]
+    },
+    {
+      "id": "phone-remote",
+      "title": "Phone Remote",
+      "file": "phone-remote.md",
+      "keywords": [
+        "phone remote",
+        "phone",
+        "telefon",
+        "mobil",
+        "iphone",
+        "android",
+        "remote control",
+        "ovladač",
+        "ovladac",
+        "gyroscope",
+        "gyroskop",
+        "pointer",
+        "qr code",
+        "keyboard",
+        "klávesnice"
       ]
     }
   ]

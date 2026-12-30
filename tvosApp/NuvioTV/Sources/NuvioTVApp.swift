@@ -34,8 +34,11 @@ struct NuvioTVApp: App {
         SubtitleFontLibrary.prepareAtLaunch()
         // Before launch finishes, as BGTaskScheduler requires.
         TopShelfBackgroundRefresh.register()
+        SleepDownloads.register()
         // Takes over the downloads tvOS went on with, also when it starts Nuvio only for that.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { _ = DownloadManager.shared }
+        // A phone as the remote waits for its page from the start, also when tvOS starts Nuvio for a download.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil { PhoneRemote.shared.startIfOn() }
         // A deleted profile's IPTV sources that Keychain refused to delete earlier.
         Task.detached(priority: .utility) { IPTVSourceStore.retryPendingRemovals() }
         let payloadMigrationKey = "nuvio.tv.migrations.largePayloadPreferences.v1"
@@ -55,12 +58,20 @@ struct NuvioTVApp: App {
         Task(priority: .utility) { @MainActor in
             _ = try? AetherEngine()
         }
-        if ProfileSettings.current.bool(forKey: SettingsKey.preferDualLayerDolbyVision) {
-            Task(priority: .utility) {
-                await AetherEngine.prewarmDualLayerDolbyVision()
-            }
+        #endif
+    }
+
+    /// Prepares dual-layer Dolby Vision before the first film when the profile being entered
+    /// prefers it. Not in `init`: no profile is active there, so it would read the shared settings.
+    static func prewarmDualLayerDolbyVision(for profileID: String?, prewarm: () -> Void = {
+        #if canImport(AetherEngine)
+        Task(priority: .utility) {
+            await AetherEngine.prewarmDualLayerDolbyVision()
         }
         #endif
+    }) {
+        guard ProfileSettings.store(for: profileID).bool(forKey: SettingsKey.preferDualLayerDolbyVision) else { return }
+        prewarm()
     }
 
     /// Injected here rather than in ContentView's long modifier chain.
@@ -382,6 +393,56 @@ func collectionDestinationRoute(
     return nil
 }
 
+/// Pure transition rules for pushing, popping, and deferring removal of transient
+/// collection tabs so `UITabBarController` finishes switching back to Home before
+/// removing the outgoing tab's view controller.
+enum TVTransientFolderNavigation {
+    struct PopTransition: Equatable {
+        let nextTab: TVTab
+        let poppingID: CollectionHomeID
+    }
+
+    static func popTarget(
+        selectedTab: TVTab,
+        stack: [CollectionHomeDestination]
+    ) -> PopTransition? {
+        guard case .collection(let activeID) = selectedTab,
+              let activeIndex = stack.lastIndex(where: { $0.id == activeID }) else {
+            return nil
+        }
+        let nextTab: TVTab = activeIndex > 0
+            ? .collection(stack[activeIndex - 1].id)
+            : .home
+        return PopTransition(nextTab: nextTab, poppingID: activeID)
+    }
+
+    static func prunedStack(
+        _ stack: [CollectionHomeDestination],
+        keepingSelectedTab tab: TVTab,
+        removing poppedID: CollectionHomeID?
+    ) -> [CollectionHomeDestination] {
+        guard case .collection(let activeID) = tab,
+              let activeIndex = stack.lastIndex(where: { $0.id == activeID }) else {
+            return []
+        }
+        return stack.enumerated().compactMap { index, destination in
+            guard index <= activeIndex, destination.id != poppedID else { return nil }
+            return destination
+        }
+    }
+
+    static func stackBeforePush(
+        _ stack: [CollectionHomeDestination],
+        selectedTab: TVTab
+    ) -> [CollectionHomeDestination] {
+        guard case .collection(let activeID) = selectedTab,
+              stack.contains(where: { $0.id == activeID }) else {
+            return []
+        }
+        return stack
+    }
+}
+
 enum TVScreen: Equatable, CustomStringConvertible {
     case login
     case profileSelection
@@ -427,6 +488,40 @@ public enum PlaybackOrigin {
     case cloudLibrary
     case liveTV
     case downloads
+}
+
+/// The launch prompt of Settings → Continue Watching → Resume prompt on
+/// launch. It draws nothing itself: it waits for the profile's Home to be
+/// ready and presents the prompt.
+struct ResumePromptHost: View {
+    @Binding var item: ContinueWatchingItem?
+    let isPreparingProfile: Bool
+    let onProfileReady: () -> Void
+    let onResume: (ContinueWatchingItem) -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .onChange(of: isPreparingProfile) { _, _ in
+                onProfileReady()
+            }
+            .alert(
+                L10n.string("tvos_resume_prompt_title", fallback: "Continue watching?"),
+                isPresented: Binding(
+                    get: { item != nil },
+                    set: { if !$0 { item = nil } }
+                ),
+                presenting: item
+            ) { item in
+                Button(L10n.string("resume_prompt_action", fallback: "Resume")) {
+                    onResume(item)
+                }
+                Button(L10n.string("action_cancel", fallback: "Cancel"), role: .cancel) {}
+            } message: { item in
+                Text([item.meta.name, item.episodeLabel].compactMap { $0 }.joined(separator: " · "))
+            }
+    }
 }
 
 private enum DetailsReturnDestination {
@@ -825,6 +920,40 @@ enum TopShelfContinueWatchingResumeSelection: Equatable {
     }
 }
 
+/// Keeps the models of the Search, Library and Home tabs for `ContentView`, which shows none of
+/// their values. It publishes nothing, so a typed letter or a Home row doesn't evaluate the root:
+/// each tab observes its own model.
+@MainActor
+final class TVTabModels: ObservableObject {
+    let search: SearchViewModel
+    let netflixSearch: NetflixSearchViewModel
+    let library = LibraryViewModel()
+    let home = TVHomeStore()
+
+    init(search: SearchViewModel? = nil, netflixSearch: NetflixSearchViewModel? = nil) {
+        self.search = search ?? SearchViewModel()
+        self.netflixSearch = netflixSearch ?? NetflixSearchViewModel()
+    }
+}
+
+/// When the root loads the stores of the media servers. The active profile is published again when
+/// it is only renamed or pulled from the account, and loading decodes every library of its servers.
+@MainActor
+final class MediaServerReloadRule {
+    private var loadedProfileID: String?
+
+    /// The viewer picked a profile. The active one picked again is loaded again: the account pull may
+    /// have brought servers since.
+    func profileChosen() { loadedProfileID = nil }
+
+    /// Whether the stores must be loaded for the profile just published.
+    func needsReload(for profileID: String?) -> Bool {
+        guard profileID != loadedProfileID else { return false }
+        loadedProfileID = profileID
+        return profileID != nil
+    }
+}
+
 struct ContentView: View {
     private enum ContinueWatchingResumePositionMode: Sendable {
         case currentItem
@@ -883,6 +1012,9 @@ struct ContentView: View {
     /// client instead holds a full-screen loader and reveals a finished Home,
     /// which is both calmer and easier to reason about.
     @State private var isPreparingProfile = false
+    /// Settings → Continue Watching → Resume prompt on launch.
+    @State private var didCheckResumePrompt = false
+    @State private var resumePromptItem: ContinueWatchingItem?
     @State private var profileGateTask: Task<Void, Never>?
     @State private var profileGateLiftTask: Task<Void, Never>?
     @State private var profileGateStartedAt: Date?
@@ -902,6 +1034,7 @@ struct ContentView: View {
     /// sidebar tabs under Home instead of a full-screen overlay. The stack
     /// grows one entry per nested folder; Back pops the top.
     @State private var transientFolderStack: [CollectionHomeDestination] = []
+    @State private var transientFolderCleanupGeneration: UInt = 0
     /// Series context for the current playback, captured at play time so the
     /// player can offer/auto-play the next episode. Empty for movies/trailers.
     @State private var playbackEpisodes: [NuvioVideo] = []
@@ -928,6 +1061,7 @@ struct ContentView: View {
     @State private var reopenStreamPickerOnDetails = false
     @State private var reopenStreamPickerEpisode: NuvioVideo?
     @State private var reopenStreamPickerResumePosition: Double?
+    @State private var reopenStreamPickerForceRefresh = false
     /// Episode to select when Details opens from the calendar.
     @State private var detailsFocusEpisode: DetailsEpisodeFocus?
     /// Title whose liquid-glass quick-actions menu is showing (long-press on a
@@ -978,24 +1112,36 @@ struct ContentView: View {
     @StateObject private var watchPartyOwner = WatchPartyAppOwner()
     @StateObject private var profileViewModel = ProfileViewModel()
     @StateObject private var syncManager = NuvioSyncManager()
+    @StateObject private var tabModels = TVTabModels()
+    @State private var mediaServerReloadRule = MediaServerReloadRule()
     // Both search screens are backed by their own view model. Only the one
     // picked by `SettingsKey.searchStyle` is rendered, but both are held here
     // so switching styles doesn't tear down and refetch the other's state.
     // They share the same recent-search storage key.
-    @StateObject private var searchViewModel = SearchViewModel()
-    @StateObject private var netflixSearchViewModel = NetflixSearchViewModel()
-    @StateObject private var libraryViewModel = LibraryViewModel()
+    private var searchViewModel: SearchViewModel { tabModels.search }
+    private var netflixSearchViewModel: NetflixSearchViewModel { tabModels.netflixSearch }
+    private var libraryViewModel: LibraryViewModel { tabModels.library }
     @StateObject private var releaseUpdateService = ReleaseUpdateService()
     @EnvironmentObject private var atvloadlyService: AtvloadlyService
     @StateObject private var announcementService = AnnouncementService()
     // Owned here (not inside TVHomeView) so the Home catalog + focused card
     // survive the details/player push, which tears TVHomeView down. Returning
     // then restores the exact card instead of reloading and jumping to the top.
-    @StateObject private var homeStore = TVHomeStore()
+    private var homeStore: TVHomeStore { tabModels.home }
 
     var body: some View {
         ZStack {
             ProfileScopedRootBackground()
+
+            // Settings → Continue Watching → Resume prompt on launch. Kept
+            // out of the modifier chain below, which is as long as the
+            // compiler will check.
+            ResumePromptHost(
+                item: $resumePromptItem,
+                isPreparingProfile: isPreparingProfile,
+                onProfileReady: checkResumePromptOnLaunch,
+                onResume: { resumePlayback($0) }
+            )
 
             switch activeScreen {
             case .login:
@@ -1064,6 +1210,7 @@ struct ContentView: View {
                         // $activeProfile here would auto-enter a profile the
                         // moment the sync refreshes it mid-selection.
                         .onReceive(profileViewModel.profileChosen) { _ in
+                            mediaServerReloadRule.profileChosen()
                             selectedTab = .home
                             beginProfileGate()
                             withAnimation(.easeInOut(duration: 0.28)) {
@@ -1155,7 +1302,7 @@ struct ContentView: View {
         }
         // The card settings, read once here for every card below (inside the
         // profile store that follows).
-        .modifier(CardAppearanceProvider())
+        .modifier(CardAppearanceProvider(profileID: profileViewModel.activeProfile?.id))
         // Resolve every @AppStorage in the app against the active profile's
         // settings suite, so each profile keeps its own theme, layout, playback
         // preferences, etc. Falls back to the shared store before a profile is picked.
@@ -1185,16 +1332,21 @@ struct ContentView: View {
             cancelTopShelfResumeProgressRefresh()
             partySourceNavigationRevision &+= 1
             // CloudStream searches stop once the search screen is left: nobody waits for them (CS3Bridge).
-            if oldTab == .search, tab != .search { CS3Runtime.shared.stop([.search]) }
+            if oldTab == .search, tab != .search {
+                CS3Runtime.shared.stop([.search])
+                clearSearchSession()
+            }
             if isPreparingProfile, tab != .home, tab != .profile {
                 liftProfileGate(generation: profileGateGeneration)
             }
-            // Leaving the browsing stack for any other tab clears it, so a
-            // folder opened from Home doesn't linger in the sidebar. Selecting
-            // one of the browsing tabs themselves keeps the stack.
+            // Leaving the browsing stack for any other tab clears it after the
+            // tab transition completes, so a folder opened from Home doesn't
+            // linger in the sidebar or disrupt UITabBarController mid-switch.
             if !transientFolderStack.isEmpty,
                !transientFolderStack.contains(where: { .collection($0.id) == tab }) {
-                transientFolderStack.removeAll()
+                let usesTopNav = ProfileSettings.store(for: profileViewModel.activeProfile?.id)
+                    .bool(forKey: SettingsKey.useTopNavigation)
+                scheduleTransientFolderCleanup(removing: nil, delay: usesTopNav ? 0.35 : 0.15)
             }
         }
         .onChange(of: activeScreen) { oldScreen, newScreen in
@@ -1210,6 +1362,7 @@ struct ContentView: View {
             if oldScreen != newScreen, !newScreen.isPlayer, partyLaunchTask != nil {
                 partyLaunchID = UUID(); partyLaunchTask?.cancel(); partyLaunchTask = nil
             }
+            noteResumePromptScreenChange(from: oldScreen, to: newScreen)
         }
         .onChange(of: visibleAppNotice?.id) { _, noticeID in
             if noticeID != nil { appNoticeFocusRequestGeneration &+= 1 }
@@ -1255,6 +1408,7 @@ struct ContentView: View {
                 && partyLaunchTask == nil
                 && selectedTab == .home
                 && visibleAppNotice == nil
+                && resumePromptItem == nil
         ))
         .onChange(of: watchPartyOwner.presentation?.id) { old, new in
             if old == nil, let new, activeScreen.isPlayer, playbackPartyID == nil {
@@ -1327,7 +1481,7 @@ struct ContentView: View {
         }
         .onReceive(profileViewModel.$activeProfile.receive(on: RunLoop.main)) { profile in
             syncManager.activeProfileChanged(profile)
-            guard profile != nil else { return }
+            guard mediaServerReloadRule.needsReload(for: profile?.id) else { return }
             SMBServerStore.shared.reload()
             SMBLibraryIndex.shared.reload()
             JellyfinServerStore.shared.reload()
@@ -1343,6 +1497,7 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
+                clearSearchSession()
                 watchPartyOwner.suspendForInactivity()
                 backgroundedAt = Date()
                 backgroundedDuringPlayback = isBuiltInPlaybackOpen
@@ -1684,7 +1839,7 @@ struct ContentView: View {
     /// loop.
     private func leaveDetails() {
         if isLeavingDetailsForHome { return }
-        if detailsBackStack.isEmpty, case .main = detailsReturnDestination {
+        if case .details = activeScreen, detailsBackStack.isEmpty, case .main = detailsReturnDestination {
             isLeavingDetailsForHome = true
             DispatchQueue.main.async {
                 defer { isLeavingDetailsForHome = false }
@@ -1765,6 +1920,7 @@ struct ContentView: View {
             reopenStreamPickerOnDetails = false
             reopenStreamPickerEpisode = nil
             reopenStreamPickerResumePosition = nil
+            reopenStreamPickerForceRefresh = false
         } else {
             pendingDetailsPlaybackRequestID = nil
         }
@@ -1783,10 +1939,28 @@ struct ContentView: View {
         )
     }
 
+    private func scheduleTransientFolderCleanup(removing poppedID: CollectionHomeID?, delay: TimeInterval) {
+        transientFolderCleanupGeneration &+= 1
+        let generation = transientFolderCleanupGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard transientFolderCleanupGeneration == generation else { return }
+            if let poppedID, selectedTab == .collection(poppedID) { return }
+            let pruned = TVTransientFolderNavigation.prunedStack(
+                transientFolderStack,
+                keepingSelectedTab: selectedTab,
+                removing: poppedID
+            )
+            if pruned != transientFolderStack {
+                transientFolderStack = pruned
+            }
+        }
+    }
+
     /// Push a folder as a transient browsing tab under Home and select it.
     /// Nested folders stack; a depth-tagged collectionID keeps each `Tab`
     /// value distinct even if two folders share an id.
     private func pushTransientFolder(folder: TVCollectionFolderItem, collectionTitle: String) {
+        transientFolderCleanupGeneration &+= 1
         // Already pinned to the sidebar? Select that tab rather than duplicate
         // it as a browsing tab. (The selectedTab change clears any open stack.)
         if let profileID = profileViewModel.activeProfile?.id,
@@ -1799,6 +1973,13 @@ struct ContentView: View {
         if let top = transientFolderStack.last, top.folder.id == folder.id {
             selectedTab = .collection(top.id)
             return
+        }
+        let baseStack = TVTransientFolderNavigation.stackBeforePush(
+            transientFolderStack,
+            selectedTab: selectedTab
+        )
+        if baseStack != transientFolderStack {
+            transientFolderStack = baseStack
         }
         let depth = transientFolderStack.count
         let id = CollectionHomeID(
@@ -1815,20 +1996,28 @@ struct ContentView: View {
         selectedTab = .collection(id)
     }
 
-    /// Pop the top browsing tab and select the one beneath (or Home).
-    /// The selection change is non-animated so returning to the restored Home
-    /// (or parent) is instantaneous rather than sliding/cross-fading.
+    /// Pop the top browsing tab in two phases: select the tab beneath (or Home)
+    /// first, then remove the inactive transient tab after the transition finishes.
     private func popTransientFolder() {
-        var transaction = Transaction()
-        transaction.animation = nil
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            if !transientFolderStack.isEmpty {
-                transientFolderStack.removeLast()
+        guard let transition = TVTransientFolderNavigation.popTarget(
+            selectedTab: selectedTab,
+            stack: transientFolderStack
+        ) else { return }
+        let usesTopNav = ProfileSettings.store(for: profileViewModel.activeProfile?.id)
+            .bool(forKey: SettingsKey.useTopNavigation)
+        if usesTopNav {
+            selectedTab = transition.nextTab
+        } else {
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                selectedTab = transition.nextTab
             }
-            let next: TVTab = transientFolderStack.last.map { .collection($0.id) } ?? .home
-            selectedTab = next
         }
+        scheduleTransientFolderCleanup(
+            removing: transition.poppingID,
+            delay: usesTopNav ? 0.35 : 0.15
+        )
     }
 
     private var selectedCollectionFolder: TVCollectionFolderItem? {
@@ -1846,7 +2035,7 @@ struct ContentView: View {
     /// updates once the first screen has loaded. Out of `body`: its long chain of
     /// modifiers is all the type checker gets through in time.
     private func startAIOStreamsAndPlugins() {
-        AIOStreamsHost.shared.startIfWanted()
+        AIOStreamsHost.startWithNuvioIfWanted()
         Task(priority: .utility) {
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             await PluginStore.shared.appBecameActive()
@@ -2066,7 +2255,24 @@ struct ContentView: View {
         // Spoken words: nuvio://voice?say=…
         if host == "voice" {
             let words = components?.queryItems?.first(where: { $0.name == "say" })?.value ?? ""
-            handleVoice(words)
+            handleVoice(words, language: components?.queryItems?.first(where: { $0.name == "lang" })?.value)
+            return
+        }
+
+        // The phone remote's Home button: nothing was said, so nothing is shown.
+        if host == "home" {
+            VoiceInbox.shared.titleTask?.cancel()
+            leaveScreensForVoice()
+            selectedTab = .home
+            return
+        }
+
+        // A title picked on the phone remote: its page opens in place of the video.
+        if host == "title" {
+            guard let id = components?.queryItems?.first(where: { $0.name == "id" })?.value, !id.isEmpty else { return }
+            VoiceInbox.shared.titleTask?.cancel()
+            leaveScreensForVoice()
+            openDetailsRoot(id: id, type: components?.queryItems?.first(where: { $0.name == "type" })?.value ?? "movie")
             return
         }
 
@@ -2110,8 +2316,10 @@ struct ContentView: View {
     // MARK: Voice
 
     /// Does what the words spoken to the remote's microphone ask for (see `VoiceCommand`).
-    private func handleVoice(_ words: String) {
+    /// - Parameter language: of words from a phone; the remote's are English.
+    private func handleVoice(_ words: String, language: String? = nil) {
         let inbox = VoiceInbox.shared
+        let isCzech = VoiceCzech.isCzech(language), heard = isCzech ? VoiceCzech.english(words) : words
         guard VoiceWords(words).count > 0 else { return }
         if let shortcut = VoiceShortcut.matching(words, in: VoiceShortcut.all()) {
             run(shortcut, words: words)
@@ -2120,7 +2328,7 @@ struct ContentView: View {
         var shownTitle: (id: String, type: String)?
         if case let .details(id, type) = activeScreen { shownTitle = (id, type) }
         let command = VoiceCommand(
-            heard: words, onlySearch: VoiceSettings.mode == VoiceSettings.searchOnly,
+            heard: heard, onlySearch: VoiceSettings.mode == VoiceSettings.searchOnly,
             inPlayer: activeScreen.isPlayer, onPage: activeScreen != .main || VoiceInbox.isCovered, onTitle: shownTitle != nil, onCalendar: activeScreen == .main && selectedTab == .calendar
         )
         if command == .nothing, !activeScreen.isPlayer {
@@ -2134,10 +2342,10 @@ struct ContentView: View {
                 guard case let .player(_, meta, subtitle, _, _, _) = activeScreen else { return }
                 dismissPlayer(meta: meta, subtitle: subtitle)
             }
-            guard action != .stop else { leave(); return }
+            guard action != .stop else { stopPlayerForVoice(); return }
             // "Never mind" leaves the video on.
-            let isCancelled = VoiceCommand(heard: words) == .nothing
-            let request = VoiceInbox.PlayerRequest(action, leave: isCancelled ? {} : leave)
+            let isCancelled = VoiceCommand(heard: heard) == .nothing
+            let request = VoiceInbox.PlayerRequest(action, leave: isCancelled ? nil : leave)
             NotificationCenter.default.post(name: VoiceInbox.playerNotification, object: request)
             return
         }
@@ -2149,6 +2357,16 @@ struct ContentView: View {
         // The series "season 2 episode 5" is about: its page, or the one being played.
         if case let .player(_, meta, _, _, _, _) = activeScreen { shownTitle = (meta.id, meta.type) }
         leaveScreensForVoice()
+
+        /// The rest of a Czech request is English only to be understood, so it is no title.
+        func named(_ request: VoiceTitleRequest) -> VoiceTitleRequest {
+            guard isCzech, !request.title.isEmpty else { return request }
+            var request = request
+            request.alternatives = []
+            if VoiceCzech.isPhrase(words) { return VoiceTitleRequest(title: words) }
+            request.forms = VoiceCzech.names(for: request.title)
+            return request
+        }
 
         switch command {
         case .playEpisode(let episode):
@@ -2162,19 +2380,23 @@ struct ContentView: View {
                 if focus == nil { inbox.show("“\(words)”: no such episode") }
                 openDetailsRoot(id: shownTitle.id, type: shownTitle.type, startPlayback: focus != nil, picksSource: true, focusEpisode: focus)
             }
-        case .search(let request):
+        case .search(let said):
+            let request = named(said)
             searchForVoice(request, words: words, then: .results)
             inbox.show("“\(words)” → Search: \(request.title)")
-        case .name(let request):
+        case .name(let said):
+            let request = named(said)
             // "Popular Movies" said alone is the catalog, when Home has one.
             let whole = request.alternatives.first ?? request.title
             if VoiceCatalog.words(whole).count > 1, openCatalogForVoice(whole, words: words, loosely: false) { return }
             searchForVoice(request, words: words, then: .resultsAndOpen)
             inbox.show("“\(words)” → Search: \(request.title)")
-        case .play(let request):
+        case .play(let said):
+            let request = named(said)
             searchForVoice(request, words: words, then: .play)
             inbox.show("“\(words)” → looking for \(request.title)…")
-        case .download(let request):
+        case .download(let said):
+            let request = said.map(named)
             guard let title = request ?? shownTitle.map({ VoiceTitleRequest(title: $0.id) }) else { return }
             guard request == nil, let shownTitle else {
                 searchForVoice(title, words: words, then: .download)
@@ -2187,7 +2409,8 @@ struct ContentView: View {
                 guard !Task.isCancelled, activeScreen == .main else { return }
                 openForDownload(id: shownTitle.id, type: shownTitle.type, words: words)
             }
-        case .title(let request):
+        case .title(let said):
+            let request = named(said)
             // "Popular Series" too, whose "series" is no kind of title.
             for name in [request.title] + request.alternatives where openCatalogForVoice(name, words: words, loosely: false) { return }
             searchForVoice(request, words: words, then: .open)
@@ -2332,11 +2555,18 @@ struct ContentView: View {
         return true
     }
 
+    /// The player pauses before the screen changes, as with Back.
+    private func stopPlayerForVoice() {
+        guard case let .player(_, meta, subtitle, _, _, _) = activeScreen else { return }
+        NotificationCenter.default.post(name: VoiceInbox.playerNotification, object: VoiceInbox.PlayerRequest(.stop, leave: nil))
+        dismissPlayer(meta: meta, subtitle: subtitle)
+    }
+
     /// Closes what covers the tabs. A video ends as with Back, which saves where it was.
     private func leaveScreensForVoice() {
         if isResolvingContinueWatchingStream { dismissOverlay() }
-        if case let .player(_, meta, subtitle, _, _, _) = activeScreen {
-            dismissPlayer(meta: meta, subtitle: subtitle)
+        if activeScreen.isPlayer {
+            stopPlayerForVoice()
         } else if case .liveMultiview = activeScreen {
             exitMultiviewToLiveTV(previewHandoff: nil)
         }
@@ -2348,6 +2578,7 @@ struct ContentView: View {
         reopenStreamPickerOnDetails = false
         reopenStreamPickerEpisode = nil
         reopenStreamPickerResumePosition = nil
+        reopenStreamPickerForceRefresh = false
         pendingDetailsFocusRequest = nil
         detailsBackStack.removeAll()
         activeScreen = .main
@@ -2390,6 +2621,14 @@ struct ContentView: View {
         }
     }
 
+    // Details and transient inactivity keep the query. Clearing the text also
+    // cancels pending searches in each model without touching profile history.
+    private func clearSearchSession() {
+        searchViewModel.lastFocusedResultID = nil
+        if !searchViewModel.searchText.isEmpty { searchViewModel.clear() }
+        if !netflixSearchViewModel.searchText.isEmpty { netflixSearchViewModel.clear() }
+    }
+
     private var usesNetflixSearch: Bool {
         (ProfileSettings.current.string(forKey: SettingsKey.searchStyle) ?? "Netflix") == "Netflix"
     }
@@ -2426,6 +2665,7 @@ struct ContentView: View {
             reopenStreamPickerOnDetails = isFilm
             reopenStreamPickerEpisode = nil
             reopenStreamPickerResumePosition = nil
+            reopenStreamPickerForceRefresh = false
         }
     }
 
@@ -2436,10 +2676,11 @@ struct ContentView: View {
     private func searchForVoice(_ request: VoiceTitleRequest, words: String, then wantedAction: VoiceTitleAction) {
         // "Shrek movies" are several.
         let action = request.isMany ? .results : wantedAction
+        let forms = request.forms
         setVoiceSearchText(request.title, kind: request.searchKind)
         let showsResults = action == .results || action == .resultsAndOpen
         if showsResults { selectedTab = .search }
-        guard action != .results || !request.alternatives.isEmpty else { return }
+        guard action != .results || !request.alternatives.isEmpty || !forms.isEmpty else { return }
         let tab = selectedTab
         VoiceInbox.shared.titleTask = Task { @MainActor in
             var request = request
@@ -2452,6 +2693,14 @@ struct ContentView: View {
                 request = request.whole(whole)
                 setVoiceSearchText(whole, kind: nil)
                 VoiceInbox.shared.show("“\(words)” → Search: \(whole)")
+            } else if !forms.isEmpty {
+                var asked = VoiceTitleRequest(title: request.title)
+                asked.alternatives = [request.title] + forms
+                if let named = await VoiceInbox.firstTitle(of: asked, within: 3), named != request.title {
+                    guard isStillWanted(request.title) else { return }
+                    request.title = named
+                    setVoiceSearchText(named, kind: request.searchKind)
+                }
             }
             guard action != .results else { return }
 
@@ -2762,6 +3011,7 @@ struct ContentView: View {
         profileGateStartedAt = Date()
         let generation = profileGateGeneration
         TVHomeDebugTrace.log("profileGate.begin gen=\(generation) timeout=\(Self.profileGateTimeout)s minDuration=\(Self.profileGateMinimumDuration)s")
+        NuvioTVApp.prewarmDualLayerDolbyVision(for: profileViewModel.activeProfile?.id)
         libraryViewModel.loadLibrary()
         if NSClassFromString("XCTestCase") == nil {
             Task { @MainActor in
@@ -3020,6 +3270,40 @@ struct ContentView: View {
     ///
     /// `startFromBeginning` plays the same episode with no resume point, for the
     /// card menu's "Start from beginning".
+    /// Settings → Continue Watching → Resume prompt on launch: keeps
+    /// `ResumePromptStore` in step with the player being on screen.
+    private func noteResumePromptScreenChange(from oldScreen: TVScreen, to newScreen: TVScreen) {
+        if case .player(_, let meta, let subtitle, _, _, _) = newScreen {
+            // Once something has played, this run of the app is past its launch.
+            didCheckResumePrompt = true
+            let resumable = subtitle != PlaybackMarkers.trailerSubtitle
+                && !playbackIsActionPlaybackSession
+                && playbackPartyID == nil
+                && playbackOrigin != .liveTV
+            if resumable {
+                ResumePromptStore.markPlayerEntered(metaID: meta.id)
+            } else {
+                ResumePromptStore.markPlayerExitedNormally()
+            }
+        } else if oldScreen.isPlayer {
+            ResumePromptStore.markPlayerExitedNormally()
+        }
+        checkResumePromptOnLaunch()
+    }
+
+    /// Once per launch, when Home is first shown for the chosen profile:
+    /// offers to resume the title the app was closed on.
+    private func checkResumePromptOnLaunch() {
+        guard !didCheckResumePrompt, activeScreen == .main, !isPreparingProfile,
+              profileViewModel.activeProfile != nil else { return }
+        didCheckResumePrompt = true
+        let store = ProfileSettings.current
+        // Read even with the option off, so an old mark cannot show up later.
+        guard let metaID = ResumePromptStore.consume(in: store),
+              store.bool(forKey: SettingsKey.resumePromptOnLaunch) else { return }
+        resumePromptItem = ContinueWatchingStore.item(for: metaID)
+    }
+
     private func resumePlayback(
         _ item: ContinueWatchingItem,
         startFromBeginning: Bool = false,
@@ -3046,11 +3330,27 @@ struct ContentView: View {
         let smartStreamSelection = profileStore.bool(forKey: SettingsKey.smartStreamSelection)
         let reuseLastLink = profileStore.bool(forKey: SettingsKey.reuseLastLink)
 
-        // Normal resume must let the viewer choose a source when Smart Playback
-        // and Reuse Last Link are both disabled.
+        let isSeries = item.meta.isSeries || NuvioMeta.isSeriesType(item.meta.type)
+        let reuseBingeGroup = (profileStore.object(forKey: SettingsKey.streamAutoPlayReuseBingeGroup) as? Bool) ?? true
+        let hasRememberedBingeGroup = !startFromBeginning && !smartStreamSelection && isSeries && reuseBingeGroup
+            && (LastStreamQualityStore.loadPreferred(
+                metaId: item.meta.id,
+                meta: item.meta,
+                profileId: profileId
+            ).map { $0.bingeGroup != nil || $0.releaseFingerprint != nil } ?? false)
+        let autoSourceMode = ContinueWatchingPlaybackPolicy.sourceMode(
+            startFromBeginning: startFromBeginning,
+            isSeries: isSeries,
+            smartStreamSelection: smartStreamSelection,
+            reuseBingeGroup: reuseBingeGroup,
+            hasRememberedBingeGroup: hasRememberedBingeGroup
+        )
+
+        // Normal resume lets the viewer choose a source when Smart Playback,
+        // Reuse Last Link, and series binge-group reuse cannot satisfy it.
         // Start from beginning deliberately keeps its existing
         // direct/resolve path so it still starts at zero.
-        if !startFromBeginning, !smartStreamSelection, !reuseLastLink {
+        if autoSourceMode == .manualPicker, !reuseLastLink {
             playContinueWatchingManually(item, resumePositionMode: selectedResumePositionMode)
             return
         }
@@ -3073,7 +3373,7 @@ struct ContentView: View {
         playbackEpisodes = context.episodes
         playbackCurrentEpisode = context.current
 
-        let storedStream = item.isUpNextEntry
+        let storedStream = (item.isUpNextEntry || (!startFromBeginning && !smartStreamSelection && !reuseLastLink))
             ? nil
             : LastPlaybackStreamStore.load(
                 metaId: item.meta.id,
@@ -3109,8 +3409,9 @@ struct ContentView: View {
             }
         }
 
-        // If no cached stream is available and Auto Select Stream is off, open manual picker
-        if !startFromBeginning, !smartStreamSelection {
+        // If no cached stream is available and neither Auto Select Stream nor
+        // series binge-group reuse applies, open the manual picker.
+        if autoSourceMode == .manualPicker {
             playContinueWatchingManually(item, resumePositionMode: selectedResumePositionMode)
             return
         }
@@ -3120,6 +3421,7 @@ struct ContentView: View {
         let startupToken = PlaybackStartupTiming.start(title: item.meta.name)
         continueWatchingStartupBenchmarkToken = startupToken
         isResolvingContinueWatchingStream = true
+        let requirePreferredBingeGroup = autoSourceMode == .reuseBingeGroupOnly
         continueWatchingPlaybackTask = Task {
             let prepared: PreparedNextStream?
             if let episode = context.current {
@@ -3127,14 +3429,16 @@ struct ContentView: View {
                     episode: episode,
                     seriesMeta: item.meta,
                     profileId: profileId,
-                    startupToken: startupToken
+                    startupToken: startupToken,
+                    requirePreferredBingeGroup: requirePreferredBingeGroup
                 )
             } else if let episode = Self.manualPlaybackEpisode(for: item) {
                 prepared = await Self.resolveNextEpisodeStream(
                     episode: episode,
                     seriesMeta: item.meta,
                     profileId: profileId,
-                    startupToken: startupToken
+                    startupToken: startupToken,
+                    requirePreferredBingeGroup: requirePreferredBingeGroup
                 )
             } else {
                 prepared = await Self.resolveStream(
@@ -3142,8 +3446,10 @@ struct ContentView: View {
                     type: item.meta.type,
                     subtitleLine: item.episodeSubtitle ?? "",
                     profileId: profileId,
+                    seriesMeta: item.meta,
                     episodeTarget: savedEpisodeTarget,
-                    startupToken: startupToken
+                    startupToken: startupToken,
+                    requirePreferredBingeGroup: requirePreferredBingeGroup
                 )
             }
 
@@ -3192,6 +3498,7 @@ struct ContentView: View {
                     reopenStreamPickerOnDetails = true
                     reopenStreamPickerEpisode = context.current ?? Self.manualPlaybackEpisode(for: item)
                     reopenStreamPickerResumePosition = selectedResumePosition(for: item, mode: selectedResumePositionMode)
+                    reopenStreamPickerForceRefresh = false
                     openDetailsRoot(id: item.meta.id, type: item.meta.type, collectionContext: provenance)
                 }
             }
@@ -3214,6 +3521,7 @@ struct ContentView: View {
             reopenStreamPickerOnDetails = true
             reopenStreamPickerEpisode = episode
             reopenStreamPickerResumePosition = resumePosition
+            reopenStreamPickerForceRefresh = false
             openDetailsRoot(
                 id: targetId, type: item.meta.type,
                 collectionContext: collectionContext(id: targetId, type: item.meta.type, resuming: true)
@@ -3248,6 +3556,10 @@ struct ContentView: View {
     /// card stay gone until the title is watched again.
     private func removeFromContinueWatching(_ item: ContinueWatchingItem) {
         print("[ContinueWatching][Home] removeFromContinueWatching called: metaId=\(item.meta.id), S\(item.season.map(String.init) ?? "nil")E\(item.episode.map(String.init) ?? "nil")")
+        if item.isLibraryPremiere {
+            ContinueWatchingDismissStore.dismiss(item)
+            return
+        }
         var keysToDelete = Set<String>()
         keysToDelete.insert(item.meta.id)
         let itemProgressKey = WatchProgressLedger.progressKey(
@@ -3578,6 +3890,7 @@ struct ContentView: View {
         reopenStreamPickerOnDetails = false
         reopenStreamPickerResumePosition = nil
         reopenStreamPickerEpisode = nil
+        reopenStreamPickerForceRefresh = false
         detailsBackStack = origin.destination.backStack
         detailsReturnDestination = origin.destination.returnDestination
         detailsCollectionContext = origin.destination.collectionContext
@@ -4283,7 +4596,9 @@ struct ContentView: View {
                     message: continueWatchingLoadingMessage,
                     onDismiss: {
                         dismissOverlay()
-                    }
+                    },
+                    // Settings → Player Interface → Loading Overlay.
+                    spinnerOnly: ProfileSettings.current.object(forKey: SettingsKey.showLoadingOverlay) as? Bool == false
                 )
                 .transition(.leavingScreen)
                 .onDisappear {
@@ -4347,6 +4662,7 @@ struct ContentView: View {
                 creatingParty = false; choosingPartySource = true
                 watchPartyOwner.finishPlayback()
                 reopenStreamPickerOnDetails = true
+                reopenStreamPickerForceRefresh = false
                 if let season = media.season, let episode = media.episode {
                     reopenStreamPickerEpisode = NuvioVideo(
                         id: media.videoID ?? "\(media.metaID):\(season):\(episode)",
@@ -4454,6 +4770,15 @@ struct ContentView: View {
                         id: contentId, type: contentType,
                         collectionContext: collectionContext(id: contentId, type: contentType, folder: selectedCollectionFolder)
                     )
+                }
+            },
+            onNavigateToPerson: { person in
+                withAnimation(.easeInOut(duration: 0.28)) {
+                    detailsBackStack = []
+                    detailsReturnDestination = .main
+                    detailsLibraryWatchedContext = nil
+                    pendingDetailsFocusRequest = nil
+                    activeScreen = .personBrowse(person)
                 }
             },
             onNavigateToLibraryDetails: { contentId, contentType, watchedContext in
@@ -4616,11 +4941,13 @@ struct ContentView: View {
             initiallyPresentStreamPicker: reopenStreamPickerOnDetails,
             initialStreamPickerEpisode: reopenStreamPickerEpisode,
             initialStreamPickerResumePosition: reopenStreamPickerResumePosition,
+            initialStreamPickerForceRefresh: reopenStreamPickerForceRefresh,
             initialFocusEpisode: detailsFocusEpisode.flatMap { $0.metaID == contentId ? $0 : nil },
             onInitialStreamPickerPresented: {
                 reopenStreamPickerOnDetails = false
                 reopenStreamPickerEpisode = nil
                 reopenStreamPickerResumePosition = nil
+                reopenStreamPickerForceRefresh = false
             },
             onWatchPartyMovieReady: { meta in
                 guard creatingParty, !meta.isSeries else { return }
@@ -4814,7 +5141,9 @@ struct ContentView: View {
         episode: NuvioVideo,
         seriesMeta: NuvioMeta,
         profileId: String?,
-        startupToken: UUID? = nil
+        startupToken: UUID? = nil,
+        bingeUse: StreamBingeUse = .freshStart,
+        requirePreferredBingeGroup: Bool = false
     ) async -> PreparedNextStream? {
         let streamId = seriesMeta.canonicalEpisodeStreamId(for: episode)
         return await resolveStream(
@@ -4823,8 +5152,12 @@ struct ContentView: View {
             subtitleLine: "S\(episode.season) · E\(episode.episode) · \(episode.title)",
             profileId: profileId,
             seriesMetaId: seriesMeta.id,
+            seriesMeta: seriesMeta,
             episodeTarget: StreamEpisodeTarget(season: episode.season, episode: episode.episode, allowsMismatch: !seriesMeta.isAnime),
-            startupToken: startupToken
+            forceRefresh: NextEpisodeResolution.forcesFreshDiscovery,
+            startupToken: startupToken,
+            bingeUse: bingeUse,
+            requirePreferredBingeGroup: requirePreferredBingeGroup
         )
     }
 
@@ -4884,9 +5217,12 @@ struct ContentView: View {
         profileId: String?,
         excludingURLs: Set<String> = [],
         seriesMetaId: String? = nil,
+        seriesMeta: NuvioMeta? = nil,
         episodeTarget: StreamEpisodeTarget? = nil,
         forceRefresh: Bool = false,
-        startupToken: UUID? = nil
+        startupToken: UUID? = nil,
+        bingeUse: StreamBingeUse = .freshStart,
+        requirePreferredBingeGroup: Bool = false
     ) async -> PreparedNextStream? {
         let resolvedEpisodeTarget: StreamEpisodeTarget? = episodeTarget ?? {
             guard NuvioMeta.isSeriesType(type) else { return nil }
@@ -4898,8 +5234,89 @@ struct ContentView: View {
                 allowsMismatch: Self.allowsEpisodeMismatch(type: type, contentId: contentId)
             )
         }()
-
         let store = ProfileSettings.store(for: profileId)
+        // Settings → Stream Selection: how long to wait for add-ons, and
+        // which sources may be picked. With the defaults both change nothing.
+        let sourceFilter = StreamAutoPlaySources.Filter(settings: store)
+        // Settings → Stream Selection → Auto-play regex match: only sources
+        // matching the pattern are picked, the first in the list's order.
+        // Nil when the mode is off or the pattern cannot be used. A reload
+        // after a failed link keeps every source and tries matching ones first.
+        let regexMatcher = StreamAutoPlayRegex.Matcher(settings: store)
+        let isReload = !excludingURLs.isEmpty
+        // Prefer the exact series meta id when resolving an episode stream.
+        let resolvedSeriesId = seriesMetaId ?? StreamQualityTags.seriesId(fromContentId: contentId)
+        let metaIdForTags = resolvedSeriesId.isEmpty ? contentId : resolvedSeriesId
+        let preferredTags = LastStreamQualityStore.loadPreferred(
+            metaId: metaIdForTags,
+            fallbackContentId: contentId,
+            meta: seriesMeta,
+            profileId: profileId
+        )
+        let preferBingeGroup = (store.object(forKey: SettingsKey.streamAutoPlayPreferBingeGroup) as? Bool) ?? true
+        let reuseBingeGroup = (store.object(forKey: SettingsKey.streamAutoPlayReuseBingeGroup) as? Bool) ?? true
+        // Settings → Up Next: Prefer Binge Group covers the next episode in
+        // the player, Reuse Binge Group a title started afresh. With both on,
+        // as by default, this is the single option they used to be.
+        let wantsBingeGroup: Bool
+        switch bingeUse {
+        case .nextEpisode: wantsBingeGroup = preferBingeGroup
+        case .freshStart: wantsBingeGroup = reuseBingeGroup
+        case .reload: wantsBingeGroup = preferBingeGroup || reuseBingeGroup
+        }
+        let matchesPreferredBingeGroup: (NuvioStream, StreamQualityTags) -> Bool = { candidate, preferred in
+            let tags = StreamQualityTags.parse(stream: candidate)
+            if let pbg = preferred.bingeGroup, let sbg = tags.bingeGroup,
+               pbg.compare(sbg, options: .caseInsensitive) == .orderedSame {
+                return true
+            }
+            if let pfp = preferred.releaseFingerprint, let sfp = tags.releaseFingerprint,
+               pfp.compare(sfp, options: .caseInsensitive) == .orderedSame {
+                return true
+            }
+            return false
+        }
+        // Restrict selection to the remembered binge group or release when
+        // Continue Watching reuses a series's previous source with Auto Select
+        // Stream off, or when Settings → Up Next → Fallback when binge group
+        // fails is switched off for an auto-advanced next episode.
+        if requirePreferredBingeGroup {
+            guard wantsBingeGroup,
+                  let preferredTags,
+                  preferredTags.bingeGroup != nil || preferredTags.releaseFingerprint != nil else {
+                return nil
+            }
+        }
+        let bingeOnlyTags: StreamQualityTags? = {
+            guard wantsBingeGroup,
+                  let preferredTags,
+                  preferredTags.bingeGroup != nil || preferredTags.releaseFingerprint != nil else { return nil }
+            if requirePreferredBingeGroup {
+                return preferredTags
+            }
+            guard bingeUse == .nextEpisode,
+                  NextEpisodeResolution.isAutoAdvance,
+                  preferBingeGroup,
+                  !NextEpisodeResolution.fallsBack(in: store) else { return nil }
+            return preferredTags
+        }()
+        // While add-ons still answer, only a source these two rules would
+        // pick counts as found, so the wait is not cut short by another one.
+        var isPickable: ((NuvioStream) -> Bool)?
+        if (regexMatcher != nil && !isReload) || bingeOnlyTags != nil {
+            // Asked again for every new result, so each stream is judged once.
+            var verdicts: [String: Bool] = [:]
+            isPickable = { stream in
+                let key = "\(stream.id)|\(stream.addonName ?? "")|\(stream.name ?? "")"
+                if let known = verdicts[key] { return known }
+                var verdict = true
+                if let regexMatcher, !isReload, !regexMatcher.matches(stream) { verdict = false }
+                if verdict, let bingeOnlyTags, !matchesPreferredBingeGroup(stream, bingeOnlyTags) { verdict = false }
+                verdicts[key] = verdict
+                return verdict
+            }
+        }
+
         let matchSubtitles = store.object(forKey: SettingsKey.smartSubtitleMatching) as? Bool ?? true
         let languages = SubtitleLanguagePreferences.orderedFromDefaults(defaults: store)
         let cachedOnlyPreference = (store.object(forKey: SettingsKey.cachedOnlyStreams) as? Bool) ?? false
@@ -4907,22 +5324,16 @@ struct ContentView: View {
             cachedOnlyPreference,
             contentType: type
         )
-        // Prefer the exact series meta id when resolving an episode stream.
-        let resolvedSeriesId = seriesMetaId ?? StreamQualityTags.seriesId(fromContentId: contentId)
-        let metaIdForTags = resolvedSeriesId.isEmpty ? contentId : resolvedSeriesId
 
         let debrid = DebridResolver(store: store)
         let useTopResult = (store.object(forKey: SettingsKey.smartStreamUseTopResult) as? Bool) ?? false
         let preserveAddonOrder = (store.object(forKey: SettingsKey.preserveAddonStreamOrder) as? Bool) ?? false
         let preferAV1Sources = (store.object(forKey: SettingsKey.preferAV1Sources) as? Bool) ?? false
-        let preferBingeGroup = (store.object(forKey: SettingsKey.streamAutoPlayPreferBingeGroup) as? Bool) ?? true
-        let reuseBingeGroup = (store.object(forKey: SettingsKey.streamAutoPlayReuseBingeGroup) as? Bool) ?? true
         let includeDebridOrTorrent = debrid.isEnabled || TorrentSettings.isEnabled()
-        let preferredTags = (preferBingeGroup || reuseBingeGroup)
-            ? LastStreamQualityStore.load(metaId: metaIdForTags, profileId: profileId)
-                ?? LastStreamQualityStore.load(metaId: contentId, profileId: profileId)
-            : nil
-        let preferredBingeGroup = preferredTags?.bingeGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Main's early return: stop waiting once a source of the remembered
+        // binge group has arrived, where this start prefers that group.
+        let preferredBingeGroup = (wantsBingeGroup ? preferredTags : nil)?
+            .bingeGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
         let earlyMatch: (([NuvioStream]) -> Bool)? = preferredBingeGroup
             .flatMap { $0.isEmpty ? nil : $0 }
             .map { targetGroup in
@@ -4940,32 +5351,58 @@ struct ContentView: View {
                 }
             }
 
-        let streams = await StreamsRepository.shared.collectStreams(
+        let collected = await StreamsRepository.shared.collectStreams(
             type: type,
             videoId: contentId,
             season: resolvedEpisodeTarget?.season,
             episode: resolvedEpisodeTarget?.episode,
             forceRefresh: forceRefresh || !excludingURLs.isEmpty,
+            waitRule: StreamSelectionTimeout.rule(in: store),
+            sourceFilter: sourceFilter,
+            isPickable: isPickable,
             earlyMatch: earlyMatch
         )
+        var streams: [NuvioStream]
+        if sourceFilter.isActive {
+            let groups = await StreamsRepository.shared.state.groups
+            streams = sourceFilter.candidates(from: collected, groups: groups)
+            // A reload after a failed link is recovery, not auto-play. When
+            // the allowed sources have nothing left, any source may be used,
+            // as before the filter existed.
+            if streams.isEmpty, !excludingURLs.isEmpty {
+                streams = collected
+            }
+        } else {
+            streams = collected
+        }
+        if let regexMatcher, !isReload {
+            streams = regexMatcher.candidates(from: streams)
+        }
         guard !streams.isEmpty else { return nil }
         let subtitleLanguages = matchSubtitles && !useTopResult && !preserveAddonOrder ? languages : []
-        let ranked = StreamPickerListBuilder.automaticStreams(
+        var ranked = StreamPickerListBuilder.automaticStreams(
             streams: streams,
             sortOption: StreamSortOption.configured(in: store),
             includeDebrid: includeDebridOrTorrent,
             cachedOnly: cachedOnly,
             preserveAddonStreams: preserveAddonOrder,
             episodeTarget: resolvedEpisodeTarget,
-            preferredTags: preferredTags,
+            preferredTags: wantsBingeGroup ? preferredTags : nil,
             subtitleLanguages: subtitleLanguages,
             preferAV1Sources: preferAV1Sources
         )
+        if let regexMatcher, isReload {
+            ranked = ranked.filter(regexMatcher.matches) + ranked.filter { !regexMatcher.matches($0) }
+        }
+        if let bingeOnlyTags {
+            ranked = ranked.filter { matchesPreferredBingeGroup($0, bingeOnlyTags) }
+        }
         guard !ranked.isEmpty else { return nil }
         // Failing over from a Usenet stream: Usenet again before anything else.
         let candidates = UsenetEngineManager.includesUsenet(excludingURLs)
             ? UsenetEngineManager.usenetFirst(ranked) : ranked
 
+        var debridUnavailableForSweep = false
         for candidate in candidates {
             // Direct URL already known-bad this session.
             if let urlString = candidate.directURL?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -4981,7 +5418,7 @@ struct ContentView: View {
                 var resolvedFilename = candidate.filename
                 var resolvedVideoSize = candidate.videoSize
                 var providerName = debrid.selectedKind.rawValue
-                if debrid.isEnabled {
+                if debrid.isEnabled && !debridUnavailableForSweep {
                     let result = await debrid.resolvedURL(
                         for: candidate,
                         season: resolvedEpisodeTarget?.season,
@@ -4994,6 +5431,12 @@ struct ContentView: View {
                     } else if case .rateLimited? = result {
                         print("[NuvioTVApp] Debrid provider \(providerName) rate-limited (HTTP 429); halting candidate sweep.")
                         break
+                    } else if case .unauthorized? = result {
+                        print("[NuvioTVApp] Debrid provider \(providerName) rejected credentials; skipping remaining debrid calls.")
+                        debridUnavailableForSweep = true
+                        if !TorrentSettings.isEnabled() {
+                            break
+                        }
                     }
                 }
                 if resolvedURL == nil,
@@ -5214,6 +5657,11 @@ struct ContentView: View {
                 } else if case .rateLimited? = result {
                     print("[NuvioTVApp] Debrid provider \(providerName) rate-limited (HTTP 429) for stream.")
                     return nil
+                } else if case .unauthorized? = result {
+                    print("[NuvioTVApp] Debrid provider \(providerName) rejected credentials for stream.")
+                    if !TorrentSettings.isEnabled() {
+                        return nil
+                    }
                 }
             }
             if resolvedURL == nil, TorrentSettings.isEnabled(), let infoHash = stream.effectiveInfoHash, !infoHash.isEmpty {
@@ -5419,7 +5867,8 @@ struct ContentView: View {
                     episode: episode,
                     seriesMeta: meta,
                     profileId: profileViewModel.activeProfile?.id,
-                    startupToken: startupToken
+                    startupToken: startupToken,
+                    bingeUse: .nextEpisode
                 )
             },
             reloadCurrentStream: (isStandalonePlaybackSession || party != nil) ? nil : { currentEpisode, excludedURLs in
@@ -5454,7 +5903,8 @@ struct ContentView: View {
                             allowsMismatch: !meta.isAnime
                         ),
                         forceRefresh: true,
-                        startupToken: nil
+                        startupToken: nil,
+                        bingeUse: .reload
                     )
                 }
                 return await Self.resolveStream(
@@ -5465,7 +5915,8 @@ struct ContentView: View {
                     excludingURLs: excluded,
                     seriesMetaId: meta.isSeries ? meta.id : nil,
                     forceRefresh: true,
-                    startupToken: nil
+                    startupToken: nil,
+                    bingeUse: .reload
                 )
             },
             fetchPlaybackSources: isStandalonePlaybackSession ? nil : { contentId, type, episodeTarget in
@@ -5497,6 +5948,7 @@ struct ContentView: View {
                     reopenStreamPickerOnDetails = true
                     reopenStreamPickerEpisode = targetEpisode ?? playbackCurrentEpisode
                     reopenStreamPickerResumePosition = nil
+                    reopenStreamPickerForceRefresh = true
                     openDetailsRoot(
                         id: meta.id,
                         type: meta.type,
@@ -5518,6 +5970,7 @@ struct ContentView: View {
             } : nil)),
             onPlaybackStarted: {
                 playbackDidStart = true
+                clearSearchSession()
                 if !isStandalonePlaybackSession, let provenance,
                    ProfileSettings.activeProfileID == provenance.profileID {
                     CollectionPlaybackOriginStore.recordStarted(
@@ -5649,6 +6102,7 @@ struct ContentView: View {
                 reopenStreamPickerOnDetails = isActionPlaybackSession || (!playbackDidStart && !isTrailer)
                 reopenStreamPickerEpisode = reopenStreamPickerOnDetails ? playbackCurrentEpisode : nil
                 reopenStreamPickerResumePosition = nil
+                reopenStreamPickerForceRefresh = !playbackDidStart && !isTrailer
                 activeScreen = .details(id: meta.id, type: meta.type)
             case .cloudLibrary:
                 detailsLibraryWatchedContext = nil
@@ -6896,6 +7350,7 @@ private struct TVMainTabView: View {
     let onSignIn: () -> Void
     let onSignOut: () -> Void
     let onNavigateToDetails: (String, String) -> Void
+    var onNavigateToPerson: ((TmdbPersonMetadata) -> Void)? = nil
     var onNavigateToLibraryDetails: ((String, String, LibraryWatchedContext) -> Void)? = nil
     let onPlayTitle: (String, String) -> Void
     let onRequestAccountRefresh: (Bool) -> Void
@@ -7041,6 +7496,7 @@ private struct TVMainTabView: View {
                 detailsDidDisappearGeneration: detailsDidDisappearGeneration,
                 isActive: selectedTab == .search,
                 onContentClick: onNavigateToDetails,
+                onPersonClick: onNavigateToPerson,
                 onLongPress: onLongPressCard
             )
         } else if searchStyle == "Grid" && !useTopNavigation {
@@ -7056,6 +7512,7 @@ private struct TVMainTabView: View {
                 detailsDidDisappearGeneration: detailsDidDisappearGeneration,
                 isActive: selectedTab == .search,
                 onContentClick: onNavigateToDetails,
+                onPersonClick: onNavigateToPerson,
                 onLongPress: onLongPressCard
             )
         } else if searchStyle == "Native" || searchStyle == "Grid" {
@@ -7068,6 +7525,7 @@ private struct TVMainTabView: View {
                 detailsDidDisappearGeneration: detailsDidDisappearGeneration,
                 isActive: selectedTab == .search,
                 onContentClick: onNavigateToDetails,
+                onPersonClick: onNavigateToPerson,
                 onLongPress: onLongPressCard
             )
         } else {
@@ -7079,6 +7537,7 @@ private struct TVMainTabView: View {
                 detailsDidDisappearGeneration: detailsDidDisappearGeneration,
                 isActive: selectedTab == .search,
                 onContentClick: onNavigateToDetails,
+                onPersonClick: onNavigateToPerson,
                 onLongPress: onLongPressCard
             )
         }
@@ -7326,7 +7785,11 @@ private struct TVMainTabView: View {
             onSwitchProfile: {
                 syncManager.flushPendingPushes()
                 onSwitchProfile()
-            }
+            },
+            // The lobby is drawn only while its tab is shown.
+            onOpenWatchParty: WatchPartyConfiguration.isEnabled && showWatchPartyTab
+                ? { selectedTab = .party }
+                : nil
         )
         .onReceive(VoiceInbox.shared.$settings.receive(on: RunLoop.main)) { _ in
             guard let request = VoiceInbox.shared.settings else { return }
@@ -7822,6 +8285,12 @@ private struct TVMainTabView: View {
             )
         )
         .background(NativeTopBarClock(enabled: useTopNavigation))
+        .background(
+            NativeTopBarSelectedContentGuard(
+                enabled: useTopNavigation,
+                selectionSignature: "\(selectedTab.rawValue)|\(transientFolderStack.count)"
+            )
+        )
         .background(Color.nuvioBackground(amoled: amoled, body: bodyColor).ignoresSafeArea())
         .sheet(isPresented: $showingReauthSheet) {
             ReauthSheet(auth: authManager) {
@@ -8406,6 +8875,107 @@ enum TVHomePrefetchPlanner {
     }
 }
 
+/// Isolates TV App row-window invalidations from `TVHomeView.body` so vertical
+/// scrolling between already-materialized rows evaluates zero SwiftUI bodies.
+@MainActor @Observable
+final class TVAppRowsWindowModel {
+    var focusedRowIndex: Int = 0
+    var settledRowIndex: Int = 0
+    var rowBuildReach: Int = 0
+    var isStagingRowsAfterJump: Bool = false
+    var systemScrollRowIndex: Int? = nil
+    @ObservationIgnored var rowsBuiltDuringRun: Set<String> = []
+    @ObservationIgnored var settleTask: Task<Void, Never>?
+
+    func isRowMaterialized(at index: Int, id: String) -> Bool {
+        TVAppHome.isRowMaterialized(
+            index: index,
+            focusedRowIndex: focusedRowIndex,
+            settledRowIndex: settledRowIndex,
+            rowBuildReach: rowBuildReach,
+            isStagingRowsAfterJump: isStagingRowsAfterJump,
+            wasBuiltDuringRun: rowsBuiltDuringRun.contains(id),
+            systemScrollRowIndex: systemScrollRowIndex
+        )
+    }
+
+    func noteRowFocus(to index: Int, sections: [TVHomeSection]) {
+        let allBuilt = sections.indices.allSatisfy { isRowMaterialized(at: $0, id: sections[$0].id) }
+        guard !allBuilt else {
+            settleTask?.cancel()
+            settleTask = nil
+            return
+        }
+        if focusedRowIndex != index {
+            focusedRowIndex = index
+        }
+        settleTask?.cancel()
+        settleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 380_000_000)
+            guard let self, !Task.isCancelled, self.focusedRowIndex == index else { return }
+            self.rowsBuiltDuringRun.removeAll()
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                if self.settledRowIndex != index {
+                    self.settledRowIndex = index
+                }
+            }
+        }
+    }
+
+    func reset() {
+        settleTask?.cancel()
+        settleTask = nil
+        focusedRowIndex = 0
+        settledRowIndex = 0
+        rowBuildReach = 0
+        isStagingRowsAfterJump = false
+        systemScrollRowIndex = nil
+        rowsBuiltDuringRun.removeAll()
+    }
+}
+
+private struct TVAppHomeRowsContainer<RowContent: View>: View {
+    let sections: [TVHomeSection]
+    let showsHero: Bool
+    let gridHeroHoldsPage: Bool
+    let windowModel: TVAppRowsWindowModel
+    let rowHeights: [String: CGFloat]
+    let rowHeight: (TVHomeSection) -> CGFloat
+    let onRowGeometry: (String, CGFloat, CGRect) -> Void
+    @ViewBuilder let rowContent: (Int, TVHomeSection, Bool) -> RowContent
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: TVHomeGridLayout.sectionSpacing) {
+            ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
+                let titleOnArt = showsHero && gridHeroHoldsPage && index == 0
+                let estimatedHeight = rowHeight(section)
+                if windowModel.isRowMaterialized(at: index, id: section.id) {
+                    let _ = windowModel.rowsBuiltDuringRun.insert(section.id)
+                    rowContent(index, section, titleOnArt)
+                        .frame(height: estimatedHeight, alignment: .topLeading)
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            proxy.frame(in: .named(TVHomeVerticalScroll.space))
+                        } action: { frame in
+                            onRowGeometry(section.id, estimatedHeight, frame)
+                        }
+                } else {
+                    Color.clear
+                        .frame(
+                            height: rowHeights[section.id] ?? estimatedHeight,
+                            alignment: .topLeading
+                        )
+                        .id(section.id)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+@MainActor
 private final class TVHomeFocusWork {
     /// Home's `isProfileFocusPending` as it is now. A row is an equatable view that keeps the
     /// closures it was built with, and they read Home's inputs as they were then: the rows
@@ -8417,6 +8987,8 @@ private final class TVHomeFocusWork {
     /// The card that took Home's first focus behind the launch cover, until another card or
     /// the hero has focus (`TVHomeStartupFocus.movesToLateHero`).
     var startupFirstFocusCard: String?
+    /// The hero was asked to take focus from that card, and no card has taken focus since.
+    var lateHeroTakesFocus = false
     struct VisibleSectionsSignature: Equatable {
         let cwVisible: Bool
         let cwPlaceholder: Bool
@@ -8493,7 +9065,18 @@ private final class TVHomeFocusWork {
     /// rows around where focus was stay built (not all taken down in the jump's frame either).
     var rowStageTask: Task<Void, Never>?
     var isStagingRowsAfterJump = false
+    /// Grid View and Desktop: the rows their lazy stack holds.
+    let lazyRows = TVHomeLazyRows()
     var focusedRowIndex: Int = 0
+    /// TV App focus/fast-scroll tracking kept out of `TVHomeView`'s `@State` so vertical moves
+    /// never invalidate all of `TVHomeView`.
+    var tvAppFocusedSectionID: String? = nil
+    var tvAppIsFastScrolling: Bool = false
+    var tvAppPendingBeyondFirstRow: Bool? = nil
+    var tvAppRowIndexByID: [String: Int] = [:]
+    var tvAppSectionIDs: [String] = []
+    let tvAppRowsWindow = TVAppRowsWindowModel()
+    let tvAppRowVisibility = TVAppRowVisibilityRegistry()
     /// Each row's height as last laid out, for the empty space that stands in for it while it
     /// is not built. A guessed height there moved every row below it when a row was taken down
     /// or built again, and with rows of other shapes (wide cards, a label under each card) Home
@@ -8501,6 +9084,12 @@ private final class TVHomeFocusWork {
     var rowHeights: [String: CGFloat] = [:]
     /// Where each row built so far starts in Home's scroll content, for `moveHome`.
     var rowTops: [String: CGFloat] = [:]
+    /// Where the hero slideshow's text is in Home's scroll content, for `TVGridHeroScrollTarget`.
+    var gridHeroText: CGRect?
+    /// Where the grid's rows start there, under a banner when there is one.
+    var gridRowsTop: CGFloat?
+    /// Desktop: each row's height as laid out, for `TVGridHeroScrollTarget`.
+    var desktopRowHeights: [String: CGFloat] = [:]
     /// Each Home instance's own vertical scroll view box (keeps Main Home and Collection tabs separate,
     /// and holds `contentOffset.y` during `moveHome` animations).
     let verticalScrollBox = TVScrollViewBox()
@@ -8623,6 +9212,9 @@ private final class TVHomeFocusWork {
         acknowledgedNativeOverlayFocusCardID = nil
         lastFocusTransitionTime = 0
         focusedRowIndex = 0
+        tvAppFocusedSectionID = nil
+        tvAppIsFastScrolling = false
+        tvAppRowsWindow.reset()
         cachedFocusRows = nil
         rowsBuiltDuringRun = []
         rowFocusedCardID = nil
@@ -8684,15 +9276,13 @@ struct TVReauthBannerView: View {
                 .lineLimit(2)
             }
 
-            Spacer(minLength: 16)
-
             Button(action: onSignIn) {
                 HStack(spacing: 8) {
                     Image(systemName: "qrcode")
                     Text(L10n.string("tvos_account_sign_in", fallback: "Sign In"))
                 }
                 .font(.system(size: 20, weight: .semibold))
-                .foregroundColor(isButtonFocused ? .black : .white)
+                .foregroundColor(.black)
                 .padding(.horizontal, 22)
                 .frame(height: 48)
                 .loginGlassCapsule(highlighted: isButtonFocused, prominent: true)
@@ -8734,6 +9324,11 @@ struct TVReauthBannerView: View {
         )
         .padding(.top, 8)
         .padding(.bottom, 6)
+        // No spacer before the buttons: the rows can make the page wider than the screen, and its
+        // far end is then out of view.
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Up reaches the buttons from any card of the first row.
+        .focusSection()
     }
 }
 
@@ -8821,7 +9416,8 @@ struct TVScrollViewFocusConfigurator: UIViewRepresentable {
             ) { [weak self] note in
                 let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
                 let next = context?.nextFocusedItem
-                MainActor.assumeIsolated { self?.focusDidUpdate(next: next) }
+                let heading = context?.focusHeading ?? []
+                MainActor.assumeIsolated { self?.focusDidUpdate(next: next, heading: heading) }
             }
         }
 
@@ -8834,7 +9430,7 @@ struct TVScrollViewFocusConfigurator: UIViewRepresentable {
             return false
         }
 
-        private func focusDidUpdate(next: UIFocusItem?) {
+        private func focusDidUpdate(next: UIFocusItem?, heading: UIFocusHeading) {
             guard let scrollView = configuredScrollView else { return }
             let nextIsIndex = (next as? UIView).map {
                 $0.isDescendant(of: scrollView) && !self.isGridHeroDescendant($0)
@@ -9011,6 +9607,12 @@ struct TVRemoteLeftPressMonitor<Snapshot>: UIViewRepresentable {
         view.isUserInteractionEnabled = false
         view.backgroundColor = .clear
         let coordinator = context.coordinator
+        let expectedPressType: UIPress.PressType = context.environment.layoutDirection == .rightToLeft ? .rightArrow : .leftArrow
+        coordinator.update(
+            snapshotProvider: snapshotProvider,
+            onRecognized: onRecognized,
+            expectedPressType: expectedPressType
+        )
         view.onWindowChange = { [weak coordinator] window in
             coordinator?.attach(to: window)
         }
@@ -9019,9 +9621,11 @@ struct TVRemoteLeftPressMonitor<Snapshot>: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TVRemoteLeftPressMarkerView, context: Context) {
+        let expectedPressType: UIPress.PressType = context.environment.layoutDirection == .rightToLeft ? .rightArrow : .leftArrow
         context.coordinator.update(
             snapshotProvider: snapshotProvider,
-            onRecognized: onRecognized
+            onRecognized: onRecognized,
+            expectedPressType: expectedPressType
         )
         let coordinator = context.coordinator
         uiView.onWindowChange = { [weak coordinator] window in
@@ -9038,6 +9642,7 @@ struct TVRemoteLeftPressMonitor<Snapshot>: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         private var snapshotProvider: () -> Snapshot?
         private var onRecognized: (Snapshot) -> Void
+        private var expectedPressType: UIPress.PressType = .leftArrow
         private weak var attachedWindow: UIWindow?
         private var leftPressRecognizer: UITapGestureRecognizer?
         private var target: TVRemoteLeftPressTarget?
@@ -9053,10 +9658,17 @@ struct TVRemoteLeftPressMonitor<Snapshot>: UIViewRepresentable {
 
         func update(
             snapshotProvider: @escaping () -> Snapshot?,
-            onRecognized: @escaping (Snapshot) -> Void
+            onRecognized: @escaping (Snapshot) -> Void,
+            expectedPressType: UIPress.PressType
         ) {
             self.snapshotProvider = snapshotProvider
             self.onRecognized = onRecognized
+            if self.expectedPressType != expectedPressType {
+                self.expectedPressType = expectedPressType
+                let window = attachedWindow
+                detach()
+                attach(to: window)
+            }
         }
 
         func attach(to window: UIWindow?) {
@@ -9072,7 +9684,7 @@ struct TVRemoteLeftPressMonitor<Snapshot>: UIViewRepresentable {
                 target: target,
                 action: #selector(TVRemoteLeftPressTarget.recognized(_:))
             )
-            recognizer.allowedPressTypes = [NSNumber(value: UIPress.PressType.leftArrow.rawValue)]
+            recognizer.allowedPressTypes = [NSNumber(value: expectedPressType.rawValue)]
             recognizer.allowedTouchTypes = []
             recognizer.delaysTouchesBegan = true
             recognizer.delaysTouchesEnded = true
@@ -9098,7 +9710,7 @@ struct TVRemoteLeftPressMonitor<Snapshot>: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
             guard gestureRecognizer === leftPressRecognizer,
-                  press.type == .leftArrow,
+                  press.type == expectedPressType,
                   let snapshot = snapshotProvider() else {
                 acceptedSnapshot = nil
                 return false
@@ -9210,6 +9822,7 @@ private struct TVHomeSettingsSnapshot: Equatable {
     let revealNextEpisodeSpoilers: Bool
     let continueWatchingSort: String
     let upNextFromFurthestEpisode: Bool
+    let showLibraryPremieres: Bool
     let showUnairedNextUp: Bool
     let smoothFocus: Bool
     let homeLayout: String
@@ -9259,6 +9872,7 @@ private struct TVHomeSettingsSnapshot: Equatable {
             revealNextEpisodeSpoilers: bool(SettingsKey.revealNextEpisodeSpoilers, false),
             continueWatchingSort: string(SettingsKey.continueWatchingSort, "Default"),
             upNextFromFurthestEpisode: bool(SettingsKey.upNextFromFurthestEpisode, true),
+            showLibraryPremieres: bool(SettingsKey.showLibraryPremieres, true),
             showUnairedNextUp: bool(SettingsKey.showUnairedNextUp, true),
             smoothFocus: bool(SettingsKey.smoothFocus, true),
             homeLayout: string(SettingsKey.homeLayout, "Modern"),
@@ -9321,6 +9935,7 @@ private struct TVHomeSettingsObserver: View {
     @AppStorage(SettingsKey.revealNextEpisodeSpoilers) private var revealNextEpisodeSpoilers = false
     @AppStorage(SettingsKey.continueWatchingSort) private var continueWatchingSort = "Default"
     @AppStorage(SettingsKey.upNextFromFurthestEpisode) private var upNextFromFurthestEpisode = true
+    @AppStorage(SettingsKey.showLibraryPremieres) private var showLibraryPremieres = true
     @AppStorage(SettingsKey.showUnairedNextUp) private var showUnairedNextUp = true
     @AppStorage(SettingsKey.smoothFocus) private var smoothFocus = true
     @AppStorage(SettingsKey.homeLayout) private var homeLayout = "Modern"
@@ -9365,6 +9980,7 @@ private struct TVHomeSettingsObserver: View {
             revealNextEpisodeSpoilers: revealNextEpisodeSpoilers,
             continueWatchingSort: continueWatchingSort,
             upNextFromFurthestEpisode: upNextFromFurthestEpisode,
+            showLibraryPremieres: showLibraryPremieres,
             showUnairedNextUp: showUnairedNextUp,
             smoothFocus: smoothFocus,
             homeLayout: homeLayout,
@@ -9498,7 +10114,7 @@ struct TVHomeView: View {
     private var useTopNavigation: Bool { homeSettings.useTopNavigation }
     private var gridRows: Int { homeSettings.gridRows }
     private var gridItemsPerRow: Int { homeSettings.gridItemsPerRow }
-    /// Grid View or TV App: the hero slideshow above grid-style catalogs.
+    /// Grid View, Desktop or TV App: the hero slideshow above grid-style catalogs.
     private var isGridLayout: Bool { TVHomeLayout.isGrid(homeLayout) }
     private var heroCatalogsData: Data { homeSettings.heroCatalogsData }
     private var posterLabels: Bool { homeSettings.posterLabels }
@@ -9553,6 +10169,7 @@ struct TVHomeView: View {
     /// Add-on/catalog settings the last completed load actually read.
     @State private var lastLoadedInputSignature: String?
     @State private var handledManualRefreshGeneration: UInt = 0
+    @State private var libraryPremieres: [ContinueWatchingItem] = []
     @State private var rawContinueWatchingItems: [ContinueWatchingItem] = []
     /// False until the selected remote progress source has answered once. Until
     /// then, with nothing to show, the row holds its place with loading cards.
@@ -9630,6 +10247,9 @@ struct TVHomeView: View {
     @State private var browsingSection: TVHomeSection?
     @State private var browsePresentationGeneration = 0
     @State private var gridHeroIndex = 0
+    /// Grid View hero titles taken from Home's collections when no catalog row
+    /// can supply them, as the desktop app does.
+    @State private var collectionHeroItems: [NuvioMeta] = []
     /// The launch cover has waited `TVHomeStartupFocus.heroWaitLimit` for the hero's titles.
     @State private var heroStartupWaitExpired = false
     @State private var didRequestInitialGridHeroFocus = false
@@ -9638,6 +10258,8 @@ struct TVHomeView: View {
     /// there would let `defaultFocus` reclaim focus the moment Menu tries to
     /// hand it to the sidebar.
     @State private var isGridHeroFocused = false
+    /// TV App: flips only when crossing between row 0 and row 1+, avoiding per-row invalidation.
+    @State private var tvAppIsBeyondFirstRow = false
     /// TV App: the hero had focus last, so its art fills the screen behind the first row,
     /// whose title is white over it. False once a row's card takes focus; the sidebar opening
     /// from the hero leaves it true.
@@ -9709,12 +10331,68 @@ struct TVHomeView: View {
     /// redraws that row, not all of Home: a change of `focusedCardID` redrew Home on every move,
     /// though its body doesn't read it. Grid View keeps Home's.
     private var usesRowFocus: Bool {
-        !isGridLayout
+        !isGridLayout || TVAppHome.isActive(homeLayout)
     }
 
     /// The card holding focus: what the rows reported, or (Grid View) Home's focus state.
     private var currentFocusedCardID: String? {
         usesRowFocus ? focusWork.rowFocusedCardID : focusedCardID
+    }
+
+    private var activeFocusedRowIndex: Int {
+        TVAppHome.usesSystemVerticalScroll(homeLayout) ? focusWork.focusedRowIndex : focusedRowIndex
+    }
+
+    private var activeFocusedSectionId: String? {
+        TVAppHome.usesSystemVerticalScroll(homeLayout) ? focusWork.tvAppFocusedSectionID : focusedSectionId
+    }
+
+    private var activeIsFastScrolling: Bool {
+        TVAppHome.usesSystemVerticalScroll(homeLayout) ? focusWork.tvAppIsFastScrolling : isFastScrolling
+    }
+
+    private func syncTVAppRowVisibility(focusedRow: Int, previousRow: Int?) {
+        guard TVAppHome.usesSystemVerticalScroll(homeLayout) else { return }
+        let scrollView = focusWork.gridVerticalScrollBox.scrollView
+        _ = focusWork.tvAppRowVisibility.updateVisibility(
+            focusedRowIndex: focusedRow,
+            previousRowIndex: previousRow,
+            sectionIDs: focusWork.tvAppSectionIDs,
+            rowTops: focusWork.rowTops,
+            rowHeights: focusWork.rowHeights,
+            viewportOffsetY: scrollView?.contentOffset.y,
+            viewportHeight: scrollView?.bounds.height ?? UIScreen.main.bounds.height
+        )
+    }
+
+    private func flushPendingTVAppBeyondFirstRow() {
+        guard let pending = focusWork.tvAppPendingBeyondFirstRow else { return }
+        focusWork.tvAppPendingBeyondFirstRow = nil
+        if tvAppIsBeyondFirstRow != pending {
+            tvAppIsBeyondFirstRow = pending
+        }
+    }
+
+    private func setActiveFocusLocation(row: Int, sectionID: String?, sections: [TVHomeSection]) {
+        if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+            let previousRow = focusWork.focusedRowIndex
+            focusWork.focusedRowIndex = row
+            focusWork.tvAppFocusedSectionID = sectionID
+            let beyondFirst = !TVGridHeroUpwardEntry.allowsUpwardEntry(focusedSectionID: sectionID, in: sections)
+            if focusWork.tvAppIsFastScrolling {
+                focusWork.tvAppPendingBeyondFirstRow = beyondFirst
+            } else {
+                focusWork.tvAppPendingBeyondFirstRow = nil
+                if tvAppIsBeyondFirstRow != beyondFirst {
+                    tvAppIsBeyondFirstRow = beyondFirst
+                }
+            }
+            focusWork.tvAppRowsWindow.noteRowFocus(to: row, sections: sections)
+            syncTVAppRowVisibility(focusedRow: row, previousRow: previousRow)
+        } else {
+            if focusedRowIndex != row { focusedRowIndex = row }
+            if focusedSectionId != sectionID { focusedSectionId = sectionID }
+        }
     }
 
     /// What the rows' cards bind their focus to: none, the rows' own, or (Grid View) Home's
@@ -9730,7 +10408,14 @@ struct TVHomeView: View {
             focusedCardID = key
             return
         }
-        guard let key, focusWork.rowFocusedCardID != key else { return }
+        guard let key else {
+            focusWork.rowFocusedCardID = nil
+            if rowFocusRequest.cardKey != nil {
+                rowFocusRequest.cardKey = nil
+            }
+            return
+        }
+        guard focusWork.rowFocusedCardID != key else { return }
         rowFocusRequest = TVHomeRowFocusRequest(cardKey: key, generation: rowFocusRequest.generation &+ 1)
     }
 
@@ -9867,13 +10552,10 @@ struct TVHomeView: View {
                     }
                     
                     // Outside the scroll view: each card of the first row that takes focus scrolls
-                    // that row to the top, and Retry would take focus out of sight. The grid
-                    // layouts have the hero in their scroll view, and the error under it.
-                    if !isGridLayout, let errorMessage, catalogErrorPlacement == .aboveRows {
-                        TVCatalogErrorBannerView(message: errorMessage, onRetry: retryCatalogs)
-                            .padding(.leading, TVLayout.rowLeading)
-                            // Without a hero, below the sidebar's button in this corner of the page.
-                            .padding(.top, heroEnabled ? 0 : 110)
+                    // that row to the top, and Sign In or Retry would take focus out of sight. The
+                    // grid layouts have the hero in their scroll view, and the banners under it.
+                    if !isGridLayout {
+                        homeBanners(leading: TVLayout.rowLeading, isUnderHero: heroEnabled)
                     }
 
                     // Android uses a LazyColumn of LazyRows: only viewport rows
@@ -9918,18 +10600,6 @@ struct TVHomeView: View {
                             ScrollViewReader { verticalScrollProxy in
                                 ScrollView(.vertical, showsIndicators: false) {
                                     VStack(alignment: .leading, spacing: TVHomeLayout.sectionSpacing) {
-                                        if sessionNeedsReauthentication && !isBannerDismissed {
-                                            TVReauthBannerView(
-                                                onSignIn: onRequestReauth,
-                                                onDismiss: {
-                                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                                        isBannerDismissed = true
-                                                    }
-                                                }
-                                            )
-                                            .padding(.horizontal, horizontalEdgeInset)
-                                        }
-
                                         ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
                                             // A row this run built stays until focus rests (see
                                             // `rowsBuiltDuringRun`); the eight-row bound keeps a long run
@@ -9988,8 +10658,7 @@ struct TVHomeView: View {
                                             // Sync SwiftUI's ScrollViewProxy with the settled row so
                                             // HostingScrollView does not revert to an older offset after
                                             // moveHome on tab or overlay transitions.
-                                            if let focusedSectionId,
-                                               row > 0 || !(sessionNeedsReauthentication && !isBannerDismissed) {
+                                            if let focusedSectionId {
                                                 focusWork.verticalScrollBox.releaseHold()
                                                 verticalScrollProxy.scrollTo(focusedSectionId, anchor: .top)
                                             }
@@ -10232,6 +10901,18 @@ struct TVHomeView: View {
             setContinueWatching(rawContinueWatchingItems)
             writeDisplayedContinueWatchingToTopShelf()
         }
+        .modifier(LibraryPremiereFeed(
+            profile: settingsProfileID,
+            enabled: collectionHome == nil && continueWatchingVisible && homeSettings.showLibraryPremieres
+        ) { cards in
+            guard cards != libraryPremieres else { return }
+            libraryPremieres = cards
+            if usesRemoteProgress {
+                setContinueWatching(rawContinueWatchingItems)
+            } else {
+                refreshContinueWatching(forceImmediate: true)
+            }
+        })
         .modifier(CalendarTodayHomeFeed(
             enabled: homeCalendarToday && collectionHome == nil,
             homeReady: store.hasLoaded,
@@ -10411,8 +11092,15 @@ struct TVHomeView: View {
                     case .keepTopBarAtHero:
                         didPrepareInitialFocusViewport = true
                         targetScrollToTopSectionId = nil
-                        focusedRowIndex = 0
-                        focusedSectionId = nil
+                        if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+                            focusWork.focusedRowIndex = 0
+                            focusWork.tvAppFocusedSectionID = nil
+                            if tvAppIsBeyondFirstRow { tvAppIsBeyondFirstRow = false }
+                            focusWork.tvAppRowsWindow.focusedRowIndex = 0
+                        } else {
+                            focusedRowIndex = 0
+                            focusedSectionId = nil
+                        }
                         setFocusedCardID(nil)
                         setGridHeroHoldsPage(true)
                         scrollToTopGeneration &+= 1
@@ -10651,6 +11339,7 @@ struct TVHomeView: View {
             }
         }
         .onDisappear {
+            focusWork.tvAppRowVisibility.unhideAll()
             focusWork.cancelAll()
             store.suspendMainHomePublicationForFastScrolling = false
             isFastScrolling = false
@@ -10705,6 +11394,7 @@ struct TVHomeView: View {
             ) else { return }
             TVHomeDebugTrace.log("home.startupFocus late hero takes focus")
             focusWork.startupFirstFocusCard = nil
+            focusWork.lateHeroTakesFocus = true
             gridHeroFocusRequestGeneration &+= 1
         }
         // The launch cover waits this long for the hero's titles, then Home opens on a card.
@@ -10777,6 +11467,12 @@ struct TVHomeView: View {
             focusWork.rowTops.removeAll()
             focusWork.rowHeights.removeAll()
             focusWork.rowsBuiltDuringRun.removeAll()
+            focusWork.tvAppRowsWindow.rowsBuiltDuringRun.removeAll()
+            if !TVAppHome.isActive(newLayout) {
+                focusWork.tvAppRowVisibility.unhideAll()
+            }
+            focusWork.tvAppPendingBeyondFirstRow = nil
+            if tvAppIsBeyondFirstRow { tvAppIsBeyondFirstRow = false }
             guard collectionHome == nil else { return }
             if TVHomeLayout.shouldResetToHeroOnLayoutSwitch(
                 from: oldLayout,
@@ -10858,6 +11554,18 @@ struct TVHomeView: View {
         .task {
             // The rows past the screen come once Home is up, a step at a time (see
             // `rowBuildReach`).
+            if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+                guard focusWork.tvAppRowsWindow.rowBuildReach < 3 else { return }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                for reach in 1...3 {
+                    guard !Task.isCancelled else { return }
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { focusWork.tvAppRowsWindow.rowBuildReach = reach }
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
+                return
+            }
             guard rowBuildReach < 3 else { return }
             try? await Task.sleep(nanoseconds: 150_000_000)
             for reach in 1...3 {
@@ -11015,12 +11723,16 @@ struct TVHomeView: View {
                 nativeProfileFocusedCardKey = nil
             }
             if let newValue {
+                let needsResolution = pendingInitialFocusCardKey != nil
+                    || (!didPrepareInitialFocusViewport
+                        && store.lastFocusedCardID != nil
+                        && store.lastFocusedCardID != newValue)
                 switch TVHomeInitialFocusResolution.decideFocusChange(
                     newValue: newValue,
                     pendingInitialFocusCardKey: pendingInitialFocusCardKey,
                     didPrepareInitialFocusViewport: didPrepareInitialFocusViewport,
                     lastFocusedCardID: store.lastFocusedCardID,
-                    rows: focusRows,
+                    rows: needsResolution ? focusRows : [],
                     preferredIndexForRow: { rowScrollStore.index(for: $0) }
                 ) {
                 case .accept(let clearingPending):
@@ -11079,35 +11791,65 @@ struct TVHomeView: View {
         clearDetailsPlayerReturnRestore()
     }
 
+    /// What Home says above its rows: the session has expired, the catalogs could not load.
+    @ViewBuilder
+    private func homeBanners(leading: CGFloat, isUnderHero: Bool) -> some View {
+        let showsReauth = sessionNeedsReauthentication && !isBannerDismissed
+        // Without a hero, the first one is below the sidebar's button in this corner of the page.
+        if showsReauth {
+            TVReauthBannerView(
+                onSignIn: onRequestReauth,
+                onDismiss: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isBannerDismissed = true
+                    }
+                }
+            )
+            .padding(.leading, leading)
+            .padding(.top, isUnderHero ? 0 : 110)
+            // The sign-in sheet covers Home at launch. Once closed, focus goes to a card, not here.
+            .disabled(!hasReceivedNativeHomeFocusSinceLaunch && profileGateStartupFocusTarget != nil)
+        }
+        if let errorMessage, catalogErrorPlacement == .aboveRows {
+            TVCatalogErrorBannerView(message: errorMessage, onRetry: retryCatalogs)
+                .padding(.leading, leading)
+                .padding(.top, isUnderHero || showsReauth ? 0 : 110)
+        }
+    }
+
     /// - Parameter heroBleed: Horizontal safe-area inset this grid sits inside.
     ///   The scroll view gives it back so the hero backdrop runs to the physical
     ///   screen edges; every row below re-applies it so the posters keep the
     ///   gutter the rest of Home uses.
+    private func syncTVAppRowIndexMap(from sections: [TVHomeSection]) {
+        var newMap = Dictionary<String, Int>(minimumCapacity: sections.count)
+        var newIDs: [String] = []
+        newIDs.reserveCapacity(sections.count)
+        for (index, section) in sections.enumerated() {
+            newMap[section.id] = index
+            newIDs.append(section.id)
+        }
+        if focusWork.tvAppRowIndexByID != newMap {
+            focusWork.tvAppRowIndexByID = newMap
+        }
+        if focusWork.tvAppSectionIDs != newIDs {
+            focusWork.tvAppSectionIDs = newIDs
+        }
+    }
+
     @ViewBuilder
     private func homeGrid(sections: [TVHomeSection], heroBleed: CGFloat) -> some View {
         let heroItems = heroEnabled ? gridHeroItems : []
         let isTVApp = TVAppHome.isActive(homeLayout)
         let showsHero = heroEnabled && !heroItems.isEmpty
+        let nonPlaceholderSections = isTVApp ? sections.filter { !$0.isLoadingPlaceholder } : []
+        let _ = isTVApp ? syncTVAppRowIndexMap(from: nonPlaceholderSections) : ()
         ScrollViewReader { verticalScrollProxy in
             ScrollView(.vertical) {
                 // The hero stays outside the lazy stack, so it always exists: after Down
                 // scrolled the first row to the top, a lazily dropped hero left Up with
                 // nothing to move to until Back scrolled it into view again.
                 VStack(alignment: .leading, spacing: TVHomeGridLayout.sectionSpacing) {
-                    if sessionNeedsReauthentication && !isBannerDismissed {
-                        TVReauthBannerView(
-                            onSignIn: onRequestReauth,
-                            onDismiss: {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    isBannerDismissed = true
-                                }
-                            }
-                        )
-                        .padding(.horizontal, heroBleed)
-                        // TV App: the banner sits on the light page, above the hero's art.
-                        .environment(\.tvAppLightPage, isTVApp && !tvAppPageIsDark)
-                    }
-
                     if heroEnabled && !heroItems.isEmpty {
                         TVGridHeroSlideshowView(
                             items: heroItems,
@@ -11133,15 +11875,24 @@ struct TVHomeView: View {
                                 playTitleFromHome(id: selectedMeta.id, type: selectedMeta.type, fromGridHero: true)
                             },
                             backdropBleed: heroBleed,
+                            parallax: homeLayout == "Desktop",
                             holdsPage: gridHeroHoldsPage,
+                            isInView: isTVApp
+                                ? (gridHeroHoldsPage || !tvAppIsBeyondFirstRow)
+                                : TVHeroSlideshowCountdown.isHeroInView(
+                                    layout: homeLayout, holdsPage: gridHeroHoldsPage, focusedSectionID: focusedSectionId, in: sections
+                                ),
+                            sectionIDs: sections.map(\.id),
                             shouldAllowUpwardEntry: {
-                                guard isTVApp else { return true }
+                                // Desktop has the same hero above one row per catalog.
+                                guard TVHomeLayout.showsOneRowPerCatalog(homeLayout) else { return true }
                                 return TVGridHeroUpwardEntry.allowsUpwardEntry(
-                                    focusedSectionID: focusedSectionId,
+                                    focusedSectionID: activeFocusedSectionId,
                                     in: sections
                                 )
                             },
-                            onBlockedUpwardEntry: isTVApp ? {
+                            onTextFrameChange: { focusWork.gridHeroText = $0 },
+                            onBlockedUpwardEntry: TVHomeLayout.showsOneRowPerCatalog(homeLayout) ? {
                                 handleBlockedGridHeroUpwardEntry(
                                     sections: sections,
                                     using: verticalScrollProxy
@@ -11151,8 +11902,15 @@ struct TVHomeView: View {
                                 isGridHeroFocused = isFocused
                                 if isFocused {
                                     hasReceivedNativeHomeFocusSinceLaunch = true
-                                    focusedCardID = nil
-                                    focusedSectionId = nil
+                                    setFocusedCardID(nil)
+                                    if isTVApp {
+                                        focusWork.tvAppFocusedSectionID = nil
+                                        focusWork.focusedRowIndex = 0
+                                        focusWork.tvAppPendingBeyondFirstRow = nil
+                                        if tvAppIsBeyondFirstRow { tvAppIsBeyondFirstRow = false }
+                                    } else {
+                                        focusedSectionId = nil
+                                    }
                                     // TV App: the hero has focus, so its art fills the screen again.
                                     // Not while a card restore is pending: the hero can hold focus for
                                     // a moment before the restored card takes it.
@@ -11186,54 +11944,51 @@ struct TVHomeView: View {
                         ) { selectedMeta in
                             navigateToDetailsFromHome(id: selectedMeta.id, type: selectedMeta.type, fromGridHero: true)
                         }
+                        .equatable()
                         .id("home-grid-hero-top")
                     }
 
-                    if let errorMessage, catalogErrorPlacement == .aboveRows {
-                        TVCatalogErrorBannerView(message: errorMessage, onRetry: retryCatalogs)
-                            .padding(.leading, isTVApp ? 0 : TVLayout.rowLeading)
-                            // Without a hero, below the sidebar's button in this corner of the page.
-                            .padding(.top, showsHero ? 0 : 110)
-                    }
+                    homeBanners(leading: isTVApp ? 0 : TVLayout.rowLeading, isUnderHero: showsHero)
+                        .environment(\.tvAppLightPage, isTVApp && !tvAppPageIsDark)
+                        // Like the hero: a held Up jumped over the rows not built yet to land here.
+                        .disabled(
+                            TVHomeLayout.showsOneRowPerCatalog(homeLayout)
+                                && (isTVApp
+                                    ? tvAppIsBeyondFirstRow
+                                    : !TVGridHeroUpwardEntry.allowsUpwardEntry(focusedSectionID: focusedSectionId, in: sections))
+                        )
 
                 if isTVApp {
-                    // Keep lightweight height placeholders outside the focus window (matching
-                    // Modern Home) so offscreen rows stay unbuilt while rows above the viewport
-                    // remain materialized for native tvOS Up/Down and fast scrolling.
-                    VStack(alignment: .leading, spacing: TVHomeGridLayout.sectionSpacing) {
-                        ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                            let titleOnArt = showsHero && gridHeroHoldsPage && index == 0
-                            if isHomeRowMaterialized(at: index, id: section.id) {
-                                let _ = focusWork.rowsBuiltDuringRun.insert(section.id)
-                                homeGridRow(
-                                    index: index,
-                                    section: section,
-                                    heroBleed: heroBleed,
-                                    titleOnArt: titleOnArt
-                                )
-                                .onGeometryChange(for: CGRect.self) { proxy in
-                                    proxy.frame(in: .named(TVHomeVerticalScroll.space))
-                                } action: { frame in
-                                    if frame.height > 0 {
-                                        focusWork.rowHeights[section.id] = frame.height
-                                    }
-                                    focusWork.rowTops[section.id] = frame.minY
-                                }
-                            } else {
-                                Color.clear
-                                    .frame(
-                                        height: focusWork.rowHeights[section.id]
-                                            ?? estimatedGridHeight(for: section),
-                                        alignment: .topLeading
-                                    )
-                                    .id(section.id)
-                                    .accessibilityHidden(true)
+                    // Keep row-window state in an isolated @Observable model so vertical moves
+                    // between materialized rows never re-evaluate TVHomeView.body.
+                    TVAppHomeRowsContainer(
+                        sections: sections,
+                        showsHero: showsHero,
+                        gridHeroHoldsPage: gridHeroHoldsPage,
+                        windowModel: focusWork.tvAppRowsWindow,
+                        rowHeights: focusWork.rowHeights,
+                        rowHeight: { estimatedGridHeight(for: $0) },
+                        onRowGeometry: { sectionID, estimatedHeight, frame in
+                            if frame.height > 0 {
+                                focusWork.rowHeights[sectionID] = frame.height
                             }
+                            focusWork.rowTops[sectionID] = frame.minY
                         }
+                    ) { index, section, titleOnArt in
+                        homeGridRow(
+                            index: index,
+                            section: section,
+                            nonPlaceholderSections: nonPlaceholderSections,
+                            heroBleed: heroBleed,
+                            titleOnArt: titleOnArt
+                        )
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(TVHomeVerticalScroll.space)).minY } action: {
+                        focusWork.gridRowsTop = $0
+                    }
                     .environment(\.tvAppPage, true)
                     .environment(\.tvAppLightPage, !tvAppPageIsDark)
+                    .environment(\.tvAppRowVisibilityRegistry, focusWork.tvAppRowVisibility)
                 } else {
                     LazyVStack(alignment: .leading, spacing: TVHomeGridLayout.sectionSpacing) {
                         ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
@@ -11241,12 +11996,20 @@ struct TVHomeView: View {
                             homeGridRow(
                                 index: index,
                                 section: section,
+                                nonPlaceholderSections: nonPlaceholderSections,
                                 heroBleed: heroBleed,
                                 titleOnArt: titleOnArt
                             )
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                if homeLayout == "Desktop" { focusWork.desktopRowHeights[section.id] = height }
+                            }
+                            .modifier(TVHomeLazyRowPresence(id: section.id, rows: focusWork.lazyRows))
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(TVHomeVerticalScroll.space)).minY } action: {
+                        focusWork.gridRowsTop = $0
+                    }
                     .environment(\.tvAppPage, false)
                     .environment(\.tvAppLightPage, false)
                 }
@@ -11261,21 +12024,6 @@ struct TVHomeView: View {
                 )
                 .padding(.bottom, 80)
                 .coordinateSpace(.named(TVHomeVerticalScroll.space))
-                .task(id: focusedRowIndex) {
-                    guard isTVApp else { return }
-                    let row = focusedRowIndex
-                    try? await Task.sleep(nanoseconds: 380_000_000)
-                    guard !Task.isCancelled, row == focusedRowIndex else { return }
-                    focusWork.rowsBuiltDuringRun.removeAll()
-                    guard isActive, !isFullScreenOverlayPresented else { return }
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        if settledRowIndex != row {
-                            settledRowIndex = row
-                        }
-                    }
-                }
                 .background(TVTopBarScrollLink(enabled: useTopNavigation && isActive))
                 .background {
                     if isTVApp {
@@ -11320,31 +12068,41 @@ struct TVHomeView: View {
                     )
                 }
                 .onChange(of: overlayRestoreGeneration) { _, generation in
+                    focusWork.tvAppRowVisibility.unhideAll()
                     guard let target = overlayRestoreCardID,
                           isActive,
                           !isFullScreenOverlayPresented,
                           let location = focusLocation(for: target, in: visibleSections)
                     else { return }
+                    let section = visibleSections[location.sectionIndex]
                     let placement = verticalScrollAnchor(
-                        for: visibleSections[location.sectionIndex],
+                        for: section,
                         cardIndex: location.cardIndex
                     )
                     guard location.sectionIndex > 0 || placement.gridRowIndex > 0 else { return }
+                    let usesNativeVerticalScroll = TVAppHome.usesSystemVerticalScroll(homeLayout)
+                    if usesNativeVerticalScroll && !shouldScrollGridVerticallyForRestore(section: section) {
+                        return
+                    }
+                    let restoreAnchor: UnitPoint? = usesNativeVerticalScroll ? nil : placement.anchor
                     scrollViewportImmediately(
                         proxy: verticalScrollProxy,
                         sectionID: location.sectionID,
-                        anchor: placement.anchor
+                        anchor: restoreAnchor
                     )
                     DispatchQueue.main.async {
                         guard overlayRestoreGeneration == generation,
                               isActive,
                               !isFullScreenOverlayPresented,
-                              visibleSections.contains(where: { $0.id == location.sectionID })
+                              let currentSection = visibleSections.first(where: { $0.id == location.sectionID })
                         else { return }
+                        if usesNativeVerticalScroll && !shouldScrollGridVerticallyForRestore(section: currentSection) {
+                            return
+                        }
                         scrollViewportImmediately(
                             proxy: verticalScrollProxy,
                             sectionID: location.sectionID,
-                            anchor: placement.anchor
+                            anchor: restoreAnchor
                         )
                     }
                 }
@@ -11355,22 +12113,36 @@ struct TVHomeView: View {
                           let target = currentFocusedCardID ?? store.lastFocusedCardID,
                           let location = focusLocation(for: target, in: visibleSections)
                     else { return }
+                    let section = visibleSections[location.sectionIndex]
                     let placement = verticalScrollAnchor(
-                        for: visibleSections[location.sectionIndex],
+                        for: section,
                         cardIndex: location.cardIndex
                     )
                     guard location.sectionIndex > 0 || placement.gridRowIndex > 0 else { return }
+                    let usesNativeVerticalScroll = TVAppHome.usesSystemVerticalScroll(homeLayout)
+                    let restoreAnchor: UnitPoint? = usesNativeVerticalScroll ? nil : placement.anchor
                     DispatchQueue.main.async {
-                        guard isActive, !isFullScreenOverlayPresented, browsingSection == nil else { return }
+                        guard isActive,
+                              !isFullScreenOverlayPresented,
+                              browsingSection == nil,
+                              let currentSection = visibleSections.first(where: { $0.id == location.sectionID })
+                        else { return }
+                        if usesNativeVerticalScroll && !shouldScrollGridVerticallyForRestore(section: currentSection) {
+                            return
+                        }
                         scrollViewportImmediately(
                             proxy: verticalScrollProxy,
                             sectionID: location.sectionID,
-                            anchor: placement.anchor
+                            anchor: restoreAnchor
                         )
                     }
                 }
+                .task(id: collectionHeroRequestKey) {
+                    await loadCollectionHero(key: collectionHeroRequestKey)
+                }
                 .onChange(of: isGridHeroFocused) { wasFocused, isFocused in
                     if isFocused {
+                        syncTVAppRowVisibility(focusedRow: 0, previousRow: nil)
                         guard pendingInitialFocusCardKey == nil, overlayRestoreCardID == nil else { return }
                         if TVAppHome.usesSystemVerticalScroll(homeLayout) {
                             scrollGridToTopNatively(using: verticalScrollProxy, animated: true)
@@ -11422,18 +12194,26 @@ struct TVHomeView: View {
                 // focused card can sit rows down a catalog, below that catalog's top.
                 .onChange(of: showsHero) { _, shows in
                     guard shows, TVHomeLayout.showsOneRowPerCatalog(homeLayout) else { return }
+                    // With the top bar, the cover leaves focus on the card.
+                    let coverGivesHeroFocus = isProfileFocusPending && !useTopNavigation
+                    let hadFocus = hasReceivedNativeHomeFocusSinceLaunch
                     DispatchQueue.main.async {
                         guard isActive,
+                              TVHomeStartupFocus.keepsRowUnderHero(
+                                  coverGivesHeroFocus: coverGivesHeroFocus,
+                                  hadFocus: hadFocus,
+                                  lateHeroTakesFocus: focusWork.lateHeroTakesFocus
+                              ),
                               !isGridHeroFocused,
                               pendingInitialFocusCardKey == nil,
                               overlayRestoreCardID == nil,
                               let sectionID = focusedSectionId,
-                              let cardID = focusedCardID,
+                              let cardID = currentFocusedCardID,
                               cardID.hasPrefix("\(sectionID)\u{1}") else { return }
                         scrollGridPage(
                             verticalScrollProxy,
                             to: sectionID,
-                            anchor: gridFocusedRowAnchor,
+                            anchor: TVAppHome.usesSystemVerticalScroll(homeLayout) ? nil : gridFocusedRowAnchor,
                             animation: TVHomeLayout.verticalScrollAnimation
                         )
                     }
@@ -11445,6 +12225,7 @@ struct TVHomeView: View {
                     )
                 }
                 .onChange(of: scrollToTopGeneration) { _, _ in
+                    focusWork.tvAppRowVisibility.unhideAll()
                     let animation = (isFastScrolling || fastNavigation)
                         ? TVHomeLayout.fastVerticalScrollAnimation
                         : TVHomeLayout.verticalScrollAnimation
@@ -11455,13 +12236,38 @@ struct TVHomeView: View {
                             scrollGridPage(verticalScrollProxy, to: "home-grid-hero-top", anchor: .top, animation: animation)
                         }
                     } else if let targetId = targetScrollToTopSectionId ?? firstFocusableSectionId {
+                        if homeLayout == "Desktop", focusWork.lazyRows.jump(to: targetId, using: verticalScrollProxy) {
+                            return
+                        }
                         scrollGridPage(verticalScrollProxy, to: targetId, anchor: .top, animation: animation)
                     }
                 }
             }
             .scrollIndicators(.hidden)
+            .scrollTargetBehavior(TVGridHeroScrollTarget(
+                heroText: { showsHero ? focusWork.gridHeroText : nil },
+                rowsTop: { focusWork.gridRowsTop },
+                // Not while a card of another layout gets its focus back.
+                heroHasFocus: isTVApp ? gridHeroHoldsPage : (gridHeroHoldsPage && focusedSectionId == nil),
+                firstRowHeight: sections.first.map { section in
+                    (homeLayout == "Desktop" ? focusWork.desktopRowHeights[section.id] : nil)
+                        ?? estimatedGridHeight(for: section)
+                } ?? 0,
+                homePlacesRows: homeLayout == "Desktop"
+            ))
             // Ends each animated page scroll once the page stops (`scrollGridPage`).
             .onScrollPhaseChange { _, phase in
+                if isTVApp,
+                   phase == .idle,
+                   isActive,
+                   !isFullScreenOverlayPresented,
+                   overlayRestoreCardID == nil {
+                    syncTVAppRowVisibility(focusedRow: activeFocusedRowIndex, previousRow: nil)
+                    DispatchQueue.main.async {
+                        guard isActive, !isFullScreenOverlayPresented, overlayRestoreCardID == nil else { return }
+                        flushPendingTVAppBeyondFirstRow()
+                    }
+                }
                 settleGridPageScroll(verticalScrollProxy, phase: phase)
             }
             // Lets the hero's backdrop paint past this scroll view's bounds. Only
@@ -11469,6 +12275,9 @@ struct TVHomeView: View {
             // leading edge under the collapsed sidebar, and the focus engine reads
             // that geometry when deciding where a left press should land.
             .scrollClipDisabledIfAvailable()
+            // The hero's parallax reads its scroll offset in this space, so the
+            // space belongs to the scroll view, not to the content it scrolls.
+            .coordinateSpace(name: TVGridHeroParallax.scrollSpace)
             // TV App: the light page under the rows. The hero's art covers it at the top. A dark
             // page is Nuvio's own background, already behind Home.
             .background {
@@ -11484,6 +12293,7 @@ struct TVHomeView: View {
     private func homeGridRow(
         index: Int,
         section: TVHomeSection,
+        nonPlaceholderSections: [TVHomeSection],
         heroBleed: CGFloat,
         titleOnArt: Bool
     ) -> some View {
@@ -11497,27 +12307,50 @@ struct TVHomeView: View {
                 folders: section.collectionFolders,
                 initialScrollIndex: rowScrollStore.index(for: section.id),
                 onScrollIndexChange: { rowScrollStore.setIndex($0, for: section.id) },
-                initialFocusCardKey: initialFocusCardKey,
-                externalFocus: $focusedCardID,
-                restrictFocusToCardKey: activeFocusRestrictionCardID,
+                initialFocusCardKey: rowInitialFocusCardKey(section.id),
+                externalFocus: cardFocusBinding,
+                ownsCardFocus: usesRowFocus,
+                focusRequest: rowFocusRequest.forRow(section.id),
+                restrictFocusToCardKey: rowFocusRestriction(section.id),
                 retainFocusAppearanceForCardKey: activeFocusRestrictionCardID,
-                suppressFocusAnimations: suppressReturnFocusAnimations,
+                suppressFocusAnimations: rowSuppressesReturnFocusAnimations(section.id),
                 onInitialFocusRequested: { didRequestInitialCardFocus = true },
                 onFocus: { folder in
+                    let isTVAppRow = TVAppHome.isActive(homeLayout)
                     focusWork.upwardFocusTask?.cancel()
                     recordFocusTransition()
                     let cardKey = TVHomeCardIdentity.folderKey(rowID: section.id, folder: folder)
+                    noteRowCardFocus(cardKey)
                     acknowledgeNativeProfileCardFocus(cardKey)
+                    if let pending = pendingInitialFocusCardKey, pending != cardKey {
+                        TVHomeDebugTrace.log(
+                            "home.focus ignoring transient focus on folder \(cardKey) while pending=\(pending)"
+                        )
+                        return
+                    }
                     acknowledgeNativeOverlayFocusRestore(for: cardKey)
-                    focusedRowIndex = index
-                    focusedSectionId = section.id
-                    focusedCardID = cardKey
+                    if isTVAppRow {
+                        let liveIndex = focusWork.tvAppRowIndexByID[section.id] ?? index
+                        let previousRow = activeFocusedRowIndex
+                        let previousSection = activeFocusedSectionId
+                        if previousRow != liveIndex || previousSection != section.id {
+                            setActiveFocusLocation(
+                                row: liveIndex,
+                                sectionID: section.id,
+                                sections: nonPlaceholderSections
+                            )
+                        }
+                    } else {
+                        if focusedRowIndex != index { focusedRowIndex = index }
+                        if focusedSectionId != section.id { focusedSectionId = section.id }
+                    }
+                    noteCardFocusEcho(cardKey)
                     settleFolderFocus(folder, in: section.id)
                 },
                 onBlur: { folder in
-                    clearNativeProfileCardFocus(
-                        TVHomeCardIdentity.folderKey(rowID: section.id, folder: folder)
-                    )
+                    let cardKey = TVHomeCardIdentity.folderKey(rowID: section.id, folder: folder)
+                    noteRowCardBlur(cardKey)
+                    clearNativeProfileCardFocus(cardKey)
                 },
                 onSelect: { folder in
                     openCollectionFolderFromHome(
@@ -11527,6 +12360,8 @@ struct TVHomeView: View {
                     )
                 }
             )
+            .equatable()
+            .disabled(isRowLockedOut(section.id))
             .environment(\.tvAppRowTitleOnArt, titleOnArt)
             .id(section.id)
         } else if TVHomeLayout.usesCatalogRowInGrid(
@@ -11558,23 +12393,47 @@ struct TVHomeView: View {
                 watchedTitleKeys: watchedTitleKeys,
                 initialScrollIndex: rowScrollStore.index(for: section.id),
                 onScrollIndexChange: { rowScrollStore.setIndex($0, for: section.id) },
-                initialFocusCardKey: initialFocusCardKey,
+                initialFocusCardKey: rowInitialFocusCardKey(section.id),
                 landscapeFocusedId: nil,
                 explicitTileShape: effectiveTileShape(for: section),
-                externalFocus: $focusedCardID,
-                restrictFocusToCardKey: activeFocusRestrictionCardID,
+                externalFocus: cardFocusBinding,
+                ownsCardFocus: usesRowFocus,
+                focusRequest: rowFocusRequest.forRow(section.id),
+                stagesCardBuild: false,
+                restrictFocusToCardKey: rowFocusRestriction(section.id),
                 retainFocusAppearanceForCardKey: activeFocusRestrictionCardID,
-                suppressFocusAnimations: suppressReturnFocusAnimations,
+                suppressFocusAnimations: rowSuppressesReturnFocusAnimations(section.id),
                 onInitialFocusRequested: { didRequestInitialCardFocus = true },
                 onFocus: { meta in
+                    let isTVAppRow = TVAppHome.isActive(homeLayout)
                     focusWork.upwardFocusTask?.cancel()
                     recordFocusTransition()
                     let cardKey = TVHomeCardIdentity.key(rowID: section.id, item: meta)
+                    noteRowCardFocus(cardKey)
                     acknowledgeNativeProfileCardFocus(cardKey)
+                    if let pending = pendingInitialFocusCardKey, pending != cardKey {
+                        TVHomeDebugTrace.log(
+                            "home.focus ignoring transient focus on \(cardKey) while pending=\(pending)"
+                        )
+                        return
+                    }
                     acknowledgeNativeOverlayFocusRestore(for: cardKey)
-                    focusedRowIndex = index
-                    focusedSectionId = section.id
-                    focusedCardID = cardKey
+                    if isTVAppRow {
+                        let liveIndex = focusWork.tvAppRowIndexByID[section.id] ?? index
+                        let previousRow = activeFocusedRowIndex
+                        let previousSection = activeFocusedSectionId
+                        if previousRow != liveIndex || previousSection != section.id {
+                            setActiveFocusLocation(
+                                row: liveIndex,
+                                sectionID: section.id,
+                                sections: nonPlaceholderSections
+                            )
+                        }
+                    } else {
+                        if focusedRowIndex != index { focusedRowIndex = index }
+                        if focusedSectionId != section.id { focusedSectionId = section.id }
+                    }
+                    noteCardFocusEcho(cardKey)
                     settleCatalogFocus(on: meta, in: section.id)
                     let previewLimit = TVHomeGridLayout.previewItemCount(
                         rows: gridRows,
@@ -11586,7 +12445,9 @@ struct TVHomeView: View {
                     }
                 },
                 onBlur: { meta in
-                    clearNativeProfileCardFocus(TVHomeCardIdentity.key(rowID: section.id, item: meta))
+                    let cardKey = TVHomeCardIdentity.key(rowID: section.id, item: meta)
+                    noteRowCardBlur(cardKey)
+                    clearNativeProfileCardFocus(cardKey)
                 },
                 onApproachEnd: { _ in },
                 onSelect: { meta in
@@ -11642,6 +12503,8 @@ struct TVHomeView: View {
                 onRemoveFromContinueWatching: onRemoveFromContinueWatching,
                 onRefreshCatalog: { refreshHomeSection(sectionId: section.id) }
             )
+            .equatable()
+            .disabled(isRowLockedOut(section.id))
             .environment(\.tvAppRowTitleOnArt, titleOnArt)
             .id(section.id)
         } else {
@@ -12185,21 +13048,28 @@ struct TVHomeView: View {
         let operation = TVHomeDebugTrace.beginHomeOperation("home.focus.restore")
         defer { TVHomeDebugTrace.endHomeOperation(operation) }
 #endif
-        for (sectionIndex, section) in visibleSections.enumerated() {
+        let isTVApp = TVAppHome.isActive(homeLayout)
+        let sections = visibleSections
+        for (sectionIndex, section) in sections.enumerated() {
             let prefix = "\(section.id)\u{1}"
             guard target.hasPrefix(prefix) else { continue }
 
-            focusedRowIndex = sectionIndex
-            focusedSectionId = section.id
+            setActiveFocusLocation(
+                row: sectionIndex,
+                sectionID: section.id,
+                sections: isTVApp ? sections.filter { !$0.isLoadingPlaceholder } : sections
+            )
 
             if !section.collectionFolders.isEmpty {
                 if let folderIndex = section.collectionFolders.firstIndex(where: {
                     TVHomeCardIdentity.folderKey(rowID: section.id, folder: $0) == target
                 }) {
                     let folder = section.collectionFolders[folderIndex]
-                    focusedCollectionFolder = folder
-                    focusedMeta = nil
-                    heroBackdropEnrichmentPendingMetaID = nil
+                    if !isTVApp {
+                        focusedCollectionFolder = folder
+                        focusedMeta = nil
+                        heroBackdropEnrichmentPendingMetaID = nil
+                    }
                     focusWork.pendingFocusedFolder = folder
                     focusWork.pendingFocusedMeta = nil
                     rowScrollStore.setIndex(folderIndex, for: section.id)
@@ -12212,21 +13082,23 @@ struct TVHomeView: View {
                     let item = section.items[itemIndex]
                     let prepared = collectionHome?.preparedHero(for: item) ?? item
                     let settledMeta = cachedEnrichedHeroMeta(for: prepared)
-                    focusedMeta = settledMeta
-                    focusedCollectionFolder = nil
                     focusWork.pendingFocusedMeta = settledMeta
                     focusWork.pendingFocusedFolder = nil
                     rowScrollStore.setIndex(itemIndex, for: section.id)
-                    if settledMeta.needsHeroMetadataEnrichment {
-                        heroBackdropEnrichmentPendingMetaID = Self.shouldDeferPosterBackdropFallback(
-                            for: settledMeta,
-                            in: section.id
-                        ) ? settledMeta.id : nil
-                        enrichSettledCatalogMeta(settledMeta, in: section.id)
-                    } else {
-                        heroBackdropEnrichmentPendingMetaID = nil
+                    if !isTVApp {
+                        focusedMeta = settledMeta
+                        focusedCollectionFolder = nil
+                        if settledMeta.needsHeroMetadataEnrichment {
+                            heroBackdropEnrichmentPendingMetaID = Self.shouldDeferPosterBackdropFallback(
+                                for: settledMeta,
+                                in: section.id
+                            ) ? settledMeta.id : nil
+                            enrichSettledCatalogMeta(settledMeta, in: section.id)
+                        } else {
+                            heroBackdropEnrichmentPendingMetaID = nil
+                        }
+                        scheduleLandscapeFocus(cardKey: target)
                     }
-                    scheduleLandscapeFocus(cardKey: target)
                     return
                 }
             }
@@ -12525,6 +13397,7 @@ struct TVHomeView: View {
 
     private func acknowledgeNativeProfileCardFocus(_ cardKey: String) {
         hasReceivedNativeHomeFocusSinceLaunch = true
+        focusWork.lateHeroTakesFocus = false
         // A card has focus, so the hero has not. The hero's own focus change clears this, but
         // not when the hero went away while focused or refused a focus request.
         if isGridHeroFocused { isGridHeroFocused = false }
@@ -12652,8 +13525,8 @@ struct TVHomeView: View {
                let matched = visibleSections.first(where: { focusedCardID.hasPrefix("\($0.id)\u{1}") }) {
                 return matched
             }
-            if let focusedSectionId {
-                return visibleSections.first(where: { $0.id == focusedSectionId })
+            if let sectionID = activeFocusedSectionId {
+                return visibleSections.first(where: { $0.id == sectionID })
             }
             return nil
         }()
@@ -12765,16 +13638,25 @@ struct TVHomeView: View {
     private func handleSystemFastScroll(_ event: TVSystemFastScrollEvent) {
         switch event {
         case .began:
-            TVHomeDebugTrace.log("home.systemFastScroll began row=\(focusedRowIndex)")
+            TVHomeDebugTrace.log("home.systemFastScroll began row=\(activeFocusedRowIndex)")
             focusWork.upwardFocusTask?.cancel()
             focusWork.systemScrollEndTask?.cancel()
         case .offset(let y):
-            guard let row = homeRowIndex(atOffset: y), row != systemScrollRowIndex else { return }
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { systemScrollRowIndex = row }
+            if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+                guard let row = homeRowIndex(atOffset: y), row != focusWork.tvAppRowsWindow.systemScrollRowIndex else { return }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { focusWork.tvAppRowsWindow.systemScrollRowIndex = row }
+            } else {
+                guard let row = homeRowIndex(atOffset: y), row != systemScrollRowIndex else { return }
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { systemScrollRowIndex = row }
+            }
         case .ended(let focusLanded):
-            let row = systemScrollRowIndex
+            let row = TVAppHome.usesSystemVerticalScroll(homeLayout)
+                ? focusWork.tvAppRowsWindow.systemScrollRowIndex
+                : systemScrollRowIndex
             TVHomeDebugTrace.log("home.systemFastScroll ended landed=\(focusLanded) row=\(row.map(String.init) ?? "nil")")
             focusWork.systemScrollEndTask?.cancel()
             focusWork.systemScrollEndTask = Task { @MainActor in
@@ -12793,8 +13675,9 @@ struct TVHomeView: View {
                     } else if let row, let target = focusTarget(nearRow: row) {
                         TVHomeDebugTrace.log("home.systemFastScroll refocus section=\(target.sectionID) card=\(target.cardKey)")
                         if TVAppHome.usesSystemVerticalScroll(homeLayout) {
-                            focusedRowIndex = visibleSections.firstIndex(where: { $0.id == target.sectionID }) ?? row
-                            focusedSectionId = target.sectionID
+                            let sections = visibleSections.filter { !$0.isLoadingPlaceholder }
+                            let targetRow = sections.firstIndex(where: { $0.id == target.sectionID }) ?? row
+                            setActiveFocusLocation(row: targetRow, sectionID: target.sectionID, sections: sections)
                             setFocusedCardID(target.cardKey)
                         } else {
                             moveFocusToContinueWatchingOrTop(sectionID: target.sectionID, cardKey: target.cardKey)
@@ -12805,7 +13688,11 @@ struct TVHomeView: View {
                 guard !Task.isCancelled else { return }
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
-                withTransaction(transaction) { systemScrollRowIndex = nil }
+                if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+                    withTransaction(transaction) { focusWork.tvAppRowsWindow.systemScrollRowIndex = nil }
+                } else {
+                    withTransaction(transaction) { systemScrollRowIndex = nil }
+                }
             }
         }
     }
@@ -12858,7 +13745,7 @@ struct TVHomeView: View {
         let spacing = isGridLayout ? TVHomeGridLayout.sectionSpacing : TVHomeLayout.sectionSpacing
         let usesTVAppHeroOffset = TVAppHome.isActive(homeLayout) && heroEnabled && !gridHeroItems.isEmpty
         var currentTop: CGFloat = usesTVAppHeroOffset ? 0 : TVHomeLayout.rowsTopPadding
-        if sessionNeedsReauthentication && !isBannerDismissed {
+        if isGridLayout && sessionNeedsReauthentication && !isBannerDismissed {
             currentTop += 90 + spacing
         }
         if usesTVAppHeroOffset {
@@ -12937,15 +13824,22 @@ struct TVHomeView: View {
         targetScrollToTopSectionId = sectionID
         scrollToTopGeneration &+= 1
 
-        let previousRowIndex = focusedRowIndex
-        if let rowIndex = visibleSections.firstIndex(where: { $0.id == sectionID }) {
-            focusedRowIndex = rowIndex
+        let previousRowIndex = activeFocusedRowIndex
+        let targetRowIndex = visibleSections.firstIndex(where: { $0.id == sectionID }) ?? 0
+        if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+            setActiveFocusLocation(
+                row: targetRowIndex,
+                sectionID: sectionID,
+                sections: visibleSections.filter { !$0.isLoadingPlaceholder }
+            )
+            stageRowBuildsAfterJump(from: previousRowIndex, to: targetRowIndex)
+            focusWork.tvAppRowsWindow.settledRowIndex = targetRowIndex
         } else {
-            focusedRowIndex = 0
+            focusedRowIndex = targetRowIndex
+            stageRowBuildsAfterJump(from: previousRowIndex, to: focusedRowIndex)
+            settledRowIndex = focusedRowIndex
+            focusedSectionId = sectionID
         }
-        stageRowBuildsAfterJump(from: previousRowIndex, to: focusedRowIndex)
-        settledRowIndex = focusedRowIndex
-        focusedSectionId = sectionID
 
         store.lastFocusedCardID = cardKey
         overlayRestoreGeneration &+= 1
@@ -12973,6 +13867,23 @@ struct TVHomeView: View {
     private func stageRowBuildsAfterJump(from oldIndex: Int, to newIndex: Int) {
         guard abs(oldIndex - newIndex) > 3 else { return }
         focusWork.rowStageTask?.cancel()
+        if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+            focusWork.tvAppRowsWindow.isStagingRowsAfterJump = true
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { focusWork.tvAppRowsWindow.rowBuildReach = -1 }
+            focusWork.rowStageTask = Task { @MainActor in
+                for reach in 0...3 {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    guard !Task.isCancelled else { return }
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { focusWork.tvAppRowsWindow.rowBuildReach = reach }
+                }
+                focusWork.tvAppRowsWindow.isStagingRowsAfterJump = false
+            }
+            return
+        }
         focusWork.isStagingRowsAfterJump = true
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
@@ -13033,11 +13944,19 @@ struct TVHomeView: View {
         pendingInitialFocusCardKey = nil
 
         targetScrollToTopSectionId = nil
-        let previousRowIndex = focusedRowIndex
+        let previousRowIndex = activeFocusedRowIndex
         stageRowBuildsAfterJump(from: previousRowIndex, to: 0)
-        settledRowIndex = 0
-        focusedRowIndex = 0
-        focusedSectionId = nil
+        if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+            focusWork.tvAppRowsWindow.settledRowIndex = 0
+            focusWork.tvAppRowsWindow.focusedRowIndex = 0
+            focusWork.focusedRowIndex = 0
+            focusWork.tvAppFocusedSectionID = nil
+            if tvAppIsBeyondFirstRow { tvAppIsBeyondFirstRow = false }
+        } else {
+            settledRowIndex = 0
+            focusedRowIndex = 0
+            focusedSectionId = nil
+        }
         setFocusedCardID(nil)
         store.lastFocusedCardID = nil
         if !keepsSlide { gridHeroIndex = 0 }
@@ -13121,7 +14040,7 @@ struct TVHomeView: View {
     private func scrollGridPage(
         _ proxy: ScrollViewProxy,
         to id: String,
-        anchor: UnitPoint,
+        anchor: UnitPoint?,
         animation: Animation
     ) {
         if TVHomeLayout.showsOneRowPerCatalog(homeLayout) && !TVAppHome.usesSystemVerticalScroll(homeLayout) {
@@ -13297,19 +14216,19 @@ struct TVHomeView: View {
         sections: [TVHomeSection],
         using proxy: ScrollViewProxy
     ) {
-        guard TVAppHome.isActive(homeLayout),
+        guard TVHomeLayout.showsOneRowPerCatalog(homeLayout),
               isActive,
               !isFullScreenOverlayPresented,
               !isGridHeroFocused,
               focusWork.restoringOverlayCardID == nil,
-              let currentSectionID = focusedSectionId,
+              let currentSectionID = activeFocusedSectionId,
               let previousIndex = TVGridHeroUpwardEntry.previousRowIndex(
                 from: currentSectionID,
                 in: sections
               )
         else { return }
 
-        let expectedCardID = focusedCardID
+        let expectedCardID = currentFocusedCardID
         if focusWork.upwardFocusTask != nil,
            TVGridHeroUpwardEntry.shouldReuseInFlightTask(
                inFlightSectionID: focusWork.upwardFocusSourceSectionID,
@@ -13339,8 +14258,8 @@ struct TVHomeView: View {
                   !self.isFullScreenOverlayPresented,
                   !self.isGridHeroFocused,
                   self.focusWork.restoringOverlayCardID == nil,
-                  self.focusedSectionId == currentSectionID,
-                  self.focusedCardID == expectedCardID
+                  self.activeFocusedSectionId == currentSectionID,
+                  self.currentFocusedCardID == expectedCardID
             else { return }
 
             await self.moveFocusToPreviousGridRow(
@@ -13402,25 +14321,36 @@ struct TVHomeView: View {
             targetCardKey = nil
         }
 
-        if !usesNativeVerticalScroll {
-            focusedSectionId = previousSection.id
-            focusedRowIndex = previousIndex
-        }
+        setActiveFocusLocation(row: previousIndex, sectionID: previousSection.id, sections: sections)
         recordFocusTransition()
 
         if usesNativeVerticalScroll,
            let scrollView = focusWork.gridVerticalScrollBox.scrollView,
            scrollView.window != nil {
-            let targetY = TVGridHeroUpwardEntry.upwardScrollOffsetY(
-                currentOffsetY: scrollView.contentOffset.y,
-                minOffsetY: -scrollView.adjustedContentInset.top,
-                viewportHeight: scrollView.bounds.height
-            )
-            if abs(scrollView.contentOffset.y - targetY) > 1 {
-                scrollView.setContentOffset(
-                    CGPoint(x: scrollView.contentOffset.x, y: targetY),
-                    animated: true
+            let inset = scrollView.adjustedContentInset.top
+            let minOffsetY = -inset
+            if let rowTop = targetTop(for: previousSection.id) {
+                if rowTop - inset < scrollView.contentOffset.y {
+                    let targetY = max(minOffsetY, rowTop - inset - 120)
+                    if abs(scrollView.contentOffset.y - targetY) > 1 {
+                        scrollView.setContentOffset(
+                            CGPoint(x: scrollView.contentOffset.x, y: targetY),
+                            animated: true
+                        )
+                    }
+                }
+            } else {
+                let targetY = TVGridHeroUpwardEntry.upwardScrollOffsetY(
+                    currentOffsetY: scrollView.contentOffset.y,
+                    minOffsetY: minOffsetY,
+                    viewportHeight: scrollView.bounds.height
                 )
+                if abs(scrollView.contentOffset.y - targetY) > 1 {
+                    scrollView.setContentOffset(
+                        CGPoint(x: scrollView.contentOffset.x, y: targetY),
+                        animated: true
+                    )
+                }
             }
         } else {
             let animation = (isFastScrolling || fastNavigation)
@@ -13444,22 +14374,24 @@ struct TVHomeView: View {
         // when the upward scroll starts; retry as it enters the viewport so holding Up keeps moving.
         for delayNanoseconds in [60_000_000 as UInt64, 100_000_000 as UInt64] {
             try? await Task.sleep(nanoseconds: delayNanoseconds)
-            let expectedSectionID = usesNativeVerticalScroll ? fromSectionID : previousSection.id
             guard !Task.isCancelled,
                   self.isActive,
                   !self.isFullScreenOverlayPresented,
                   !self.isGridHeroFocused,
                   self.focusWork.restoringOverlayCardID == nil,
-                  self.focusedSectionId == expectedSectionID,
-                  self.focusedCardID == expectedCardID
-                      || self.focusedCardID == targetCardKey
-                      || self.focusedCardID == nil
+                  self.activeFocusedSectionId == previousSection.id,
+                  self.currentFocusedCardID == expectedCardID
+                      || self.currentFocusedCardID == targetCardKey
+                      || self.currentFocusedCardID == nil
             else { return }
             self.forceSetFocusedCardID(targetCardKey)
         }
     }
 
     private func isHomeRowMaterialized(at index: Int, id: String) -> Bool {
+        if TVAppHome.usesSystemVerticalScroll(homeLayout) {
+            return focusWork.tvAppRowsWindow.isRowMaterialized(at: index, id: id)
+        }
         let isInBuildWindow = (index >= focusedRowIndex - min(3, max(0, rowBuildReach))
                 && index <= focusedRowIndex + min(3, rowBuildReach + 2))
             || ((rowBuildReach >= 3 || focusWork.isStagingRowsAfterJump)
@@ -13905,10 +14837,28 @@ struct TVHomeView: View {
         return (gridRowIndex, scrollAnchor)
     }
 
+    private func shouldScrollGridVerticallyForRestore(section: TVHomeSection) -> Bool {
+        guard TVAppHome.usesSystemVerticalScroll(homeLayout) else { return true }
+        guard let scrollView = focusWork.gridVerticalScrollBox.scrollView else {
+            return false
+        }
+        let viewportMinY = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+        let viewportHeight = scrollView.bounds.height
+        let rowMinY = targetTop(for: section.id)
+        let rowHeight = focusWork.rowHeights[section.id] ?? estimatedGridHeight(for: section)
+        return TVAppHome.shouldScrollVerticallyOnOverlayRestore(
+            usesSystemVerticalScroll: true,
+            rowMinY: rowMinY,
+            rowHeight: rowHeight,
+            viewportMinY: viewportMinY,
+            viewportHeight: viewportHeight
+        )
+    }
+
     private func scrollViewportImmediately(
         proxy: ScrollViewProxy,
         sectionID: String,
-        anchor: UnitPoint
+        anchor: UnitPoint?
     ) {
         focusWork.verticalScrollBox.releaseHold()
         var transaction = Transaction(animation: nil)
@@ -13961,6 +14911,7 @@ struct TVHomeView: View {
         // focus out of Settings to the top bar). Returning to Home re-runs this via
         // `viewportRestoreGeneration`.
         guard isActive else { return }
+        focusWork.tvAppRowVisibility.unhideAll()
         if handleHeroResetForLayoutSwitchIfNeeded() { return }
         if let preparedFocusLayout, preparedFocusLayout != homeLayout {
             didPrepareInitialFocusViewport = false
@@ -14065,15 +15016,23 @@ struct TVHomeView: View {
         // existing first-load behavior; align later grid rows even when their
         // section is already the first item in the vertical stack.
         guard location.sectionIndex > 0 || gridRowIndex > 0 else { return }
+        let usesNativeVerticalScroll = TVAppHome.usesSystemVerticalScroll(homeLayout)
+        if usesNativeVerticalScroll && !shouldScrollGridVerticallyForRestore(section: targetSection) {
+            return
+        }
         let targetSectionID = location.sectionID
+        let targetAnchor: UnitPoint? = usesNativeVerticalScroll ? nil : scrollAnchor
         let expectedViewportGeneration = viewportRestoreGeneration
-        scrollViewportImmediately(proxy: proxy, sectionID: targetSectionID, anchor: scrollAnchor)
+        scrollViewportImmediately(proxy: proxy, sectionID: targetSectionID, anchor: targetAnchor)
         DispatchQueue.main.async {
             guard self.isActive,
                   !self.isFullScreenOverlayPresented,
                   self.viewportRestoreGeneration == expectedViewportGeneration,
-                  self.focusedSectionId == targetSectionID else { return }
-            self.scrollViewportImmediately(proxy: proxy, sectionID: targetSectionID, anchor: scrollAnchor)
+                  self.activeFocusedSectionId == targetSectionID else { return }
+            if usesNativeVerticalScroll && !self.shouldScrollGridVerticallyForRestore(section: targetSection) {
+                return
+            }
+            self.scrollViewportImmediately(proxy: proxy, sectionID: targetSectionID, anchor: targetAnchor)
         }
     }
 
@@ -14420,7 +15379,78 @@ struct TVHomeView: View {
                 if result.count == TVHomeGridLayout.heroPageLimit { return result }
             }
         }
-        return result
+        return result.isEmpty ? collectionHeroItems : result
+    }
+
+    /// Identifies the collections and sources the fallback hero is built from;
+    /// nil when the catalog rows supply the hero or no grid layout is showing it.
+    private var collectionHeroRequestKey: String? {
+        guard isGridLayout, heroEnabled else { return nil }
+        let sections = visibleSections
+        let hasCatalogHero = sections.contains {
+            $0.id != TVHomeSection.continueWatchingId && $0.id != TVHomeSection.upcomingId
+                && $0.id != TVHomeSection.calendarTodayId && $0.collectionFolders.isEmpty
+                && !$0.items.isEmpty
+        }
+        guard !hasCatalogHero else { return nil }
+        // Each folder's sources are part of the key, as in the desktop app,
+        // because editing them changes neither the catalog revision nor the
+        // folder ids.
+        let folderKeys = collectionHeroFolders(in: sections).map { folder in
+            folder.id + "[" + folder.sources.map(\.routeKey).joined(separator: "\u{1f}") + "]"
+        }
+        guard !folderKeys.isEmpty else { return nil }
+        return "\(contentIdentity.profileId)|\(contentIdentity.catalogRevision)|" + folderKeys.joined(separator: ",")
+    }
+
+    /// The folders of Home's own collection rows. Jellyfin box-set rows have
+    /// folders too, but the desktop app builds this hero from the user's
+    /// collections only. The request key and the loader both use this list.
+    private func collectionHeroFolders(in sections: [TVHomeSection]) -> [TVCollectionFolderItem] {
+        sections.filter(\.isCollectionRow).flatMap(\.collectionFolders)
+    }
+
+    /// The desktop app's collection hero: the first sources of Home's
+    /// collections, the first titles of each, merged in turn, without
+    /// duplicates, in a fixed shuffled order seeded by the request key.
+    private func loadCollectionHero(key: String?) async {
+        guard let key else {
+            if !collectionHeroItems.isEmpty { collectionHeroItems = [] }
+            return
+        }
+        let sources = Array(collectionHeroFolders(in: visibleSections)
+            .flatMap(\.sources)
+            .prefix(TVHomeGridLayout.collectionHeroSourceLimit))
+        let profileID = contentIdentity.profileId
+        let resolver = CollectionSourceResolver(
+            repository: repository,
+            settings: ProfileSettings.store(for: profileID)
+        )
+        let results: [[NuvioMeta]] = await withTaskGroup(of: (Int, [NuvioMeta]).self) { group in
+            for (index, source) in sources.enumerated() {
+                group.addTask {
+                    let page = try? await resolver.browse(source, cursor: 0)
+                    return (index, Array((page?.items ?? []).prefix(TVHomeGridLayout.collectionHeroSourceItemLimit)))
+                }
+            }
+            var byIndex: [Int: [NuvioMeta]] = [:]
+            for await (index, items) in group { byIndex[index] = items }
+            return sources.indices.map { byIndex[$0] ?? [] }
+        }
+        guard !Task.isCancelled, collectionHeroRequestKey == key else { return }
+        var merged: [NuvioMeta] = []
+        var seen: Set<String> = []
+        let longest = results.map(\.count).max() ?? 0
+        for position in 0..<longest {
+            for items in results where position < items.count {
+                if seen.insert(items[position].homeTitleIdentity).inserted {
+                    merged.append(items[position])
+                }
+            }
+        }
+        var generator = TVHomeSeededGenerator(seed: UInt64(truncatingIfNeeded: key.hashValueStable))
+        merged.shuffle(using: &generator)
+        collectionHeroItems = Array(merged.prefix(TVHomeGridLayout.heroPageLimit))
     }
 
     private func landscapeFocusedId(for sectionId: String) -> String? {
@@ -14912,7 +15942,9 @@ struct TVHomeView: View {
     /// Catalog title focus: card strip + row offset are immediate; hero/backdrop
     /// publish only after the settle delay (and cancel if focus moves again).
     private func settleCatalogFocus(on meta: NuvioMeta, in sectionId: String) {
-        settledRowIndex = focusedRowIndex
+        if !TVAppHome.isActive(homeLayout) {
+            settledRowIndex = focusedRowIndex
+        }
         if isActive && !isFullScreenOverlayPresented {
             collectionHome?.prefetchHeroLogos(rowID: sectionId, near: meta)
         }
@@ -14925,7 +15957,9 @@ struct TVHomeView: View {
     /// Collection folder focus: same freeze as catalog — keep previous hero art
     /// until the user rests on a folder card.
     private func settleFolderFocus(_ folder: TVCollectionFolderItem, in sectionId: String) {
-        settledRowIndex = focusedRowIndex
+        if !TVAppHome.isActive(homeLayout) {
+            settledRowIndex = focusedRowIndex
+        }
         focusWork.pendingFocusedMeta = nil
         focusWork.pendingFocusedFolder = folder
         focusWork.pendingSectionId = sectionId
@@ -14962,10 +15996,12 @@ struct TVHomeView: View {
                 orderedSectionIDs: visibleSections.map(\.id)
             )
 
+            let isTVApp = TVAppHome.isActive(homeLayout)
             if hasFolderPending {
                 guard let folder = focusWork.pendingFocusedFolder,
                       folder.id == targetFolderId,
                       focusWork.pendingSectionId == targetSectionId else { return }
+                guard !isTVApp else { return }
                 // The section is part of the hero state: Continue Watching can
                 // change the episode line and description for the same title.
                 // Publish it with the settled card, not with the first focus
@@ -14993,31 +16029,37 @@ struct TVHomeView: View {
             let settledMeta = cachedEnrichedHeroMeta(for: prepared)
             focusWork.pendingFocusedMeta = settledMeta
 
-            // Leaving a folder hero: clear only after settle so backdrop stays frozen.
-            focusedSectionId = targetSectionId
-            if focusedCollectionFolder != nil {
-                focusedCollectionFolder = nil
-            }
-            if focusedMeta?.id != settledMeta.id
-                || (focusedMeta?.backgroundUrl == nil && settledMeta.backgroundUrl != nil) {
-                focusedMeta = settledMeta
-            }
+            if !isTVApp {
+                // Leaving a folder hero: clear only after settle so backdrop stays frozen.
+                focusedSectionId = targetSectionId
+                if focusedCollectionFolder != nil {
+                    focusedCollectionFolder = nil
+                }
+                if focusedMeta?.id != settledMeta.id
+                    || (focusedMeta?.backgroundUrl == nil && settledMeta.backgroundUrl != nil) {
+                    focusedMeta = settledMeta
+                }
 
-            TVHomeDebugTrace.log(
-                "hero.publish section=\(targetSectionId) meta=\(settledMeta.id) "
-                    + "enrich=\(settledMeta.needsHeroMetadataEnrichment) "
-                    + "elapsedMs=\(TVHomeDebugTrace.elapsedMilliseconds(since: started))"
-            )
+                TVHomeDebugTrace.log(
+                    "hero.publish section=\(targetSectionId) meta=\(settledMeta.id) "
+                        + "enrich=\(settledMeta.needsHeroMetadataEnrichment) "
+                        + "elapsedMs=\(TVHomeDebugTrace.elapsedMilliseconds(since: started))"
+                )
+            }
 
             guard isActive, !isFullScreenOverlayPresented else {
-                heroBackdropEnrichmentPendingMetaID = nil
+                if !isTVApp {
+                    heroBackdropEnrichmentPendingMetaID = nil
+                }
                 return
             }
-            heroBackdropEnrichmentPendingMetaID = Self.shouldDeferPosterBackdropFallback(
-                for: settledMeta,
-                in: targetSectionId
-            ) ? settledMeta.id : nil
-            if focusWork.isWithinStartupGrace || isFastScrolling {
+            if !isTVApp {
+                heroBackdropEnrichmentPendingMetaID = Self.shouldDeferPosterBackdropFallback(
+                    for: settledMeta,
+                    in: targetSectionId
+                ) ? settledMeta.id : nil
+            }
+            if focusWork.isWithinStartupGrace || activeIsFastScrolling {
                 focusWork.deferredPostGraceSettledWork = true
                 return
             }
@@ -15050,7 +16092,7 @@ struct TVHomeView: View {
     private func triggerDeferredSettledPrefetchIfReady() {
         guard focusWork.deferredPostGraceSettledWork,
               !focusWork.isWithinStartupGrace,
-              !isFastScrolling,
+              !activeIsFastScrolling,
               isActive,
               !isFullScreenOverlayPresented,
               focusWork.pendingFocusedFolder == nil,
@@ -15066,26 +16108,31 @@ struct TVHomeView: View {
     private func runSettledPrefetchAndEnrichment(for settledMeta: NuvioMeta, in sectionId: String) {
         guard isActive,
               !isFullScreenOverlayPresented,
-              !isFastScrolling,
+              !activeIsFastScrolling,
               !focusWork.isWithinStartupGrace else {
             focusWork.deferredPostGraceSettledWork = true
             return
         }
 
+        let isTVApp = TVAppHome.isActive(homeLayout)
         // Third-party catalog responses are often intentionally compact and omit
         // runtime/status and shelf artwork; full `/meta` also warms Details cache.
-        if settledMeta.needsHeroMetadataEnrichment {
+        if isTVApp {
+            warmSettledDetailsMetadataIfNeeded(settledMeta)
+        } else if settledMeta.needsHeroMetadataEnrichment {
             enrichSettledCatalogMeta(settledMeta, in: sectionId)
         } else {
             warmSettledDetailsMetadataIfNeeded(settledMeta)
         }
 
         let sectionsSnapshot = visibleSections
-        scheduleRowHeroRatingsPrefetchIfNeeded(
-            sectionId: sectionId,
-            focusedMetaID: settledMeta.id,
-            sectionsSnapshot: sectionsSnapshot
-        )
+        if !isTVApp {
+            scheduleRowHeroRatingsPrefetchIfNeeded(
+                sectionId: sectionId,
+                focusedMetaID: settledMeta.id,
+                sectionsSnapshot: sectionsSnapshot
+            )
+        }
         scheduleAdjacentCardPrefetch(
             settledMeta: settledMeta,
             sectionId: sectionId,
@@ -15134,7 +16181,7 @@ struct TVHomeView: View {
             guard !Task.isCancelled,
                   isActive,
                   !isFullScreenOverlayPresented,
-                  !isFastScrolling,
+                  !activeIsFastScrolling,
                   !focusWork.isWithinStartupGrace,
                   focusWork.pendingSectionId == sectionId else { return }
             focusWork.lastRatingsPrefetchedSectionID = prefetchKey
@@ -15696,21 +16743,34 @@ struct TVHomeView: View {
         let delta = now - focusWork.lastFocusTransitionTime
         focusWork.lastFocusTransitionTime = now
         let deltaMs = String(format: "%.1f", delta * 1000)
+        let usesTVApp = TVAppHome.usesSystemVerticalScroll(homeLayout)
         if delta > 0 && delta <= 0.28 {
-            if !isFastScrolling {
+            if usesTVApp {
+                if !focusWork.tvAppIsFastScrolling {
+                    focusWork.tvAppIsFastScrolling = true
+                    store.suspendMainHomePublicationForFastScrolling = true
+                    focusWork.cancelPrefetchWork()
+                    TVHomeDebugTrace.log("⚡️ [FAST_SCROLL_ENTER] delta=\(deltaMs)ms -> tvAppIsFastScrolling=true")
+                }
+            } else if !isFastScrolling {
                 isFastScrolling = true
                 store.suspendMainHomePublicationForFastScrolling = true
                 focusWork.cancelPrefetchWork()
                 TVHomeDebugTrace.log("⚡️ [FAST_SCROLL_ENTER] delta=\(deltaMs)ms -> isFastScrolling=true")
             }
         }
-        TVHomeDebugTrace.log("🕹 [FOCUS_TRANSITION] delta=\(deltaMs)ms isFastScrolling=\(isFastScrolling)")
+        TVHomeDebugTrace.log("🕹 [FOCUS_TRANSITION] delta=\(deltaMs)ms isFastScrolling=\(activeIsFastScrolling)")
         focusWork.fastScrollSettleTask?.cancel()
         focusWork.fastScrollSettleTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
             TVHomeDebugTrace.log("🏁 [FAST_SCROLL_SETTLE] 180ms rest -> isFastScrolling=false")
-            self.isFastScrolling = false
+            if TVAppHome.usesSystemVerticalScroll(self.homeLayout) {
+                self.focusWork.tvAppIsFastScrolling = false
+                self.flushPendingTVAppBeyondFirstRow()
+            } else {
+                self.isFastScrolling = false
+            }
             self.store.suspendMainHomePublicationForFastScrolling = false
             self.triggerDeferredSettledPrefetchIfReady()
         }
@@ -15835,6 +16895,7 @@ struct TVHomeView: View {
 
     nonisolated private static func prepareContinueWatchingPayload(
         sourceItems: [ContinueWatchingItem],
+        premieres: [ContinueWatchingItem],
         plexMergeInput: PlexContinueWatchingMerge.MergeInput,
         hideUnreleased: Bool,
         showUnairedNextUp: Bool,
@@ -15848,7 +16909,7 @@ struct TVHomeView: View {
         completedLedgerEpisodeKeysByContentID: [String: Set<String>]
     ) -> PreparedContinueWatchingPayload {
         let preparedPlex = PlexContinueWatchingMerge.prepareMerge(
-            into: sourceItems,
+            into: sourceItems.filter { !$0.isLibraryPremiere },
             input: plexMergeInput
         ) { item in
             isContinueWatchingItemVisible(
@@ -15857,7 +16918,12 @@ struct TVHomeView: View {
                 showUnairedNextUp: showUnairedNextUp
             )
         }
-        let rawItems = preparedPlex.merged
+        let visiblePremieres = premieres.filter {
+            isContinueWatchingItemVisible($0, hideUnreleased: hideUnreleased, showUnairedNextUp: showUnairedNextUp)
+        }
+        let rawItems = LibraryPremieres.merging(
+            visiblePremieres, into: preparedPlex.merged, showUnaired: showUnairedNextUp
+        )
         let origins = computeContinueWatchingOrigins(
             for: rawItems,
             profileID: originProfileID,
@@ -16042,6 +17108,7 @@ struct TVHomeView: View {
             && ProfileSettings.activeProfileID == contentIdentity.profileId
         let prepared = Self.prepareContinueWatchingPayload(
             sourceItems: sourceItems,
+            premieres: libraryPremieres,
             plexMergeInput: PlexContinueWatchingMerge.captureMergeInput(),
             hideUnreleased: hideUnreleased,
             showUnairedNextUp: showUnairedNextUp,
@@ -16161,6 +17228,7 @@ struct TVHomeView: View {
 
             let identity = contentIdentity
             let pagedCount = ContinueWatchingBuilder.pagedItems.count
+            let premieres = libraryPremieres
             let memoryOnlyPagedItems = ContinueWatchingBuilder.memoryOnlyPagedItems
             let plexMergeInput = PlexContinueWatchingMerge.captureMergeInput()
             let hideUnreleased = self.hideUnreleased
@@ -16210,6 +17278,7 @@ struct TVHomeView: View {
                 )
                 let prepared = Self.prepareContinueWatchingPayload(
                     sourceItems: visibleItems,
+                    premieres: premieres,
                     plexMergeInput: plexMergeInput,
                     hideUnreleased: hideUnreleased,
                     showUnairedNextUp: showUnairedNextUp,
@@ -17008,7 +18077,8 @@ extension TVHomeView {
                         for: $0,
                         serverAccessByID: serverAccessByID,
                         episodeTitleTemplate: episodeTitleTemplate,
-                        locale: locale
+                        locale: locale,
+                        includeDetails: false
                     )
                 }
             guard !metas.isEmpty else { return nil }
@@ -17393,6 +18463,52 @@ enum TVHomeCatalogOrder {
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(map) else { return }
         _ = HomeCatalogPayloadStore.write(data, forKey: SettingsKey.homeCatalogAddonManifestOrder, in: settings)
+    }
+
+    /// Settings → Home Catalogs → Reset to Default. Shows hidden catalog and
+    /// collection rows again, turns Show Add-on Catalogs back on, brings back
+    /// deleted rows and drops the row order saved on this Apple TV. Add-ons,
+    /// collections, the account's own order and custom names are kept.
+    static func resetToDefaults() {
+        // Off, this switch hides every add-on catalog row at once.
+        ProfileSettings.current.removeObject(forKey: SettingsKey.homeAddonCatalogsVisible)
+        // Collections go through the pending journal, so an account pull
+        // that lands before the push cannot hide them again.
+        for id in disabledCollectionIds() {
+            setCollectionEnabled(id, isEnabled: true)
+        }
+        // Rows turned on by hand stay on: the reset only shows rows.
+        HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogDisabled)
+        HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogDeleted)
+        HomeCatalogPayloadStore.remove(forKey: SettingsKey.homeCatalogOrder)
+
+        let accountOrder = syncedCatalogOrderIndex()
+        if accountOrder.isEmpty {
+            // No account order to fall back to: Home records its rows again
+            // in their natural order.
+            let storageKey = snapshotStorageKey(for: ProfileSettings.current)
+            LargePayloadStore.remove(key: storageKey, directory: snapshotDirectoryName)
+            invalidateSnapshotCache(for: storageKey)
+        } else {
+            // The catalog push sends the recorded rows in their recorded
+            // order. Put the rows the account knows back in the account's
+            // order first, or the push would send the dropped order to it.
+            let rows = snapshotRows()
+            func accountIndex(_ row: SnapshotRow) -> Int? {
+                accountOrder[row.settingsKey ?? sectionOrderKey(row.id)]
+            }
+            var known = rows.filter { accountIndex($0) != nil }
+                .sorted { (accountIndex($0) ?? 0) < (accountIndex($1) ?? 0) }
+                .makeIterator()
+            let reordered = rows.map { row in
+                accountIndex(row) == nil ? row : (known.next() ?? row)
+            }
+            if reordered != rows {
+                writeSnapshotRows(reordered)
+            }
+        }
+        NotificationCenter.default.post(name: changedNotification, object: nil)
+        NotificationCenter.default.post(name: snapshotChangedNotification, object: nil)
     }
 
     static func syncedOrder() -> [String] {
@@ -19108,6 +20224,14 @@ enum TVHomeStartupFocus {
         return focusedCard == firstFocusCard && sinceHomeAppeared <= lateHeroLimit
     }
 
+    /// The hero's titles came and pushed the rows down: Home scrolls to the row that has focus.
+    /// Not when the hero is about to take focus, behind the launch cover, before anything had
+    /// focus or as a late hero: that scroll went on after the hero took it, and left Play in
+    /// focus with the logo above the screen.
+    static func keepsRowUnderHero(coverGivesHeroFocus: Bool, hadFocus: Bool, lateHeroTakesFocus: Bool) -> Bool {
+        !coverGivesHeroFocus && hadFocus && !lateHeroTakesFocus
+    }
+
     /// Home holds the launch cover for its first rows. In the row layouts Home is loaded once
     /// its rows are known, while the first of them are still being fetched, so the cover
     /// lifted on their placeholders and the rows filled in afterwards, in view.
@@ -20763,6 +21887,7 @@ enum AppCacheManager {
         BackdropImageCache.shared.purge()
         HomeHeroRatingsCache.shared.clear()
         await PersonProfileImageCache.shared.purge()
+        StreamBadgeImageStore.shared.clear()
 
         // 2. Wipe catalog order & snapshots
         TVHomeCatalogOrder.clearOrder()
@@ -20779,6 +21904,7 @@ enum AppCacheManager {
         await CalendarTitleCache.shared.clear()
         await CalendarTvmazeCache.shared.clear()
         await CalendarSimklCache.shared.clear()
+        await AniListService.clearCache()
 
         // 4. Notify Home to reset loaded rows and reload
         NotificationCenter.default.post(name: didClearCacheNotification, object: nil)
@@ -20827,7 +21953,7 @@ struct TVCollectionFolderHeroView: View, Equatable {
     }
 
     private var heroHeight: CGFloat {
-        homeLayout == "Compact" ? 390 : 500
+        homeLayout == "Compact" ? 420 : 500
     }
 
     var body: some View {
@@ -20886,7 +22012,15 @@ struct TVHeroView: View {
     @AppStorage(SettingsKey.revealNextEpisodeSpoilers) private var revealNextEpisodeSpoilers = false
 
     private var heroHeight: CGFloat {
-        homeLayout == "Compact" ? 390 : 500
+        homeLayout == "Compact" ? 420 : 500
+    }
+
+    /// Compact's hero is shorter: its logo gives up the room the progress line or the name
+    /// under it takes, so it stays below the sidebar's button and the top navigation bar.
+    private func logoMaxHeight(hasNameBelow: Bool) -> CGFloat {
+        guard homeLayout == "Compact" else { return hasNameBelow ? 100 : 136 }
+        if hasNameBelow { return 58 }
+        return continueItem == nil ? 136 : 90
     }
 
     private var isContinueItemCurrentlyWatching: Bool {
@@ -20928,7 +22062,7 @@ struct TVHeroView: View {
         let nameBelow = meta.logoUrl == nil ? nil : AniListMetaBuilder.nameUnderLogo(meta)
         VStack(alignment: .leading, spacing: 18) {
             if let logoUrl = meta.logoUrl {
-                CachedHeroLogo(url: logoUrl, title: meta.name, nameBelow: nameBelow, logoMaxHeight: nameBelow == nil ? 136 : 100)
+                CachedHeroLogo(url: logoUrl, title: meta.name, nameBelow: nameBelow, logoMaxHeight: logoMaxHeight(hasNameBelow: nameBelow != nil))
                     .layoutPriority(nameBelow == nil ? 0 : 1)
             } else {
                 Text(meta.name)
@@ -20945,7 +22079,9 @@ struct TVHeroView: View {
                     .foregroundColor(.white.opacity(contrast.secondaryTextOpacity(0.66)))
             }
 
-            if let description = heroDescription {
+            // Compact has no room left for it under both a name and a progress line.
+            if let description = heroDescription,
+               homeLayout != "Compact" || nameBelow == nil || continueItem == nil {
                 if isHeroDescriptionSpoilerHidden {
                     Text(description)
                         .font(.appFont(size: 24, weight: .regular))
@@ -20968,7 +22104,7 @@ struct TVHeroView: View {
         }
         .foregroundColor(.white)
         .padding(.leading, leadingPadding)
-        .padding(.top, homeLayout == "Compact" ? 82 : 140)
+        .padding(.top, homeLayout == "Compact" ? 120 : 140)
         .padding(.bottom, TVHomeLayout.heroBottomPadding)
         .frame(height: heroHeight, alignment: .bottomLeading)
     }
@@ -21598,6 +22734,54 @@ enum TVHeroTrailerPreviewTiming {
     }
 }
 
+/// The hero slideshow's countdown to its next slide: when it runs, and its loop.
+enum TVHeroSlideshowCountdown {
+    /// The hero stays mounted while Home is scrolled past it. Grid View brings a focused
+    /// card's catalog to the top of the screen; TV App and Desktop keep the hero showing
+    /// above their first row.
+    static func isHeroInView(layout: String, holdsPage: Bool, focusedSectionID: String?, in sections: [TVHomeSection]) -> Bool {
+        holdsPage || (TVHomeLayout.showsOneRowPerCatalog(layout)
+            && TVGridHeroUpwardEntry.allowsUpwardEntry(focusedSectionID: focusedSectionID, in: sections))
+    }
+
+    static func isEligible(
+        isInView: Bool, isPlaybackAllowed: Bool, isSceneActive: Bool, itemCount: Int,
+        trailersEnabled: Bool, isAnyFocused: Bool, isTrailerUnavailable: Bool
+    ) -> Bool {
+        isInView && isPlaybackAllowed && isSceneActive && itemCount > 1
+            && (!trailersEnabled || !isAnyFocused || isTrailerUnavailable)
+    }
+
+    @MainActor
+    static func run(
+        model: TVHeroSliderProgressModel,
+        isEligible: () -> Bool,
+        now: () -> Double = { CACurrentMediaTime() },
+        sleep: (Double) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
+        advance: () -> Void
+    ) async {
+        model.setCountdownProgress(0)
+        guard isEligible() else { return }
+
+        let startTime = now()
+        while !Task.isCancelled {
+            let elapsed = max(0, now() - startTime)
+            model.setCountdownProgress(elapsed / 10)
+            guard elapsed < 10 else {
+                guard !Task.isCancelled, isEligible() else { return }
+                advance()
+                return
+            }
+
+            do {
+                try await sleep(0.25)
+            } catch {
+                return
+            }
+        }
+    }
+}
+
 private struct AppleTvPageSlider: View {
     let totalCount: Int
     let selectedIndex: Int
@@ -21687,13 +22871,20 @@ private struct TVGridHeroSlideshowView: View {
     let onInitialFocusRequested: () -> Void
     let onPlay: (NuvioMeta) -> Void
     var backdropBleed: CGFloat = 0
+    /// Desktop: the art moves at about a third of the page's speed as Home
+    /// scrolls, and stays inside the hero, as the desktop app's hero does.
+    var parallax: Bool = false
     /// Shared Apple TV-style hero slideshow for Grid View and TV App: the hero has focus, or had
     /// it last (the sidebar opened from it), so its art fills the screen behind the first row.
     /// Once a row takes focus, the art ends above that row.
     /// Home changes it with the animation of the page scroll it goes with, so the art's edge
     /// and the dots move with the page.
     var holdsPage: Bool = true
+    /// False once Home is scrolled past the hero: the slideshow then waits on its slide.
+    var isInView: Bool = true
+    var sectionIDs: [String] = []
     var shouldAllowUpwardEntry: () -> Bool = { true }
+    var onTextFrameChange: ((CGRect) -> Void)? = nil
     var onBlockedUpwardEntry: (() -> Void)? = nil
     var onFocusChange: ((Bool) -> Void)? = nil
     let onSelect: (NuvioMeta) -> Void
@@ -21710,6 +22901,7 @@ private struct TVGridHeroSlideshowView: View {
 
     @AppStorage(SettingsKey.amoled) private var amoled = false
     @AppStorage(SettingsKey.bodyColor) private var bodyColor = SettingsBackground.charcoal.rawValue
+    @Environment(\.layoutDirection) private var layoutDirection
     @AppStorage(SettingsKey.trailersEnabled) private var trailersEnabled = true
     @AppStorage(SettingsKey.trailerDelay) private var trailerDelay = 7
     @AppStorage(SettingsKey.trailerSound) private var trailerSound = false
@@ -21782,9 +22974,11 @@ private struct TVGridHeroSlideshowView: View {
     }
 
     private var isFallbackCountdownEligible: Bool {
-        isPlaybackAllowed && scenePhase == .active && items.count > 1
-            && (!trailersEnabled || !isAnyFocused
-                || unavailableTrailerPreviewIdentity == currentTrailerPreviewIdentity)
+        TVHeroSlideshowCountdown.isEligible(
+            isInView: isInView, isPlaybackAllowed: isPlaybackAllowed, isSceneActive: scenePhase == .active,
+            itemCount: items.count, trailersEnabled: trailersEnabled, isAnyFocused: isAnyFocused,
+            isTrailerUnavailable: unavailableTrailerPreviewIdentity == currentTrailerPreviewIdentity
+        )
     }
 
     private var fallbackCountdownTaskIdentity: String {
@@ -21898,6 +23092,7 @@ private struct TVGridHeroSlideshowView: View {
                 placeholder: background,
                 alignment: .top
             )
+            .modifier(TVGridHeroParallax(isOn: parallax))
 
             #if os(tvOS)
             let previewIdentity = currentTrailerPreviewIdentity ?? trailerPreviewIdentity(for: item)
@@ -21943,6 +23138,7 @@ private struct TVGridHeroSlideshowView: View {
                     }
                 )
                 .id(previewIdentity)
+                .modifier(TVGridHeroParallax(isOn: parallax))
                 .task(id: "\(previewIdentity)|\(activeTrailerPreviewIdentity == previewIdentity)|\(readyTrailerPreviewIdentity == previewIdentity)") {
                     await enforceTrailerRenderReadinessTimeout(for: previewIdentity)
                 }
@@ -22023,6 +23219,7 @@ private struct TVGridHeroSlideshowView: View {
                     .frame(height: Self.artHeight, alignment: .top)
                     .mask(alignment: .top) {
                         // A straight bottom edge, above the first row once a row has focus.
+                        // Desktop's lagging art stays inside it too.
                         Rectangle()
                             .frame(height: visibleArtHeight)
                             .padding(.horizontal, -backdropBleed - 200)
@@ -22198,24 +23395,8 @@ private struct TVGridHeroSlideshowView: View {
 
     @MainActor
     private func runFallbackCountdown() async {
-        sliderProgressModel.setCountdownProgress(0)
-        guard isFallbackCountdownEligible else { return }
-
-        let startTime = CACurrentMediaTime()
-        while !Task.isCancelled {
-            let elapsed = max(0, CACurrentMediaTime() - startTime)
-            sliderProgressModel.setCountdownProgress(elapsed / 10)
-            guard elapsed < 10 else {
-                guard !Task.isCancelled, isFallbackCountdownEligible else { return }
-                setIndex((index + 1) % items.count)
-                return
-            }
-
-            do {
-                try await Task.sleep(nanoseconds: 250_000_000)
-            } catch {
-                return
-            }
+        await TVHeroSlideshowCountdown.run(model: sliderProgressModel, isEligible: { isFallbackCountdownEligible }) {
+            setIndex((index + 1) % items.count)
         }
     }
 
@@ -22308,6 +23489,11 @@ private struct TVGridHeroSlideshowView: View {
         }
         .animation(.easeInOut(duration: 0.28), value: item.id)
         .frame(maxWidth: 960, alignment: .leading)
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named(TVHomeVerticalScroll.space))
+        } action: { frame in
+            onTextFrameChange?(frame)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         // Sits 34 pt (24 spacing + 10 top padding) above the 64 pt buttons ending at y 772.
         .padding(.bottom, TVAppHeroButtonLook.side + 34 + 58)
@@ -22320,28 +23506,29 @@ private struct TVGridHeroSlideshowView: View {
         // dynamic ID so both focus and button positions stay stationary across slide changes.
         Group {
             #if os(tvOS)
+            let leadingArrow: GridHeroArrow = layoutDirection == .rightToLeft ? .right : .left
+            let trailingArrow: GridHeroArrow = layoutDirection == .rightToLeft ? .left : .right
             GridHeroActionFocusBoundary(
                 shouldConsumeArrow: { arrow in
                     let target = nativeFocusTracker.currentTarget ?? focusedTarget
-                    switch arrow {
-                    case .left:
+                    if arrow == leadingArrow {
                         return target == .play
                             || target == .leadingTrap
                             || (target == .watchlist && currentPlayTarget?.isPlayable == false)
-                    case .right:
+                    } else if arrow == trailingArrow {
                         return (target == .next || target == .trailingTrap) && items.count > 1
                     }
+                    return false
                 },
                 onArrowPress: { arrow in
-                    switch arrow {
-                    case .left:
+                    if arrow == leadingArrow {
                         if items.count > 1 {
                             setIndex((index - 1 + items.count) % items.count)
                         }
                         focusedTarget = items.count == 1 && currentPlayTarget?.isPlayable == false
                             ? .watchlist
                             : .play
-                    case .right:
+                    } else if arrow == trailingArrow {
                         guard items.count > 1 else { return }
                         setIndex((index + 1) % items.count)
                         focusedTarget = .next
@@ -22409,6 +23596,16 @@ private struct TVGridHeroSlideshowView: View {
             } else if let badge = item.statusBadgeLabel, !badge.isEmpty {
                 heroBadge(badge)
             }
+
+            CatalogQualityHeroBadgeView(
+                meta: item,
+                fontSize: 16,
+                horizontalPadding: 6,
+                verticalPadding: 2,
+                cornerRadius: 4,
+                textOpacity: 0.95,
+                borderOpacity: 0.8
+            )
         }
         .shadow(color: .black.opacity(0.6), radius: 4, y: 2)
     }
@@ -22508,7 +23705,7 @@ private struct TVGridHeroSlideshowView: View {
                     setIndex((index + 1) % items.count)
                 } label: {
                     TVAppHeroButtonLabel(
-                        systemName: "chevron.right",
+                        systemName: "chevron.forward",
                         kind: .chevron,
                         isFocused: focusedTarget == .next
                     )
@@ -22567,6 +23764,34 @@ private struct TVGridHeroSlideshowView: View {
         withAnimation(.easeInOut(duration: 0.30)) {
             selectedIndex = newIndex
         }
+    }
+}
+
+extension TVGridHeroSlideshowView: Equatable {
+    static func == (lhs: TVGridHeroSlideshowView, rhs: TVGridHeroSlideshowView) -> Bool {
+        guard lhs.isPlaybackAllowed == rhs.isPlaybackAllowed,
+              lhs.profileID == rhs.profileID,
+              lhs.catalogRevision == rhs.catalogRevision,
+              lhs.selectedIndex == rhs.selectedIndex,
+              lhs.focusRequestGeneration == rhs.focusRequestGeneration,
+              lhs.shouldRequestInitialFocus == rhs.shouldRequestInitialFocus,
+              lhs.backdropBleed == rhs.backdropBleed,
+              lhs.parallax == rhs.parallax,
+              lhs.holdsPage == rhs.holdsPage,
+              lhs.isInView == rhs.isInView,
+              lhs.sectionIDs == rhs.sectionIDs,
+              lhs.items.count == rhs.items.count
+        else { return false }
+
+        return lhs.items.elementsEqual(rhs.items, by: { a, b in
+            a.id == b.id
+                && a.name == b.name
+                && a.backgroundUrl == b.backgroundUrl
+                && a.landscapePosterUrl == b.landscapePosterUrl
+                && a.posterUrl == b.posterUrl
+                && a.logoUrl == b.logoUrl
+                && a.type == b.type
+        })
     }
 }
 
@@ -22719,6 +23944,7 @@ struct TVHeroMetaLine: View {
     @State private var heroRatingConfigurationIdentity = AddonRatingsService.heroRatingsConfigurationIdentity()
     @State private var heroRatingConfigurationRevision = 0
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.cardAppearance) private var cardAppearance
 
     private var isEpisodeRatingsEnabled: Bool {
         AddonRatingsService.episodeRatingsChoice() != "None"
@@ -22813,7 +24039,7 @@ struct TVHeroMetaLine: View {
         let hasPrimary = !primaryValues.isEmpty
 
         Group {
-            if hasPrimary || showSecondLine {
+            if hasPrimary || showSecondLine || cardAppearance.catalogQualityBadges {
                 VStack(alignment: .leading, spacing: 10) {
                     if hasPrimary {
                         Text(primaryValues.joined(separator: "  •  "))
@@ -22823,7 +24049,29 @@ struct TVHeroMetaLine: View {
                     }
 
                     // Status metadata stays visible when ratings are disabled.
-                    if showSecondLine {
+                    if cardAppearance.catalogQualityBadges {
+                        CatalogQualityHeroRow(
+                            meta: meta,
+                            hasStaticContent: showSecondLine,
+                            minHeight: homeHeroRatingsEnabled ? 34 : nil
+                        ) {
+                            if let badge {
+                                Text(badge)
+                                    .font(.appFont(size: 17, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.88))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .stroke(Color.white.opacity(0.45), lineWidth: 1.5)
+                                    )
+                            }
+
+                            if homeHeroRatingsEnabled {
+                                TvHeroRatingsRow(badges: ratingBadges, iconHeight: 26, fontSize: 22)
+                            }
+                        }
+                    } else if showSecondLine {
                         HStack(spacing: 14) {
                             if let badge {
                                 Text(badge)
@@ -23048,5 +24296,27 @@ extension String {
             index += n
         }
         return lines.joined(separator: "\n")
+    }
+}
+
+
+/// The Desktop hero's art keeps 38% of Home's scroll, as in NuvioDesktop
+/// (DESKTOP_HERO_SCROLL_PARALLAX), so it moves back down by the other 62%. As a visual
+/// effect, it moves without the hero being drawn again for every frame of the scroll.
+struct TVGridHeroParallax: ViewModifier {
+    /// The scroll view's own space: in the space of the content it scrolls, the art never moves.
+    nonisolated static let scrollSpace = "home-grid-scroll"
+
+    let isOn: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isOn {
+            content.visualEffect { art, proxy in
+                art.offset(y: max(0, -proxy.frame(in: .named(Self.scrollSpace)).minY) * 0.62)
+            }
+        } else {
+            content
+        }
     }
 }

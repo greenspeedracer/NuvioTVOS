@@ -74,7 +74,9 @@ struct NetflixSearchView: View {
     let detailsDidDisappearGeneration: UInt
     let isActive: Bool
     let onContentClick: (String, String) -> Void
+    var onPersonClick: ((TmdbPersonMetadata) -> Void)? = nil
     var onLongPress: ((NuvioMeta) -> Void)? = nil
+    let onCardRedraw: ((String) -> Void)?
     @Environment(\.cardAppearance) private var cardAppearance
     private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
 
@@ -130,6 +132,8 @@ struct NetflixSearchView: View {
     @State private var searchPresented = true
     @State private var linearKeyboardExpandedHeight: CGFloat = 220
     @State private var resultFocusGeneration = 0
+    /// The results without unreleased titles, worked out once per results list.
+    @State private var resultsMemo: ReleasedTitlesMemo
     @Environment(\.isEnabled) private var isEnabled
     @AppStorage(SettingsKey.amoled) private var amoled = false
     @AppStorage(SettingsKey.bodyColor) private var bodyColor = SettingsBackground.charcoal.rawValue
@@ -146,7 +150,10 @@ struct NetflixSearchView: View {
         detailsDidDisappearGeneration: UInt = 0,
         isActive: Bool = true,
         onContentClick: @escaping (String, String) -> Void,
-        onLongPress: ((NuvioMeta) -> Void)? = nil
+        onPersonClick: ((TmdbPersonMetadata) -> Void)? = nil,
+        onLongPress: ((NuvioMeta) -> Void)? = nil,
+        resultsMemo: ReleasedTitlesMemo = ReleasedTitlesMemo(),
+        onCardRedraw: ((String) -> Void)? = nil
     ) {
         _viewModel = StateObject(wrappedValue: viewModel)
         self.showDiscover = showDiscover
@@ -155,7 +162,10 @@ struct NetflixSearchView: View {
         self.detailsDidDisappearGeneration = detailsDidDisappearGeneration
         self.isActive = isActive
         self.onContentClick = onContentClick
+        self.onPersonClick = onPersonClick
         self.onLongPress = onLongPress
+        _resultsMemo = State(initialValue: resultsMemo)
+        self.onCardRedraw = onCardRedraw
     }
 
     var body: some View {
@@ -840,7 +850,7 @@ struct NetflixSearchView: View {
               !discoverOverlayTransitionActive,
               !isShowingBlockingLoading,
               viewModel.error == nil,
-              let firstResultID = visibleResults.first?.id else { return }
+              let firstFocusID = firstGridFocusID else { return }
 
         resultFocusGeneration &+= 1
         let generation = resultFocusGeneration
@@ -849,7 +859,7 @@ struct NetflixSearchView: View {
         resultsScrollTopGeneration &+= 1
 
         focusedTypeFilterID = nil
-        focusedItemID = "grid:\(firstResultID)"
+        focusedItemID = firstFocusID
 
         DispatchQueue.main.async {
             guard resultFocusGeneration == generation,
@@ -862,10 +872,20 @@ struct NetflixSearchView: View {
                   !discoverOverlayTransitionActive,
                   !isShowingBlockingLoading,
                   viewModel.error == nil,
-                  visibleResults.first?.id == firstResultID else { return }
+                  firstGridFocusID == firstFocusID else { return }
             focusedTypeFilterID = nil
-            focusedItemID = "grid:\(firstResultID)"
+            focusedItemID = firstFocusID
         }
+    }
+
+    private var firstGridFocusID: String? {
+        if viewModel.selectedType == .people {
+            return viewModel.peopleResults.first.map(SearchPersonCard.focusID(for:))
+        }
+        if shouldShowStrongPeopleRow, let firstPerson = viewModel.strongPeopleResults.first {
+            return SearchPersonCard.focusID(for: firstPerson)
+        }
+        return visibleResults.first.map { "grid:\($0.id)" }
     }
 
     private func transferRecentRowFocusToKeyboard() {
@@ -886,7 +906,7 @@ struct NetflixSearchView: View {
 
     private var typeFilterRow: some View {
         HStack(spacing: 16) {
-            ForEach(SearchContentType.allCases) { type in
+            ForEach(viewModel.availableTypes) { type in
                 GlassChip(
                     title: type.title,
                     isSelected: viewModel.selectedType == type,
@@ -899,13 +919,13 @@ struct NetflixSearchView: View {
 
             Spacer()
 
-            if viewModel.isLoading && !visibleResults.isEmpty {
+            if isShowingInlineLoading {
                 ProgressView()
                     .scaleEffect(0.85)
                     .tint(.white.opacity(0.6))
             }
 
-            if !visibleResults.isEmpty {
+            if currentResultCount > 0 {
                 Text(resultsCountLabel)
                     .font(.system(size: 22, weight: .medium))
                     .foregroundColor(.white.opacity(0.5))
@@ -918,7 +938,7 @@ struct NetflixSearchView: View {
                 if direction == .down, focusedTypeFilterID != nil {
                     transferFilterFocusToGridResults()
                 } else if direction == .left {
-                    let firstFilterID = SearchContentType.allCases.first.map { "type:\($0.rawValue)" }
+                    let firstFilterID = viewModel.availableTypes.first.map { "type:\($0.rawValue)" }
                     if focusedTypeFilterID == nil || focusedTypeFilterID == firstFilterID {
                         transferFocusToGridKeyboard()
                     }
@@ -933,18 +953,38 @@ struct NetflixSearchView: View {
     // MARK: - Results: text list + poster grid
 
     private var visibleResults: [NuvioMeta] {
-        guard hideUnreleased else { return viewModel.results }
-        return viewModel.results.filter { !ContentReleasePolicy.isUnreleased($0) }
+        resultsMemo.update(viewModel.results, revision: viewModel.resultsRevision, hideUnreleased: hideUnreleased)
+        return resultsMemo.titles
+    }
+
+    private var shouldShowStrongPeopleRow: Bool {
+        viewModel.selectedType == .all && !viewModel.strongPeopleResults.isEmpty
+    }
+
+    private var currentResultCount: Int {
+        viewModel.selectedType == .people ? viewModel.peopleResults.count : visibleResults.count
+    }
+
+    private var isShowingInlineLoading: Bool {
+        viewModel.selectedType == .people
+            ? (viewModel.isLoadingPeople && !viewModel.peopleResults.isEmpty)
+            : (viewModel.isLoading && !visibleResults.isEmpty)
     }
 
     private var isShowingBlockingLoading: Bool {
-        viewModel.isLoading && visibleResults.isEmpty
+        if viewModel.selectedType == .people {
+            return viewModel.isLoadingPeople && viewModel.peopleResults.isEmpty
+        }
+        return viewModel.isLoading && visibleResults.isEmpty && !shouldShowStrongPeopleRow
     }
 
-    private var visibleResultIDs: [String] { visibleResults.map(\.id) }
+    private var visibleResultIDs: [String] {
+        resultsMemo.update(viewModel.results, revision: viewModel.resultsRevision, hideUnreleased: hideUnreleased)
+        return resultsMemo.ids
+    }
 
     private var resultsCountLabel: String {
-        let count = visibleResults.count
+        let count = currentResultCount
         if count == 1 {
             return L10n.format("tvos_search_result_count_one", fallback: "%d result", count)
         }
@@ -953,17 +993,19 @@ struct NetflixSearchView: View {
 
     @ViewBuilder
     private var gridResultsBody: some View {
-        if isShowingBlockingLoading {
+        if viewModel.selectedType == .people {
+            peopleResultsContainer(isGridMode: true)
+        } else if isShowingBlockingLoading {
             centeredState {
                 ProgressView()
                     .scaleEffect(1.6)
                     .tint(.white)
             }
-        } else if let error = viewModel.error, visibleResults.isEmpty {
+        } else if let error = viewModel.error, visibleResults.isEmpty, !shouldShowStrongPeopleRow {
             centeredState {
                 messageState(icon: "wifi.exclamationmark", title: error)
             }
-        } else if visibleResults.isEmpty {
+        } else if visibleResults.isEmpty, !shouldShowStrongPeopleRow {
             let reason = viewModel.emptyStateReason ?? .noResults
             centeredState {
                 messageState(
@@ -971,6 +1013,25 @@ struct NetflixSearchView: View {
                     title: reason.title,
                     subtitle: reason.subtitle(for: viewModel.searchText)
                 )
+            }
+        } else if shouldShowStrongPeopleRow {
+            VStack(alignment: .leading, spacing: 20) {
+                SearchPeopleRow(
+                    people: viewModel.strongPeopleResults,
+                    externalFocus: $focusedItemID,
+                    overlayRestoreID: overlayRestoreItemID,
+                    onMove: { index, direction in
+                        if direction == .down, let firstID = visibleResults.first?.id {
+                            focusedItemID = "grid:\(firstID)"
+                        } else if index == 0, direction == .left {
+                            transferFocusToGridKeyboard()
+                        }
+                    },
+                    onSelect: handlePersonClick
+                )
+                if !visibleResults.isEmpty {
+                    resultsGrid
+                }
             }
         } else {
             resultsGrid
@@ -979,17 +1040,19 @@ struct NetflixSearchView: View {
 
     @ViewBuilder
     private var resultsBody: some View {
-        if isShowingBlockingLoading {
+        if viewModel.selectedType == .people {
+            peopleResultsContainer(isGridMode: false)
+        } else if isShowingBlockingLoading {
             centeredState {
                 ProgressView()
                     .scaleEffect(1.6)
                     .tint(.white)
             }
-        } else if let error = viewModel.error, visibleResults.isEmpty {
+        } else if let error = viewModel.error, visibleResults.isEmpty, !shouldShowStrongPeopleRow {
             centeredState {
                 messageState(icon: "wifi.exclamationmark", title: error)
             }
-        } else if visibleResults.isEmpty {
+        } else if visibleResults.isEmpty, !shouldShowStrongPeopleRow {
             let reason = viewModel.emptyStateReason ?? .noResults
             centeredState {
                 messageState(
@@ -998,6 +1061,29 @@ struct NetflixSearchView: View {
                     subtitle: reason.subtitle(for: viewModel.searchText)
                 )
             }
+        } else if shouldShowStrongPeopleRow {
+            VStack(alignment: .leading, spacing: 20) {
+                SearchPeopleRow(
+                    people: viewModel.strongPeopleResults,
+                    externalFocus: $focusedItemID,
+                    overlayRestoreID: overlayRestoreItemID,
+                    onMove: { index, direction in
+                        if direction == .down, let firstID = visibleResults.first?.id {
+                            focusedItemID = index < 2 ? "list:\(firstID)" : "grid:\(firstID)"
+                        } else if direction == .up {
+                            transferFirstRowFocusToAllFilter()
+                        }
+                    },
+                    onSelect: handlePersonClick
+                )
+                if !visibleResults.isEmpty {
+                    HStack(alignment: .top, spacing: NetflixSearchMetrics.columnGap) {
+                        resultsList
+                        resultsGrid
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         } else {
             HStack(alignment: .top, spacing: NetflixSearchMetrics.columnGap) {
                 resultsList
@@ -1005,6 +1091,88 @@ struct NetflixSearchView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    @ViewBuilder
+    private func peopleResultsContainer(isGridMode: Bool) -> some View {
+        if isShowingBlockingLoading {
+            centeredState {
+                ProgressView()
+                    .scaleEffect(1.6)
+                    .tint(.white)
+            }
+        } else if viewModel.peopleResults.isEmpty {
+            centeredState {
+                messageState(
+                    icon: "person.2.slash",
+                    title: L10n.string("search_people_empty_title", fallback: "No people found"),
+                    subtitle: L10n.format(
+                        "search_people_empty_subtitle",
+                        fallback: "No actors or crew matched “%@”.",
+                        viewModel.searchText
+                    )
+                )
+            }
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Color.clear
+                        .frame(height: 1)
+                        .id("netflix-search-grid-top")
+
+                    SearchPeopleGrid(
+                        people: viewModel.peopleResults,
+                        columnCount: isGridMode ? effectiveGridColumnCount : nil,
+                        externalFocus: $focusedItemID,
+                        overlayRestoreID: overlayRestoreItemID,
+                        onMove: { index, cols, direction in
+                            if isGridMode {
+                                if index % effectiveGridColumnCount == 0, direction == .left {
+                                    transferFocusToGridKeyboard()
+                                }
+                            } else if index < cols, direction == .up {
+                                transferFirstRowFocusToAllFilter()
+                            }
+                        },
+                        onSelect: handlePersonClick
+                    )
+                    .padding(.top, 12)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 40)
+                    .background(TVTopBarScrollAnchor(isActive: true))
+                }
+                .onChange(of: resultsScrollTopGeneration) { _, _ in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo("netflix-search-grid-top", anchor: .top)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .focusSection()
+            .defaultFocusIfAvailable($focusedItemID, defaultPersonFocusID)
+        }
+    }
+
+    private func handlePersonClick(_ person: TmdbPersonMetadata) {
+        let focusID = SearchPersonCard.focusID(for: person)
+        clearOverlayRestoreLeftPressState()
+        overlayRestoreGeneration &+= 1
+        overlayFocusRestoreStartedGeneration = nil
+        overlayFocusRestorationActive = true
+        suppressOverlayDismissalExit = true
+        overlayRestoreItemID = focusID
+        lastFocusedItemID = focusID
+        viewModel.commitCurrentSearch()
+        onPersonClick?(person)
+    }
+
+    private var defaultPersonFocusID: String? {
+        if shouldRestoreFocus,
+           let saved = lastFocusedItemID,
+           viewModel.peopleResults.contains(where: { SearchPersonCard.focusID(for: $0) == saved }) {
+            return saved
+        }
+        return viewModel.peopleResults.first.map(SearchPersonCard.focusID(for:))
     }
 
     private var resultsList: some View {
@@ -1105,7 +1273,8 @@ struct NetflixSearchView: View {
                             forceShowLabels: true,
                             onMove: { direction in
                                 handlePosterGridCardMove(index: index, colCount: colCount, direction: direction)
-                            }
+                            },
+                            onRedraw: onCardRedraw
                         ) {
                             clearOverlayRestoreLeftPressState()
                             overlayRestoreGeneration &+= 1
@@ -1121,6 +1290,18 @@ struct NetflixSearchView: View {
                             onContentClick(item.id, item.type)
                         }
                         .accessibilityIdentifier("netflix-search-result-\(focusID)")
+                        // Kept as it was while it shows the same, as in Native search. The lock for
+                        // putting focus back stays outside it.
+                        .cardSnapshot(GridCardSnapshotKey(
+                            meta: item,
+                            index: index,
+                            columns: colCount,
+                            mode: detectedKeyboardMode == .grid ? 1 : 0,
+                            retainsFocusAppearance: overlayRestoreItemID == focusID,
+                            width: NetflixSearchMetrics.scaledWidth(cardSizeScale),
+                            isScreenEnabled: isEnabled,
+                            isUnderFullScreenOverlay: isFullScreenOverlayPresented
+                        ))
                         .disabled(overlayRestoreItemID != nil && overlayRestoreItemID != focusID)
                         .background {
                             GeometryReader { geometry in

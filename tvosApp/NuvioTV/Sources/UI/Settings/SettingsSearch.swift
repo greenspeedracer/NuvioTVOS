@@ -6,9 +6,7 @@ import SwiftUI
 /// open. The presenting view carries `.settingsSearchPage(_:isPresented:)` for it.
 enum SettingsSearchPage: String, CaseIterable, Codable, Sendable {
     case customPosters
-    case homeCatalogOrder
-    case collections
-    case detailsSections
+    case cardDepth
     case streamList
     case streamBadges
     case trakt
@@ -21,20 +19,11 @@ enum SettingsSearchPage: String, CaseIterable, Codable, Sendable {
     case mal
     case kitsu
     case mdbList
-    case aiSubtitles
-    case surpriseMe
     case settingsAssistant
-    case addons
-    case plugins
-    case playerButtons
-    case inSightSections
-    case audioVideoProcessing
     case customFonts
     case subtitlePresets
     case sideloadUpdates
-    case aioStreams
     case usenetSettings
-    case pluginWebSetup
 }
 
 /// One setting (or group of settings) a search finds, as `scripts/generate_settings_search_index.py`
@@ -192,7 +181,8 @@ struct SettingsSearchIndex: Decodable, Sendable {
             if let info = pageInfo(page) { parts.append(info.localizedTitle) }
         }
         if let editor = entry.editor {
-            if let section = entry.focus?.localizedGroup, parts.last != section { parts.append(section) }
+            // The page may already be named after the group the row is in.
+            if let section = entry.focus?.localizedGroup, !parts.contains(section) { parts.append(section) }
             parts.append(editor.localizedTitle)
         }
         // A grouped page shows its groups as sections, so the group is named only for a setting
@@ -374,6 +364,11 @@ final class SettingsSearchNavigator: ObservableObject {
     @Published var returnsToResults = false
     /// A page the jump opened, asked to close: Back closed the one it opened inside it.
     @Published private(set) var closingPage: SettingsSearchPage?
+    /// The setting just changed builds the Settings page again: the new page goes back to it.
+    /// Nil once its row has the focus.
+    @Published private(set) var settingToReturnTo: SettingsSearchEntry?
+    /// Counts the returns: a row still asking for the focus for an earlier one leaves the new one alone.
+    private(set) var returnCount = 0
     /// Counts up when Back closed the pages the jump opened: Settings shows the results.
     @Published private(set) var resultsRequest = 0
 
@@ -423,6 +418,20 @@ final class SettingsSearchNavigator: ObservableObject {
         // A category already on screen never reports, so the jump gives up after a while.
         startWait(Self.categoryWait)
         askRowsAgain()
+    }
+
+    /// The setting with this title key is changing, and Settings is built again for it.
+    func returnAfterRebuild(to title: String) {
+        settingToReturnTo = WhatsNewSettings.searchEntry(title: title)
+        returnCount += 1
+    }
+
+    func isReturning(_ count: Int) -> Bool {
+        settingToReturnTo != nil && count == returnCount
+    }
+
+    func returned() {
+        settingToReturnTo = nil
     }
 
     /// The rows on screen say whether they're the one, a few times while the page settles.
@@ -483,16 +492,21 @@ final class SettingsSearchNavigator: ObservableObject {
 
     /// A page the target is on can't be opened (its account isn't connected).
     func pageUnavailable(_ page: SettingsSearchPage) {
+        pageUnavailable(named: SettingsSearchIndex.shared.pageInfo(page)?.localizedTitle ?? "")
+    }
+
+    /// The same for a page that isn't listed now, named by the account's page above it.
+    func pageUnavailable(named name: String) {
         guard target != nil else { return }
         fallbackTask?.cancel()
         target = nil
-        let name = SettingsSearchIndex.shared.pageInfo(page)?.localizedTitle ?? ""
         show(notice: L10n.format("tvos_settings_search_page_unavailable", fallback: "Connect %@ first to see this setting", name))
     }
 
     func cancel() {
         fallbackTask?.cancel()
         target = nil
+        settingToReturnTo = nil
         standIn = nil
         lateTarget = nil
         forgetPages()
@@ -568,6 +582,7 @@ final class SettingsSearchNavigator: ObservableObject {
             first = shown.first(where: { $0.group == target.group })
         }
         self.target = nil
+        settingToReturnTo = nil
         if target.row != nil, target.entry.editor == nil {
             lateTarget = (target, Date().addingTimeInterval(Self.lateWait))
         }
@@ -634,18 +649,29 @@ private struct SettingsSearchGroupKey: EnvironmentKey {
     static let defaultValue: String? = nil
 }
 
+private struct SettingsSearchTargetKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
 extension EnvironmentValues {
     /// The title of the `SettingsGroup` a row is in.
     var settingsSearchGroup: String? {
         get { self[SettingsSearchGroupKey.self] }
         set { self[SettingsSearchGroupKey.self] = newValue }
     }
+
+    /// False on What's New: its rows have the titles of settings on other pages, and a jump
+    /// from there must not land on the row it started from.
+    var isSettingsSearchTarget: Bool {
+        get { self[SettingsSearchTargetKey.self] }
+        set { self[SettingsSearchTargetKey.self] = newValue }
+    }
 }
 
 extension View {
     /// A settings row a search can land on: it takes the focus when it's the one searched for.
     func settingsSearchAnchor(title: String, focus: FocusState<Bool>.Binding) -> some View {
-        modifier(SettingsSearchAnchor(title: title, takeFocus: { focus.wrappedValue = true }))
+        modifier(SettingsSearchAnchor(title: title, takeFocus: { focus.wrappedValue = true }, hasFocus: { focus.wrappedValue }))
     }
 
     /// A row of several buttons (colors, icons): `takeFocus` focuses the one to land on.
@@ -663,8 +689,10 @@ extension View {
 private struct SettingsSearchAnchor: ViewModifier {
     let title: String
     let takeFocus: () -> Void
+    var hasFocus: () -> Bool = { true }
 
     @Environment(\.settingsSearchGroup) private var group
+    @Environment(\.isSettingsSearchTarget) private var isTarget
     @ObservedObject private var navigator = SettingsSearchNavigator.shared
 
     private var row: SettingsSearchNavigator.Row { .init(title: title, group: group) }
@@ -691,8 +719,20 @@ private struct SettingsSearchAnchor: ViewModifier {
     }
 
     private func check() {
-        guard navigator.isWaitingForRow, navigator.rowShown(title: title, group: group) else { return }
-        focusSoon {}
+        guard isTarget, navigator.isWaitingForRow, navigator.rowShown(title: title, group: group) else { return }
+        let count = navigator.returnCount
+        focusSoon { keepFocus(tries: 8, for: count) }
+    }
+
+    /// While Settings is built again, the old page or tvOS's bar can take the focus after the row
+    /// asked for it: a few tries until the row has it.
+    private func keepFocus(tries: Int, for count: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            guard navigator.isReturning(count) else { return }
+            guard tries > 0, !hasFocus() else { return navigator.returned() }
+            takeFocus()
+            keepFocus(tries: tries - 1, for: count)
+        }
     }
 
     /// After the page has settled: its own focus handling runs first.

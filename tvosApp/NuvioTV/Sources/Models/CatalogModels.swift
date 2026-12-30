@@ -2261,12 +2261,18 @@ final class ReleasedTitlesMemo {
     private var hidesUnreleased = false
     private(set) var titles: [NuvioMeta] = []
     private(set) var ids: [String] = []
+    private let isUnreleased: (NuvioMeta) -> Bool
+
+    /// The release test is replaceable so that a test can count it.
+    init(isUnreleased: @escaping (NuvioMeta) -> Bool = { ContentReleasePolicy.isUnreleased($0) }) {
+        self.isUnreleased = isUnreleased
+    }
 
     func update(_ source: [NuvioMeta], revision: Int, hideUnreleased: Bool) {
         guard revision != self.revision || hideUnreleased != hidesUnreleased else { return }
         self.revision = revision
         hidesUnreleased = hideUnreleased
-        titles = hideUnreleased ? source.filter { !ContentReleasePolicy.isUnreleased($0) } : source
+        titles = hideUnreleased ? source.filter { !isUnreleased($0) } : source
         ids = titles.map(\.id)
     }
 }
@@ -3430,6 +3436,22 @@ enum EpisodeSpoilerPolicy {
         }
     }
 
+    /// The evidence of one title, for a page that shows only that title: its completed episodes
+    /// under each id it is known by, so a cached copy also says which title it was read for.
+    static func completedLedgerEpisodeKeysByContentID(
+        for meta: NuvioMeta?,
+        from records: [WatchProgressRecord] = WatchProgressLedger.records()
+    ) -> [String: Set<String>] {
+        guard let meta else { return [:] }
+        let episodeKeys = completedLedgerEpisodeKeys(for: meta, from: records)
+        return Dictionary(uniqueKeysWithValues: exactProgressContentIDs(for: meta).map { ($0, episodeKeys) })
+    }
+
+    /// False when the title gained an id, or another title took its place, since `evidence` was read.
+    static func completedLedgerEvidence(_ evidence: [String: Set<String>], isFor meta: NuvioMeta?) -> Bool {
+        Set(evidence.keys) == (meta.map { exactProgressContentIDs(for: $0) } ?? [])
+    }
+
     /// Watch evidence for spoiler decisions uses stable IDs and completed
     /// playback records. The catalog title/year fallback is intentionally
     /// excluded because two different series can share a title.
@@ -3596,6 +3618,11 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
     /// entries, for JSON written before this existed, and wherever the seed is
     /// unknown — a rollover is then simply not claimed.
     let upNextSeedSeason: Int?
+    // Capture the phase so a release during an open Home session invalidates
+    // the row even when the metadata and episode numbers haven't changed.
+    enum PremiereStatus: String, Codable, Sendable { case upcoming, today, aired }
+    let premiereStatus: PremiereStatus?
+    var isLibraryPremiere: Bool { premiereStatus != nil }
 
     /// The episode this entry points at, resolved once at construction.
     ///
@@ -3620,11 +3647,19 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
     private var effectiveEpisodeReleaseDate: String? {
         EpisodeReleasePolicy.firstValidRelease(episodeVideo?.released, released)
     }
-    var hasAired: Bool { EpisodeReleasePolicy.hasAired(effectiveEpisodeReleaseDate, in: meta.videos) }
+    var hasAired: Bool {
+        if let premiereStatus { return premiereStatus == .aired }
+        return EpisodeReleasePolicy.hasAired(effectiveEpisodeReleaseDate, in: meta.videos)
+    }
     var isAiringToday: Bool { EpisodeReleasePolicy.isAiringToday(effectiveEpisodeReleaseDate) }
     var airDateText: String? { EpisodeReleasePolicy.airDateText(for: effectiveEpisodeReleaseDate) }
     var upNextBadgeText: String {
         guard isUpNextEntry else { return remainingText }
+        if isLibraryPremiere {
+            if hasAired { return L10n.string("cw_premiere", fallback: "PREMIERE") }
+            if isAiringToday { return L10n.string("cw_premiere_today", fallback: "PREMIERES TODAY") }
+            if let airDateText { return L10n.format("cw_premiere_date", fallback: "PREMIERES %@", airDateText.uppercased()) }
+        }
         if hasAired {
             if isNewSeasonDrop { return L10n.string("cw_badge_new_season", fallback: "NEW SEASON") }
             return isNewEpisodeDrop ? L10n.string("cw_badge_new_episode", fallback: "NEW EPISODE") : L10n.string("cw_badge_next_up", fallback: "NEXT UP")
@@ -3688,7 +3723,8 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
         episodeOverviewOverride: String? = nil,
         episodeThumbnailOverride: String? = nil,
         isUpNext: Bool? = nil,
-        upNextSeedSeason: Int? = nil
+        upNextSeedSeason: Int? = nil,
+        premiereStatus: PremiereStatus? = nil
     ) {
         self.meta = meta
         self.streamUrl = streamUrl
@@ -3703,6 +3739,7 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
         self.episodeThumbnailOverride = episodeThumbnailOverride
         self.isUpNext = isUpNext
         self.upNextSeedSeason = upNextSeedSeason
+        self.premiereStatus = premiereStatus
         self.resolved = Self.resolveEpisode(
             meta: meta,
             streamUrl: streamUrl,
@@ -3728,6 +3765,7 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
         episodeOverviewOverride = try container.decodeIfPresent(String.self, forKey: .episodeOverviewOverride)
         episodeThumbnailOverride = try container.decodeIfPresent(String.self, forKey: .episodeThumbnailOverride)
         isUpNext = try container.decodeIfPresent(Bool.self, forKey: .isUpNext)
+        premiereStatus = try container.decodeIfPresent(PremiereStatus.self, forKey: .premiereStatus)
         upNextSeedSeason = try container.decodeIfPresent(Int.self, forKey: .upNextSeedSeason)
         resolved = Self.resolveEpisode(
             meta: meta,
@@ -3752,6 +3790,7 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
         case episodeThumbnailOverride
         case isUpNext
         case upNextSeedSeason
+        case premiereStatus
     }
 
     /// Returns a copy with missing metadata/artwork filled from `resolvedMeta`,
@@ -3793,7 +3832,8 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
             episodeOverviewOverride: nextOverview,
             episodeThumbnailOverride: nextThumbnail,
             isUpNext: isUpNext,
-            upNextSeedSeason: upNextSeedSeason
+            upNextSeedSeason: upNextSeedSeason,
+            premiereStatus: premiereStatus
         )
     }
 
@@ -3948,6 +3988,7 @@ struct ContinueWatchingItem: Identifiable, Codable, Equatable, Sendable {
             && episodeOverviewOverride == other.episodeOverviewOverride
             && episodeThumbnailOverride == other.episodeThumbnailOverride
             && upNextSeedSeason == other.upNextSeedSeason
+            && premiereStatus == other.premiereStatus
     }
 
     static func == (lhs: ContinueWatchingItem, rhs: ContinueWatchingItem) -> Bool {
@@ -4214,19 +4255,32 @@ enum ContinueWatchingStore {
     /// this, because a stale row is worse than a slow one.
     private static var cachedItems: [ContinueWatchingItem]?
     private static var cachedKey: String?
-    /// Raw bytes last written for `cachedKey`, so a no-op persist can be
-    /// detected exactly (same Encoding size, no `Equatable` conformance needed)
-    /// without re-decoding or re-encoding the multi-megabyte payload.
-    private static var cachedData: Data?
+    /// The row the file of `cachedKey` holds, so that saving it again writes nothing.
+    /// Its bytes cannot tell: `JSONEncoder` does not fix the order of the keys, so the same row
+    /// mostly gives other bytes.
+    private static var storedRow: [ContinueWatchingItem]?
     private static var writeGeneration: UInt64 = 0
     private static let cacheLock = NSLock()
     private static let topShelfSnapshotLock = NSLock()
+    /// The saves' file writes, and the removals that must not be undone by one, in the order they were made.
+    private static let diskWrites = DispatchQueue(label: "nuvio.continueWatching.writes", qos: .utility)
+    /// Runs when a save is about to write its file; a test can hold the save there, or make it fail.
+    static var beforeFileWriteForTesting: (() throws -> Void)?
 
-    private static func invalidateCache() {
+    /// Waits for the writes made off the main thread.
+    static func waitForPendingWrites() {
+        diskWrites.sync {}
+    }
+
+    /// True while the Top Shelf's feed lacks what the player's periodic saves recorded. Main thread only.
+    private static var owesTopShelfFeed = false
+
+    private static func invalidateCache(ifStillAt generation: UInt64? = nil) {
         cacheLock.withLock {
+            if let generation, generation != writeGeneration { return }
             cachedItems = nil
             cachedKey = nil
-            cachedData = nil
+            storedRow = nil
             writeGeneration &+= 1
         }
     }
@@ -4264,7 +4318,7 @@ enum ContinueWatchingStore {
             activeProfileId = profileId
             cachedItems = nil
             cachedKey = nil
-            cachedData = nil
+            storedRow = nil
             writeGeneration &+= 1
             return true
         }
@@ -4319,7 +4373,7 @@ enum ContinueWatchingStore {
                 guard activeProfileId == profileId, writeGeneration == generation else { return }
                 cachedItems = []
                 cachedKey = key
-                cachedData = nil
+                storedRow = nil
             }
             return []
         }
@@ -4347,7 +4401,7 @@ enum ContinueWatchingStore {
             guard activeProfileId == profileId, writeGeneration == generation else { return }
             cachedItems = kept
             cachedKey = key
-            cachedData = data
+            storedRow = decoded
         }
         return kept
     }
@@ -4728,92 +4782,83 @@ enum ContinueWatchingStore {
         let refreshStarted = TVHomeDebugTrace.now()
         let profileId = activeProfileId
         let current = items()
-        guard current.contains(where: needsEpisodeGuideRefresh) else { return }
+        let plan = current.filter(needsEpisodeGuideRefresh)
+        guard !plan.isEmpty else { return }
 
         let repository = CinemetaCatalogRepository()
-        let indices = current.indices.filter { needsEpisodeGuideRefresh(current[$0]) }
-        guard !indices.isEmpty else { return }
 
         // Resolve missing episode guides concurrently. A row with a big series
         // guide used to refresh one title at a time, so a handful of missing
         // overviews translated into just as many sequential network round-trips
-        // before the row finished rebuilding. The index keeps the original
-        // order no matter which request finishes first.
-        struct RefreshPlan {
-            let index: Int
-            let item: ContinueWatchingItem
-        }
-        let plan = indices.map { RefreshPlan(index: $0, item: current[$0]) }
+        // before the row finished rebuilding.
         TVHomeDebugTrace.log(
             "cw.episodeRefresh.begin items=\(current.count) missing=\(plan.count)"
         )
 
-        let refreshedByIndex: [Int: ContinueWatchingItem] = await withTaskGroup(
-            of: (Int, ContinueWatchingItem?).self
+        let latestByID: [String: NuvioMeta] = await withTaskGroup(
+            of: (String, NuvioMeta?).self
         ) { group in
-            var results: [Int: ContinueWatchingItem] = [:]
+            var results: [String: NuvioMeta] = [:]
             var iterator = plan.makeIterator()
             var inFlight = 0
 
             func addNext() {
-                guard let entry = iterator.next() else { return }
+                guard let meta = iterator.next()?.meta else { return }
                 inFlight += 1
                 group.addTask {
                     guard let raw = try? await repository.refreshMetadata(
-                        id: entry.item.meta.id,
-                        type: entry.item.meta.type
+                        id: meta.id,
+                        type: meta.type
                     ) else {
-                        return (entry.index, nil)
+                        return (meta.id, nil)
                     }
-                    let latest = await TmdbDetailsService.localizedMetadata(for: raw)
-                    let numbers = entry.item.episodeNumbers
-                    let latestEpisode = latest.videos?.first(where: {
-                        $0.season == numbers?.season && $0.episode == numbers?.episode
-                    })
-
-                    let refreshed = ContinueWatchingItem(
-                        meta: latest,
-                        streamUrl: entry.item.streamUrl,
-                        position: entry.item.position,
-                        duration: entry.item.duration,
-                        lastWatchedAt: entry.item.lastWatchedAt,
-                        season: entry.item.season,
-                        episode: entry.item.episode,
-                        released: latestEpisode?.released ?? entry.item.released,
-                        episodeTitleOverride: entry.item.episodeTitleOverride,
-                        episodeOverviewOverride: entry.item.episodeOverviewOverride,
-                        episodeThumbnailOverride: entry.item.episodeThumbnailOverride,
-                        isUpNext: entry.item.isUpNext,
-                        upNextSeedSeason: entry.item.upNextSeedSeason
-                    )
-                    return (entry.index, refreshed)
+                    return (meta.id, await TmdbDetailsService.localizedMetadata(for: raw))
                 }
             }
 
             for _ in 0..<min(4, plan.count) { addNext() }
             while inFlight > 0 {
-                guard let (index, item) = await group.next() else { break }
+                guard let (id, latest) = await group.next() else { break }
                 inFlight -= 1
-                if let item { results[index] = item }
+                if let latest { results[id] = latest }
                 addNext()
             }
             return results
         }
 
-        guard !refreshedByIndex.isEmpty else { return }
-        var refreshedItems = current
-        for (index, item) in refreshedByIndex {
-            refreshedItems[index] = item
-        }
-        // The profile can change during the requests, and `persist` writes to the
-        // active one. Profiles switch on the main actor, so none can slip in here.
-        let stored = await MainActor.run { [refreshedItems] in
+        guard !latestByID.isEmpty else { return }
+        // The profile and the row can change during the requests, and `persist`
+        // writes to the active profile: read the row again and only add details to
+        // it. Profiles switch on the main actor, so none can slip in here.
+        let stored = await MainActor.run {
             guard activeProfileId == profileId else { return false }
-            return persist(refreshedItems)
+            return persist(items().map { item in
+                guard let latest = latestByID[item.meta.id],
+                      needsEpisodeGuideRefresh(item) else { return item }
+                let numbers = item.episodeNumbers
+                let latestEpisode = latest.videos?.first(where: {
+                    $0.season == numbers?.season && $0.episode == numbers?.episode
+                })
+                return ContinueWatchingItem(
+                    meta: latest,
+                    streamUrl: item.streamUrl,
+                    position: item.position,
+                    duration: item.duration,
+                    lastWatchedAt: item.lastWatchedAt,
+                    season: item.season,
+                    episode: item.episode,
+                    released: latestEpisode?.released ?? item.released,
+                    episodeTitleOverride: item.episodeTitleOverride,
+                    episodeOverviewOverride: item.episodeOverviewOverride,
+                    episodeThumbnailOverride: item.episodeThumbnailOverride,
+                    isUpNext: item.isUpNext,
+                    upNextSeedSeason: item.upNextSeedSeason
+                )
+            })
         }
         guard stored else { return }
         TVHomeDebugTrace.log(
-            "cw.episodeRefresh.end refreshed=\(refreshedByIndex.count) "
+            "cw.episodeRefresh.end refreshed=\(latestByID.count) "
                 + "ms=\(TVHomeDebugTrace.elapsedMilliseconds(since: refreshStarted))"
         )
     }
@@ -5130,6 +5175,8 @@ enum ContinueWatchingStore {
     private static func persist(_ items: [ContinueWatchingItem]) -> Bool {
         TVHomeDebugTrace.measure("cw.persist items=\(items.count)") {
             let persistStarted = TVHomeDebugTrace.now()
+            // The Top Shelf is not on screen while the player saves its position: see `ProgressAnnouncements`.
+            let holdsTopShelfFeed = ProgressAnnouncements.areHeld
             let storedItems = Array(items.prefix(maxItems))
             let key = storageKey
             let kept = storedItems
@@ -5147,17 +5194,19 @@ enum ContinueWatchingStore {
                 return (prev, writeGeneration)
             }
 
-            Task.detached(priority: .utility) {
+            diskWrites.async {
+                let shouldProceed = cacheLock.withLock { () -> Bool in
+                    guard writeGeneration == generation, cachedKey == key, storedRow != storedItems else { return false }
+                    // The file is about to change, so a save made meanwhile must not skip its own write.
+                    storedRow = nil
+                    return true
+                }
+                guard shouldProceed else { return }
+
                 guard let data = try? makeEncoder().encode(storedItems) else {
                     persistenceDiagnostic = "encode failed"
                     return
                 }
-
-                let shouldProceed = cacheLock.withLock { () -> Bool in
-                    guard writeGeneration == generation, cachedKey == key else { return false }
-                    return cachedData != data
-                }
-                guard shouldProceed else { return }
 
                 guard let url = storageURL(for: key) else {
                     persistenceDiagnostic = "save failed: Caches unavailable"
@@ -5165,14 +5214,12 @@ enum ContinueWatchingStore {
                 }
 
                 do {
+                    try beforeFileWriteForTesting?()
                     try writeAndVerify(data, to: url)
 
                     let isStillCurrent = cacheLock.withLock { () -> Bool in
-                        guard writeGeneration == generation, cachedKey == key else {
-                            try? FileManager.default.removeItem(at: url)
-                            return false
-                        }
-                        cachedData = data
+                        guard writeGeneration == generation, cachedKey == key else { return false }
+                        storedRow = storedItems
                         persistenceDiagnostic = "Caches: \(storedItems.count) item(s), \(data.count) bytes"
                         return true
                     }
@@ -5190,9 +5237,10 @@ enum ContinueWatchingStore {
                         defaults.removeObject(forKey: markerKey)
                     }
 
-                    writeTopShelfFeed()
+                    if !holdsTopShelfFeed { writeTopShelfFeed() }
                 } catch {
-                    invalidateCache()
+                    // A newer save writes next: it must not be cancelled.
+                    invalidateCache(ifStillAt: generation)
                     persistenceDiagnostic = "save failed: \(diagnosticText(for: error))"
                 }
             }
@@ -5210,8 +5258,15 @@ enum ContinueWatchingStore {
                 isUnchanged = false
             }
 
+            if holdsTopShelfFeed {
+                owesTopShelfFeed = true
+            } else if !isUnchanged, Thread.isMainThread {
+                // This save writes the feed itself.
+                owesTopShelfFeed = false
+            }
+
             if !isUnchanged, !ProgressAnnouncements.holds(changedNotification) {
-                TVHomeDebugTrace.log("cw.persist posting changedNotification dataBytes=\(cachedData?.count ?? 0) elapsed=\(TVHomeDebugTrace.elapsedMilliseconds(since: persistStarted))ms")
+                TVHomeDebugTrace.log("cw.persist posting changedNotification elapsed=\(TVHomeDebugTrace.elapsedMilliseconds(since: persistStarted))ms")
                 NotificationCenter.default.post(name: changedNotification, object: nil)
             }
             return true
@@ -5226,6 +5281,13 @@ enum ContinueWatchingStore {
         defer { topShelfSnapshotLock.unlock() }
         guard TraktSettingsStore.watchProgressSource == .nuvioSync else { return }
         writeTopShelfFeedLocked(from: items())
+    }
+
+    /// Writes the feed the periodic saves left behind, unless a later save did.
+    static func writeOwedTopShelfFeed() {
+        guard owesTopShelfFeed else { return }
+        owesTopShelfFeed = false
+        writeTopShelfFeed()
     }
 
     /// Mirrors the visible provider snapshot after Home finishes fetching it.
@@ -5312,7 +5374,7 @@ enum ContinueWatchingStore {
         for key in [storageKey(for: profileId), episodeResumeStorageKey(for: profileId)] {
             UserDefaults.standard.removeObject(forKey: key)
             if let url = storageURL(for: key) {
-                try? FileManager.default.removeItem(at: url)
+                diskWrites.sync { try? FileManager.default.removeItem(at: url) }
             }
         }
         NotificationCenter.default.post(name: changedNotification, object: nil)
@@ -5331,7 +5393,7 @@ enum ContinueWatchingStore {
             .filter { $0.hasPrefix(baseKey) }
             .forEach { defaults.removeObject(forKey: $0) }
         if let directory = storageDirectoryURL {
-            try? FileManager.default.removeItem(at: directory)
+            diskWrites.sync { try? FileManager.default.removeItem(at: directory) }
         }
         for legacyDirectory in legacyStorageDirectoryURLs {
             try? FileManager.default.removeItem(at: legacyDirectory)
@@ -5504,10 +5566,9 @@ enum ContinueWatchingStore {
     /// Drops the derived file the way tvOS does when it reclaims Caches, leaving
     /// the ledger untouched. Exists so the recovery path is actually covered.
     ///
-    /// The cache is invalidated before the file is removed. A save still
-    /// writing in the background then sees a stale generation after its write
-    /// and deletes its own file. In the other order, a save could write the file
-    /// back after it was removed and still pass that check.
+    /// The cache is invalidated before the file is removed. The removal waits for
+    /// a save still writing in the background, and one that has not started then
+    /// sees a stale generation and writes nothing.
     static func simulateStorageEvictionForTesting() {
         invalidateCache()
         removeStorage(for: storageKey)
@@ -5518,7 +5579,7 @@ enum ContinueWatchingStore {
         UserDefaults.standard.removeObject(forKey: key)
         UserDefaults.standard.removeObject(forKey: fallbackMarkerKey(for: key))
         if let url = storageURL(for: key) {
-            try? FileManager.default.removeItem(at: url)
+            diskWrites.sync { try? FileManager.default.removeItem(at: url) }
         }
         for legacyURL in legacyStorageURLs(for: key) {
             try? FileManager.default.removeItem(at: legacyURL)
@@ -5714,6 +5775,13 @@ enum ContinueWatchingDismissStore {
         let filtered = Set(keys.filter { !resumedIDs.contains(contentID(fromDismissalKey: $0)) })
         cacheLock.unlock()
         return filtered
+    }
+
+    /// Whether a title resumed here waits to leave the account's list. A pull forgets those not on it.
+    static func hasResumedTitles(profileId: String?) -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return !resumedContentIDsLocked(for: resumedContentIDsStorageKey(for: profileId)).isEmpty
     }
 
     static func isDismissed(_ item: ContinueWatchingItem) -> Bool {
@@ -6546,9 +6614,9 @@ enum CollectionTileShape: String, CaseIterable, Identifiable, Hashable, Codable 
 
     var label: String {
         switch self {
-        case .poster: return "Poster"
-        case .landscape: return "Landscape"
-        case .square: return "Square"
+        case .poster: return L10n.string("tvos_settings_tile_shape_poster", fallback: "Poster")
+        case .landscape: return L10n.string("tvos_settings_tile_shape_landscape", fallback: "Landscape")
+        case .square: return L10n.string("tvos_settings_tile_shape_square", fallback: "Square")
         }
     }
 
@@ -8608,7 +8676,8 @@ enum LargePayloadStore {
             "nuvio.simkl.activities",
             "nuvio.simkl.playbacks"
         ]
-        for key in legacyKeys {
+        // Removing an absent key still tells every observer of the store that it changed.
+        for key in legacyKeys where store.object(forKey: key) != nil {
             store.removeObject(forKey: key)
         }
         let legacyPrefixes = [
@@ -14283,6 +14352,7 @@ enum ProfileSettings {
     private static let previousTrailerSoundMigrationKey = "nuvio.tv.profile.settings.trailerSound.v1"
     private static let trailerSoundMigrationKey = "nuvio.tv.profile.settings.trailerSound.v2"
     private static let trailerSoundLegacyFallbackKey = "nuvio.tv.profile.settings.trailerSound.legacyFallback"
+    private static let nextEpisodeCountdownCleanupKey = "nuvio.tv.profile.settings.nextEpisodeCountdownCleanup.v1"
     static let settingsChangedNotification = Notification.Name("nuvio.tv.profile.settings.changed")
     /// Posted on the main thread after the active profile changes to another one
     /// (or to none), so state kept across profiles can be reset.
@@ -14322,6 +14392,11 @@ enum ProfileSettings {
         SettingsKey.torboxAccessToken,
         SettingsKey.premiumizeAccessToken,
         SettingsKey.realDebridAccessToken,
+        SettingsKey.realDebridRefreshToken,
+        SettingsKey.realDebridClientID,
+        SettingsKey.realDebridClientSecret,
+        SettingsKey.realDebridTokenExpiresAt,
+        SettingsKey.debridAuthRejectedProviders,
         SettingsKey.seekrApiKey
     ]
 
@@ -14423,6 +14498,8 @@ enum ProfileSettings {
         _ = SimklAuthStore.state(in: suite, profileScope: id, tokenStorage: SimklKeychainTokenStorage())
         _ = WeTrakrAuthStore.state(in: suite, profileScope: id, tokenStorage: WeTrakrKeychainTokenStorage())
         migrateTrailerSoundIfNeeded(in: suite)
+        SettingsBackground.migrateRemovedChoices(in: suite)
+        clearMisimportedNextEpisodeCountdownIfNeeded(in: suite)
         AISubtitleKeyStore.migrateLegacyKey(from: suite, profileScope: id)
         if needsSeed {
             AISubtitleKeyStore.migrateLegacyKey(from: .standard, profileScope: id)
@@ -14457,6 +14534,32 @@ enum ProfileSettings {
             store.set(true, forKey: trailerSoundLegacyFallbackKey)
         }
         store.set(true, forKey: trailerSoundMigrationKey)
+    }
+
+    /// The choices of the Next Episode countdown row that older builds had.
+    private static let nextEpisodeCountdownRowChoices: Set<Int> = [5, 10, 15, 20, 30]
+
+    /// Whether a stored Next Episode countdown is one the old Settings row
+    /// could have saved. Anything else came from the account sync, which
+    /// used to copy the other apps' add-on wait into this key.
+    static func isNextEpisodeCountdownRowValue(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue == Double(number.intValue) else { return false }
+        return nextEpisodeCountdownRowChoices.contains(number.intValue)
+    }
+
+    /// Runs once per profile. Removes a stored Next Episode countdown that
+    /// the old Settings row could not have saved, so the default applies
+    /// again. A value the row could have saved is kept: it cannot be told
+    /// apart from the viewer's own choice.
+    static func clearMisimportedNextEpisodeCountdownIfNeeded(in store: UserDefaults) {
+        guard !store.bool(forKey: nextEpisodeCountdownCleanupKey) else { return }
+        if let stored = store.object(forKey: SettingsKey.autoPlayNextCountdown),
+           !isNextEpisodeCountdownRowValue(stored) {
+            store.removeObject(forKey: SettingsKey.autoPlayNextCountdown)
+        }
+        store.set(true, forKey: nextEpisodeCountdownCleanupKey)
     }
 
     /// A legacy account payload may arrive after profile activation. Import it
@@ -14582,6 +14685,7 @@ enum ProfileSettings {
         // Removing the suites no longer takes the sync caches with them — they
         // are files now, and would otherwise be inherited by the next account.
         SimklSyncCache.eraseAll()
+        AIHomeCatalogs.eraseAll()
         // Interrupted Jellyfin syncs keep the server's library listing in checkpoint pages.
         JellyfinSyncCheckpoints.eraseAll()
         LargePayloadStore.purgeLegacyOversizedPreferences(in: .standard)
@@ -14932,7 +15036,6 @@ struct DetailsUiState {
     var malReviews: [TraktCommentReview] = []
     /// IMDb parental guide advisories (violence, profanity, nudity, etc.), loaded when enabled in Details Page settings.
     var parentalGuide: [PlayerContentWarning] = []
-    var isLoadingEnrichment: Bool = false
 }
 
 /// Nil for missing or whitespace-only values, so blank artwork/status fields

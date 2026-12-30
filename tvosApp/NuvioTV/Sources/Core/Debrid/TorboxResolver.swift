@@ -27,7 +27,7 @@ struct TorboxResolver: DebridProvider {
             guard let createHTTP = createResp as? HTTPURLResponse else { return .error }
             guard 200..<300 ~= createHTTP.statusCode else {
                 switch createHTTP.statusCode {
-                case 401, 403: return .error
+                case 401, 403: return .unauthorized
                 default: return .stale   // 409 = not cached, and everything else
                 }
             }
@@ -59,6 +59,8 @@ struct TorboxResolver: DebridProvider {
             }
 
             return .success(url: url, filename: file.displayName, videoSize: file.size)
+        } catch is TorboxAuthError {
+            return .unauthorized
         } catch is CancellationError {
             return .error
         } catch {
@@ -73,9 +75,14 @@ struct TorboxResolver: DebridProvider {
         components?.queryItems = query
         guard let url = components?.url else { return nil }
         var req = URLRequest(url: url)
+        req.timeoutInterval = 15
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else { return nil }
+        guard let http = response as? HTTPURLResponse else { return nil }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw TorboxAuthError()
+        }
+        guard 200..<300 ~= http.statusCode else { return nil }
         return try? JSONDecoder().decode(T.self, from: data)
     }
 
@@ -83,6 +90,7 @@ struct TorboxResolver: DebridProvider {
         let boundary = "Boundary-\(UUID().uuidString)"
         var req = URLRequest(url: base.appendingPathComponent(path))
         req.httpMethod = "POST"
+        req.timeoutInterval = 15
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
@@ -97,6 +105,8 @@ struct TorboxResolver: DebridProvider {
         return req
     }
 }
+
+private struct TorboxAuthError: Error {}
 
 private extension Data {
     mutating func append(_ string: String) {

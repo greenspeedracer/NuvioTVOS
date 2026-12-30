@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
@@ -254,11 +255,15 @@ private final class ControllableLifecycleRepository: MockCatalogRepository {
 private protocol SearchLifecycleModel: AnyObject {
     var searchText: String { get set }
     var results: [NuvioMeta] { get }
+    var resultsRevision: Int { get }
     var isLoading: Bool { get }
     var error: String? { get }
     var recentSearches: [String] { get }
+    var objectWillChange: ObservableObjectPublisher { get }
     func performSearch(query: String)
     func reloadRecent()
+    func clear()
+    func activeProfileDidChange()
 }
 
 extension SearchViewModel: SearchLifecycleModel {}
@@ -1449,6 +1454,179 @@ final class SearchAndDiscoverLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testSearchPublishesLoadingErrorAndReasonOnlyWhenTheyChange() async throws {
+        let repo = ControllableLifecycleRepository()
+        let viewModel = SearchViewModel(repository: repo, searchTimeout: 60)
+        try await assertTypingPublishesOnlyChanges(
+            viewModel,
+            repository: repo,
+            loading: viewModel.$isLoading.map { _ in () }.eraseToAnyPublisher(),
+            error: viewModel.$error.map { _ in () }.eraseToAnyPublisher(),
+            reason: viewModel.$emptyStateReason.map { _ in () }.eraseToAnyPublisher()
+        )
+    }
+
+    @MainActor
+    func testNetflixSearchPublishesLoadingErrorAndReasonOnlyWhenTheyChange() async throws {
+        let repo = ControllableLifecycleRepository()
+        let viewModel = NetflixSearchViewModel(repository: repo, searchTimeout: 60)
+        try await assertTypingPublishesOnlyChanges(
+            viewModel,
+            repository: repo,
+            loading: viewModel.$isLoading.map { _ in () }.eraseToAnyPublisher(),
+            error: viewModel.$error.map { _ in () }.eraseToAnyPublisher(),
+            reason: viewModel.$emptyStateReason.map { _ in () }.eraseToAnyPublisher()
+        )
+    }
+
+    @MainActor
+    private func assertTypingPublishesOnlyChanges(
+        _ viewModel: any SearchLifecycleModel,
+        repository: ControllableLifecycleRepository,
+        loading: AnyPublisher<Void, Never>,
+        error: AnyPublisher<Void, Never>,
+        reason: AnyPublisher<Void, Never>
+    ) async throws {
+        // Publications of loading, error and empty reason, in that order.
+        var counts = [0, 0, 0]
+        var cancellables = Set<AnyCancellable>()
+        for (index, publisher) in [loading, error, reason].enumerated() {
+            publisher.dropFirst().sink { counts[index] += 1 }.store(in: &cancellables)
+        }
+        let started = ["M", "Ma", "Mat", "Matr"].map { expectation(description: "search started for \($0)") }
+        repository.searchProgressivelyHandler = { query in
+            started[query.count - 1].fulfill()
+            return AsyncThrowingStream { continuation in
+                // "Mat" fails; the other searches stay in flight.
+                if query == "Mat" { continuation.finish(throwing: URLError(.notConnectedToInternet)) }
+            }
+        }
+        defer { viewModel.searchText = "" }
+
+        viewModel.searchText = "M"
+        await fulfillment(of: [started[0]], timeout: 5)
+        XCTAssertTrue(viewModel.isLoading)
+        XCTAssertEqual(counts, [1, 0, 0], "first letter in an idle Search")
+
+        counts = [0, 0, 0]
+        viewModel.searchText = "Ma"
+        XCTAssertEqual(counts, [0, 0, 0], "keystroke while a search is loading")
+        counts = [0, 0, 0]
+        await fulfillment(of: [started[1]], timeout: 5)
+        XCTAssertEqual(counts, [0, 0, 0], "search started while already loading")
+
+        viewModel.searchText = "Mat"
+        await fulfillment(of: [started[2]], timeout: 5)
+        try await waitForSearchToFinish(viewModel)
+        XCTAssertNotNil(viewModel.error)
+
+        counts = [0, 0, 0]
+        viewModel.searchText = "Matr"
+        await fulfillment(of: [started[3]], timeout: 5)
+        XCTAssertNil(viewModel.error)
+        XCTAssertEqual(counts, [1, 1, 1], "a failed search is cleared once")
+    }
+
+    @MainActor
+    func testSearchPublishesOnlyChangesForACachedOrEmptiedQuery() async throws {
+        let repo = ControllableLifecycleRepository()
+        let viewModel = SearchViewModel(repository: repo, searchTimeout: 60)
+        try await assertCachedAndEmptiedQueriesPublishOnlyChanges(
+            viewModel,
+            repository: repo,
+            loading: viewModel.$isLoading.map { _ in () }.eraseToAnyPublisher(),
+            error: viewModel.$error.map { _ in () }.eraseToAnyPublisher(),
+            reason: viewModel.$emptyStateReason.map { _ in () }.eraseToAnyPublisher()
+        )
+    }
+
+    @MainActor
+    func testNetflixSearchPublishesOnlyChangesForACachedOrEmptiedQuery() async throws {
+        let repo = ControllableLifecycleRepository()
+        let viewModel = NetflixSearchViewModel(repository: repo, searchTimeout: 60)
+        try await assertCachedAndEmptiedQueriesPublishOnlyChanges(
+            viewModel,
+            repository: repo,
+            loading: viewModel.$isLoading.map { _ in () }.eraseToAnyPublisher(),
+            error: viewModel.$error.map { _ in () }.eraseToAnyPublisher(),
+            reason: viewModel.$emptyStateReason.map { _ in () }.eraseToAnyPublisher()
+        )
+    }
+
+    @MainActor
+    private func assertCachedAndEmptiedQueriesPublishOnlyChanges(
+        _ viewModel: any SearchLifecycleModel,
+        repository: ControllableLifecycleRepository,
+        loading: AnyPublisher<Void, Never>,
+        error: AnyPublisher<Void, Never>,
+        reason: AnyPublisher<Void, Never>
+    ) async throws {
+        let previousRecentSearches = UserDefaults.standard.object(forKey: SearchHistoryStore.storageKey)
+        defer { restoreRecentSearches(previousRecentSearches) }
+        let found = completeSearchMeta(id: "tt0000001", name: "Matrix", type: "movie")
+        repository.searchProgressivelyHandler = { query in
+            AsyncThrowingStream { continuation in
+                switch query {
+                case "Matrix":
+                    continuation.yield(CatalogSearchProgress(results: [found], isFinal: true, isComplete: true))
+                case "Nothing":
+                    continuation.yield(CatalogSearchProgress(
+                        results: [], isFinal: true, isComplete: true, reason: .noResults
+                    ))
+                case "Failing":
+                    continuation.finish(throwing: URLError(.notConnectedToInternet))
+                default:
+                    return // stays in flight
+                }
+                continuation.finish()
+            }
+        }
+        // Publications of loading, error and empty reason, in that order.
+        var counts = [0, 0, 0]
+        var cancellables = Set<AnyCancellable>()
+        for (index, publisher) in [loading, error, reason].enumerated() {
+            publisher.dropFirst().sink { counts[index] += 1 }.store(in: &cancellables)
+        }
+        // The keystroke, then the search its wait ends with, without the wait.
+        @discardableResult
+        func publications(typing query: String) -> [Int] {
+            counts = [0, 0, 0]
+            viewModel.searchText = query
+            viewModel.performSearch(query: query)
+            return counts
+        }
+
+        XCTAssertEqual(publications(typing: ""), [0, 0, 0], "emptied in an idle Search")
+        counts = [0, 0, 0]
+        viewModel.clear()
+        XCTAssertEqual(counts, [0, 0, 0], "cleared in an idle Search")
+
+        for query in ["Matrix", "Nothing"] {
+            publications(typing: query)
+            try await waitForSearchToFinish(viewModel)
+        }
+        XCTAssertEqual(publications(typing: "Nothing"), [0, 0, 0], "cached answer, same empty reason")
+        XCTAssertEqual(publications(typing: "Matrix"), [0, 0, 1], "cached answer clears the empty reason")
+        XCTAssertEqual(viewModel.results.map(\.id), ["tt0000001"])
+        XCTAssertEqual(publications(typing: "Matrix "), [0, 0, 0], "cached answer, nothing to change")
+        XCTAssertEqual(publications(typing: "Nothing"), [0, 0, 1], "cached answer sets the empty reason")
+        XCTAssertEqual(publications(typing: ""), [0, 0, 1], "emptied after an empty answer")
+
+        XCTAssertEqual(publications(typing: "Mat"), [1, 0, 0], "search in flight")
+        XCTAssertEqual(publications(typing: "Matrix"), [1, 0, 0], "cached answer ends the loading state")
+        XCTAssertEqual(publications(typing: "Mat"), [1, 0, 0], "search in flight")
+        XCTAssertEqual(publications(typing: ""), [1, 0, 0], "emptied while loading")
+
+        for query in ["Matrix", ""] {
+            publications(typing: "Failing")
+            try await waitForSearchToFinish(viewModel)
+            XCTAssertNotNil(viewModel.error)
+            XCTAssertEqual(publications(typing: query), [0, 1, 1], "\"\(query)\" after a failed search")
+            XCTAssertNil(viewModel.error)
+        }
+    }
+
+    @MainActor
     func testSearchViewModelsSurfaceProgressiveResultsWhileStillLoading() async throws {
         let previousRecentSearches = UserDefaults.standard.object(forKey: SearchHistoryStore.storageKey)
         defer { restoreRecentSearches(previousRecentSearches) }
@@ -2299,6 +2477,168 @@ final class SearchProfileSwitchTests: XCTestCase {
     }
 }
 
+/// The Search views observe the whole model: any publication redraws them, so these count them all.
+@MainActor
+final class SearchUnchangedPublicationTests: XCTestCase {
+    private let profile = "search-unchanged-\(UUID().uuidString)"
+    private let previousProfileID = ProfileSettings.activeProfileID
+    private let previousIsPrimary = ProfileSettings.isPrimaryProfileStore(ProfileSettings.current)
+    private let repository = ControllableLifecycleRepository()
+    private var search: AsyncThrowingStream<CatalogSearchProgress, Error>.Continuation?
+    private var publications = 0
+    private var counter: AnyCancellable?
+    private let matrix = NuvioMeta(id: "tt1", name: "Matrix", posterUrl: "a", type: "movie", year: 1999)
+
+    override func setUp() async throws {
+        ProfileSettings.setActiveProfile(profile, isPrimary: false)
+        repository.searchProgressivelyHandler = { _ in AsyncThrowingStream { self.search = $0 } }
+        // The refreshed record is the same title: nothing new to show.
+        repository.refreshMetadataHandler = { _, _ in self.matrix }
+    }
+
+    override func tearDown() async throws {
+        if let previousProfileID {
+            ProfileSettings.setActiveProfile(previousProfileID, isPrimary: previousIsPrimary)
+        } else {
+            ProfileSettings.clearActiveProfile()
+        }
+        UserDefaults.standard.removePersistentDomain(forName: "nuvio.tv.profile.settings.\(profile)")
+    }
+
+    func testTheSecondPassOfACachedOrEmptiedQueryPublishesNothing() async throws {
+        // One letter is never saved: the empty history stays as it is too.
+        for query in ["M", "Matrix"] {
+            try await forEachModel { viewModel in
+                try await self.start(query, in: viewModel)
+                self.answer([self.matrix], isFinal: true)
+                try await self.waitUntil { !viewModel.isLoading }
+                viewModel.searchText = query + " "
+                XCTAssertEqual(self.count { viewModel.performSearch(query: query + " ") }, 0, "\(query), cached")
+                XCTAssertEqual(viewModel.results, [self.matrix])
+                viewModel.searchText = ""
+                XCTAssertEqual(self.count { viewModel.performSearch(query: "") }, 0, "\(query), emptied")
+                XCTAssertEqual(viewModel.results, [])
+            }
+        }
+    }
+
+    func testAnUnchangedBatchAndTheEndOfASearchPublishOnlyLoading() async throws {
+        SearchHistoryStore.save(["Matrix"])
+        try await forEachModel { viewModel in
+            try await self.start("Matrix", in: viewModel)
+            self.answer([self.matrix])
+            try await self.waitUntil { !viewModel.results.isEmpty }
+            self.publications = 0
+            self.answer([self.matrix])
+            self.answer([self.matrix], isFinal: true)
+            try await self.waitUntil { !viewModel.isLoading }
+            XCTAssertEqual(self.publications, 1)
+        }
+    }
+
+    func testATimeoutWithResultsPublishesOnlyLoading() async throws {
+        try await forEachModel(searchTimeout: 1) { viewModel in
+            try await self.start("Matrix", in: viewModel)
+            self.answer([self.matrix])
+            try await self.waitUntil { !viewModel.results.isEmpty }
+            self.publications = 0
+            try await self.waitUntil { !viewModel.isLoading }
+            XCTAssertEqual(self.publications, 1)
+            XCTAssertEqual(viewModel.results, [self.matrix])
+        }
+    }
+
+    func testAFailedSearchPublishesEachOfTheThreeOnce() async throws {
+        try await forEachModel { viewModel in
+            for isThrown in [true, false] {
+                try await self.start("Matrix", in: viewModel)
+                self.publications = 0
+                if isThrown {
+                    self.search?.finish(throwing: URLError(.notConnectedToInternet))
+                } else {
+                    self.search?.yield(CatalogSearchProgress(results: [], isFinal: true, isComplete: false))
+                }
+                try await self.waitUntil { !viewModel.isLoading }
+                XCTAssertEqual(self.publications, 3)
+                XCTAssertNotNil(viewModel.error)
+            }
+        }
+    }
+
+    func testAChangeOfSourcesOrProfileInAnIdleSearchPublishesNoneOfItsState() async throws {
+        try await forEachModel { viewModel in
+            let settings = ProfileSettings.current
+            settings.set(!settings.bool(forKey: SettingsKey.cinemetaDisabled), forKey: SettingsKey.cinemetaDisabled)
+            XCTAssertEqual(self.count { viewModel.performSearch(query: "") }, 0, "sources")
+            // The text and the history, which are set again for the new profile.
+            XCTAssertEqual(self.count { viewModel.activeProfileDidChange() }, 2, "profile")
+        }
+    }
+
+    /// Titles whose list keeps its length and ids, but not what a card shows: a revision left as it
+    /// was would keep the old ones on screen.
+    func testTheReleasedTitlesFollowEveryChangeOfTheResults() async throws {
+        try await forEachModel { viewModel in
+            let memo = ReleasedTitlesMemo()
+            @MainActor func shown() -> [NuvioMeta] {
+                memo.update(viewModel.results, revision: viewModel.resultsRevision, hideUnreleased: true)
+                return memo.titles
+            }
+            try await self.start("Matrix", in: viewModel)
+            for (poster, year) in [("a", 1999), ("b", 1999), ("b", 2999), ("b", 2000)] {
+                let title = NuvioMeta(id: "tt1", name: "Matrix", posterUrl: poster, type: "movie", year: year)
+                let revision = viewModel.resultsRevision
+                self.answer([title])
+                self.answer([title])
+                try await self.waitUntil { viewModel.results == [title] }
+                XCTAssertEqual(shown(), year == 2999 ? [] : [title])
+                XCTAssertEqual(viewModel.resultsRevision, revision + 1)
+            }
+            viewModel.searchText = ""
+            XCTAssertEqual(shown(), [])
+        }
+    }
+
+    private func forEachModel(
+        searchTimeout: TimeInterval = 60, _ body: (any SearchLifecycleModel) async throws -> Void
+    ) async throws {
+        // One at a time: each starts from the settings the one before left.
+        for makeViewModel in [
+            { SearchViewModel(repository: self.repository, searchTimeout: searchTimeout) },
+            { NetflixSearchViewModel(repository: self.repository, searchTimeout: searchTimeout) }
+        ] as [() -> any SearchLifecycleModel] {
+            let viewModel = makeViewModel()
+            counter = viewModel.objectWillChange.sink { self.publications += 1 }
+            try await body(viewModel)
+            viewModel.searchText = ""
+        }
+    }
+
+    private func start(_ query: String, in viewModel: any SearchLifecycleModel) async throws {
+        search = nil
+        viewModel.performSearch(query: query)
+        try await waitUntil { self.search != nil }
+    }
+
+    private func answer(_ results: [NuvioMeta], isFinal: Bool = false) {
+        search?.yield(CatalogSearchProgress(results: results, isFinal: isFinal, isComplete: isFinal))
+    }
+
+    private func count(_ work: () -> Void) -> Int {
+        publications = 0
+        work()
+        return publications
+    }
+
+    private func waitUntil(_ condition: () -> Bool, line: UInt = #line) async throws {
+        for _ in 0..<500 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        guard condition() else {
+            XCTFail("timed out", line: line)
+            throw CancellationError()
+        }
+    }
+}
+
 final class NativeSearchKeyboardHostTests: XCTestCase {
     func testCollapsedSearchBarRetainsTypedQueryAndNonZeroHeightWhenKeyboardDismissed() {
         let withQuery = NativeSearchKeyboardHost.collapsedBarContent(
@@ -2335,4 +2675,238 @@ final class NativeSearchKeyboardHostTests: XCTestCase {
         XCTAssertEqual(measured.width, 1920, accuracy: 1.0)
     }
 }
+
+final class SearchPeopleTests: XCTestCase {
+    func testStrongPersonMatchesPrioritizesExactAndPrefixWithPhotos() {
+        let brad = TmdbPersonMetadata(name: "Brad Pitt", role: "Actor", profileURL: "https://img/brad.jpg", tmdbId: 287, credit: .cast)
+        let bradley = TmdbPersonMetadata(name: "Bradley Cooper", role: "Actor", profileURL: "https://img/cooper.jpg", tmdbId: 51329, credit: .cast)
+        let noise = TmdbPersonMetadata(name: "Some Crew Member", role: "Sound", profileURL: nil, tmdbId: 999, credit: nil)
+        let noPhotoExact = TmdbPersonMetadata(name: "Brad Pitt", role: "Actor", profileURL: nil, tmdbId: 998, credit: .cast)
+
+        let matches = TmdbDetailsService.strongPersonMatches(
+            from: [noise, bradley, noPhotoExact, brad],
+            for: "brad pitt"
+        )
+        XCTAssertEqual(matches.map(\.tmdbId), [287, 998])
+
+        let prefixMatches = TmdbDetailsService.strongPersonMatches(
+            from: [noise, bradley, brad],
+            for: "brad pi"
+        )
+        XCTAssertEqual(prefixMatches.map(\.tmdbId), [287])
+    }
+
+    func testStrongPersonMatchesFiltersMovieTitleNoise() {
+        let people = [
+            TmdbPersonMetadata(name: "John Smith", role: "Crew", profileURL: "https://img/1.jpg", tmdbId: 1, credit: nil),
+            TmdbPersonMetadata(name: "Jane Matrixx", role: "Crew", profileURL: nil, tmdbId: 2, credit: nil),
+            TmdbPersonMetadata(name: "Christopher Nolan", role: nil, profileURL: "https://img/nolan.jpg", tmdbId: 525, credit: .director)
+        ]
+
+        XCTAssertTrue(TmdbDetailsService.strongPersonMatches(from: people, for: "Inception").isEmpty)
+        XCTAssertTrue(TmdbDetailsService.strongPersonMatches(from: people, for: "Matrix").isEmpty)
+        XCTAssertEqual(TmdbDetailsService.strongPersonMatches(from: people, for: "Nolan").map(\.tmdbId), [525])
+    }
+
+    @MainActor
+    func testSearchViewModelHidesPeopleTypeWhenUnavailable() async {
+        let vm = SearchViewModel(
+            repository: StubSearchRepository(),
+            peopleSearcher: { _ in
+                XCTFail("People searcher should not run when TMDB is unavailable")
+                return []
+            },
+            isPeopleSearchAvailable: { false }
+        )
+
+        XCTAssertFalse(vm.availableTypes.contains(.people))
+        vm.performSearch(query: "Brad Pitt")
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(vm.peopleResults.isEmpty)
+        XCTAssertTrue(vm.strongPeopleResults.isEmpty)
+    }
+
+    @MainActor
+    func testSearchViewModelPopulatesPeopleAndStrongMatchesAndDropsStaleResults() async {
+        let brad = TmdbPersonMetadata(name: "Brad Pitt", role: "Actor", profileURL: "https://img/brad.jpg", tmdbId: 287, credit: .cast)
+        let extra = TmdbPersonMetadata(name: "Other Result", role: "Crew", profileURL: nil, tmdbId: 400, credit: nil)
+        let keanu = TmdbPersonMetadata(name: "Keanu Reeves", role: "Actor", profileURL: "https://img/keanu.jpg", tmdbId: 6384, credit: .cast)
+        let repo = StubSearchRepository()
+
+        let vm = SearchViewModel(
+            repository: repo,
+            peopleSearcher: { query in
+                if query.lowercased().contains("brad") {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    return [brad, extra]
+                }
+                return [keanu]
+            },
+            isPeopleSearchAvailable: { true }
+        )
+
+        XCTAssertTrue(vm.availableTypes.contains(.people))
+
+        vm.performSearch(query: "Brad Pitt")
+        vm.performSearch(query: "Keanu")
+        try? await Task.sleep(for: .milliseconds(220))
+
+        XCTAssertEqual(vm.peopleResults.map(\.tmdbId), [6384])
+        XCTAssertEqual(vm.strongPeopleResults.map(\.tmdbId), [6384])
+
+        vm.setType(.people)
+        XCTAssertTrue(vm.results.isEmpty)
+        XCTAssertEqual(vm.peopleResults.map(\.tmdbId), [6384])
+    }
+
+    @MainActor
+    func testPeopleRowAndResultsGridDoNotOverlapAndStayFocusableInAllSearchViews() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let people = (1...5).map { idx in
+            TmdbPersonMetadata(
+                name: "Brad Test \(idx)",
+                role: "Actor",
+                profileURL: "https://example.invalid/brad\(idx).jpg",
+                tmdbId: idx,
+                credit: .cast
+            )
+        }
+        let repo = PeopleAndMoviesStubRepository()
+
+        func scrollFrames(in window: UIWindow) -> [CGRect] {
+            func walk(_ view: UIView) -> [CGRect] {
+                let current = (view is UIScrollView) ? [view.convert(view.bounds, to: window)] : []
+                return current + view.subviews.flatMap(walk)
+            }
+            return walk(window)
+        }
+
+        // Classic SearchView: outer ScrollView contains both the slim People row and LazyVGrid.
+        let classicWindow = UIWindow(windowScene: scene)
+        classicWindow.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        defer { classicWindow.isHidden = true }
+        let classicVM = SearchViewModel(
+            repository: repo,
+            peopleSearcher: { _ in people },
+            isPeopleSearchAvailable: { true }
+        )
+        classicVM.searchText = "Brad"
+        classicVM.performSearch(query: "Brad")
+        classicWindow.rootViewController = UIHostingController(rootView: AnyView(
+            SearchView(viewModel: classicVM, showDiscover: false, onContentClick: { _, _ in })
+                .environment(\.cardAppearance, CardAppearance())
+        ))
+        classicWindow.makeKeyAndVisible()
+        try await Task.sleep(for: .milliseconds(350))
+        classicWindow.layoutIfNeeded()
+        XCTAssertEqual(classicVM.results.count, 21)
+        XCTAssertEqual(classicVM.strongPeopleResults.count, 5)
+        let classicScrolls = scrollFrames(in: classicWindow)
+        XCTAssertEqual(classicScrolls.count, 2)
+        // Outer scroll view is tall enough to show People row plus content grid underneath.
+        XCTAssertGreaterThan(classicScrolls[0].height, classicScrolls[1].height + 200)
+
+        // Netflix SearchView: People row sits cleanly above both resultsList and resultsGrid without overlapping.
+        let netflixWindow = UIWindow(windowScene: scene)
+        netflixWindow.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        defer { netflixWindow.isHidden = true }
+        let netflixVM = NetflixSearchViewModel(
+            repository: repo,
+            peopleSearcher: { _ in people },
+            isPeopleSearchAvailable: { true }
+        )
+        netflixVM.searchText = "Brad"
+        netflixVM.performSearch(query: "Brad")
+        netflixWindow.rootViewController = UIHostingController(rootView: AnyView(
+            NetflixSearchView(viewModel: netflixVM, showDiscover: false, onContentClick: { _, _ in })
+                .environment(\.cardAppearance, CardAppearance())
+        ))
+        netflixWindow.makeKeyAndVisible()
+        try await Task.sleep(for: .milliseconds(350))
+        netflixWindow.layoutIfNeeded()
+        XCTAssertEqual(netflixVM.results.count, 21)
+        XCTAssertEqual(netflixVM.strongPeopleResults.count, 5)
+        let netflixScrolls = scrollFrames(in: netflixWindow).sorted { ($0.minY, $0.minX) < ($1.minY, $1.minX) }
+        XCTAssertEqual(netflixScrolls.count, 3)
+        let peopleRowFrame = netflixScrolls[0]
+        let listFrame = netflixScrolls[1]
+        let gridFrame = netflixScrolls[2]
+        XCTAssertLessThan(peopleRowFrame.maxY, listFrame.minY)
+        XCTAssertLessThan(peopleRowFrame.maxY, gridFrame.minY)
+        XCTAssertGreaterThan(listFrame.height, 250)
+        XCTAssertGreaterThan(gridFrame.height, 250)
+
+        // Verify SearchPersonCard does not install an unconditional onMoveCommand when onMove is nil.
+        let cardNoMove = SearchPersonCard(person: people[0], compact: true, onSelect: {})
+        XCTAssertNil(cardNoMove.onMove)
+
+        classicVM.searchText = ""
+        netflixVM.searchText = ""
+    }
+}
+
+private final class PeopleAndMoviesStubRepository: CatalogRepository {
+    func getHomeCatalogs() async throws -> [NuvioCatalog] { [] }
+    func getMetadata(id: String, type: String) async throws -> NuvioMeta { throw URLError(.badURL) }
+    func getStreams(id: String, type: String) async throws -> [NuvioStream] { [] }
+    func search(query: String) async throws -> [NuvioMeta] {
+        (1...21).map { i in
+            NuvioMeta(id: "m\(i)", name: "Movie \(i)", type: "movie", year: 2020)
+        }
+    }
+    func browseCatalog(contentType: String, catalogId: String, page: Int, genre: String?, year: Int?, sort: String?) async throws -> CatalogPage {
+        CatalogPage(items: [], hasMore: false, page: page)
+    }
+    func browseCatalog(contentType: String, catalogId: String, skip: Int, genre: String?) async throws -> CatalogPage {
+        CatalogPage(items: [], hasMore: false, page: 0, nextSkip: skip)
+    }
+    func browseCatalog(addonId: String?, contentType: String, catalogId: String, skip: Int, genre: String?) async throws -> CatalogPage {
+        CatalogPage(items: [], hasMore: false, page: 0, nextSkip: skip)
+    }
+    func getGenres(contentType: String) async throws -> [String] { [] }
+    func getCollectionFolderItems(sources: [NuvioCollectionCatalogSource], limit: Int) async -> [NuvioMeta] { [] }
+    func cacheCatalogMetadata(_ meta: NuvioMeta) {}
+    func cachedMetadata(for id: String) -> NuvioMeta? { nil }
+}
+
+private struct StubSearchRepository: CatalogRepository {
+    func getHomeCatalogs() async throws -> [NuvioCatalog] { [] }
+    func getMetadata(id: String, type: String) async throws -> NuvioMeta {
+        throw URLError(.badURL)
+    }
+    func getStreams(id: String, type: String) async throws -> [NuvioStream] { [] }
+    func search(query: String) async throws -> [NuvioMeta] { [] }
+    func browseCatalog(
+        contentType: String,
+        catalogId: String,
+        page: Int,
+        genre: String?,
+        year: Int?,
+        sort: String?
+    ) async throws -> CatalogPage {
+        CatalogPage(items: [], hasMore: false, page: page)
+    }
+    func browseCatalog(
+        contentType: String,
+        catalogId: String,
+        skip: Int,
+        genre: String?
+    ) async throws -> CatalogPage {
+        CatalogPage(items: [], hasMore: false, page: 0, nextSkip: skip)
+    }
+    func browseCatalog(
+        addonId: String?,
+        contentType: String,
+        catalogId: String,
+        skip: Int,
+        genre: String?
+    ) async throws -> CatalogPage {
+        CatalogPage(items: [], hasMore: false, page: 0, nextSkip: skip)
+    }
+    func getGenres(contentType: String) async throws -> [String] { [] }
+    func getCollectionFolderItems(sources: [NuvioCollectionCatalogSource], limit: Int) async -> [NuvioMeta] { [] }
+    func cacheCatalogMetadata(_ meta: NuvioMeta) {}
+    func cachedMetadata(for id: String) -> NuvioMeta? { nil }
+}
+
 

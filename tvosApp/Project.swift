@@ -49,8 +49,8 @@ let signingXCConfig: Path = .relativeToManifest("Configurations/Signing.xcconfig
 // MARK: - Shared values
 
 let bundleID = "com.pyksel.nuviotvos"
-let marketingVersion = "3.6.1"
-let projectVersion = "92"
+let marketingVersion = "3.6.2"
+let projectVersion = "93"
 // LibTrueHD 3.0.0 requires tvOS 18; APAC rendering itself is gated to tvOS 26+.
 let tvOSDeployment = "18.0"
 
@@ -152,6 +152,7 @@ let appTarget: Target = .target(
         "NuvioTV/Resources/SettingsSearchIndex.json",
         // Settings' guides, found by the Settings search: Markdown kept current from GitHub.
         .folderReference(path: "NuvioTV/Resources/SettingsGuides"),
+        .folderReference(path: "NuvioTV/Resources/PhoneRemote"),
         "NuvioTV/Resources/AppIcon.png",
         "NuvioTV/Resources/AudioLicenses/*.txt",
         "NuvioTV/Fonts/inter_variable.ttf",
@@ -211,8 +212,8 @@ let appTarget: Target = .target(
         base: [
             "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
             // Settings > Look > Appearance > App Icon: every `NuvioAppIcon` except
-            // `.classic` (primary), plus all eight Seasonal Effects variants.
-            "ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES": "BrandIconSeasonal NuvioIconOriginal NuvioIconOriginalSeasonal NuvioIconArcticBlue NuvioIconArcticBlueSeasonal NuvioIconEmerald NuvioIconEmeraldSeasonal NuvioIconRoseGold NuvioIconRoseGoldSeasonal NuvioIconCopper NuvioIconCopperSeasonal NuvioIconGraphite NuvioIconGraphiteSeasonal NuvioIconLiquidGlass NuvioIconLiquidGlassSeasonal",
+            // `.classic` (primary), plus all eight Seasonal Effects and eight New Year variants.
+            "ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES": "BrandIconSeasonal BrandIconNewYear NuvioIconOriginal NuvioIconOriginalSeasonal NuvioIconOriginalNewYear NuvioIconArcticBlue NuvioIconArcticBlueSeasonal NuvioIconArcticBlueNewYear NuvioIconEmerald NuvioIconEmeraldSeasonal NuvioIconEmeraldNewYear NuvioIconRoseGold NuvioIconRoseGoldSeasonal NuvioIconRoseGoldNewYear NuvioIconCopper NuvioIconCopperSeasonal NuvioIconCopperNewYear NuvioIconGraphite NuvioIconGraphiteSeasonal NuvioIconGraphiteNewYear NuvioIconLiquidGlass NuvioIconLiquidGlassSeasonal NuvioIconLiquidGlassNewYear",
             "FRAMEWORK_SEARCH_PATHS": ["$(inherited)", "$(SRCROOT)/../Vendor/LibTorrent"],
             "HEADER_SEARCH_PATHS": ["$(inherited)", "$(SRCROOT)/../Vendor/LibTorrent"],
             "LD_RUNPATH_SEARCH_PATHS": ["$(inherited)", "@executable_path/Frameworks"],

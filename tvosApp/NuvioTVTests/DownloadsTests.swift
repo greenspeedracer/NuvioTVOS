@@ -24,7 +24,7 @@ final class DownloadsTests: XCTestCase {
         }
         XCTAssertNil(obstacle("https://example.com/film.mkv"))
         XCTAssertEqual(obstacle("https://example.com/live/index.m3u8"), "No Download: HLS")
-        XCTAssertEqual(obstacle("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"), "No Download: Torrent (needs debrid)")
+        XCTAssertEqual(obstacle("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"), "No Download: Torrent (needs debrid or P2P)")
     }
 
     func testATorrentComesThroughDebrid() async throws {
@@ -56,9 +56,10 @@ final class DownloadsTests: XCTestCase {
         XCTAssertEqual(file, .success("https://debrid.example.com/d/1 Show.S01E02.mkv 7"))
         let list = await found(.success(url: URL(string: "https://debrid.example.com/a.m3u8")!, filename: nil, videoSize: nil))
         XCTAssertEqual(list, .failure(.playlist))
-        let stale = await found(.stale), busy = await found(.rateLimited), noKey = await found(.missingApiKey), off = await found(nil)
+        let stale = await found(.stale), busy = await found(.rateLimited), noKey = await found(.missingApiKey), unauthorized = await found(.unauthorized), off = await found(nil)
         XCTAssertEqual(stale, .failure(.notCached))
         XCTAssertEqual(busy, .failure(.debridBusy))
+        XCTAssertEqual(unauthorized, .failure(.debridUnauthorized))
         XCTAssertEqual(noKey, .failure(.debridFailed))
         XCTAssertEqual(off, .failure(.debridFailed), "debrid was turned off since")
     }
@@ -205,6 +206,23 @@ final class DownloadsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: file) }
         XCTAssertEqual(DownloadFiles.current(old), file.absoluteString)
     }
+
+    func testTheLimitIsKeptWhenTheSystemLetsMoreThrough() {
+        // What tvOS lets through is more than it is told, and a source has its own speed.
+        func speed(after steps: Int, limit: Double, excess: Double, source: Double) -> (speed: Double, factor: Double) {
+            var factor = 1.0
+            func now() -> Double { min(source, limit * factor * excess) }
+            for _ in 0..<steps { factor = DownloadManager.factor(after: factor, speed: now(), limit: limit) }
+            return (now(), factor)
+        }
+        XCTAssertEqual(speed(after: 6, limit: 2e6, excess: 1.7, source: 9e6).speed, 2e6, accuracy: 5e4)
+        XCTAssertEqual(speed(after: 6, limit: 5e6, excess: 1.6, source: 30e6).speed, 5e6, accuracy: 5e4)
+        let slow = speed(after: 9, limit: 5e6, excess: 1.6, source: 3e6)
+        XCTAssertEqual(slow.speed, 3e6, accuracy: 1)
+        XCTAssertEqual(slow.factor, 1)
+        XCTAssertEqual(DownloadManager.factor(after: 1, speed: 1e9, limit: 1e6), 0.2)
+        XCTAssertEqual(DownloadManager.factor(after: 0.5, speed: 0, limit: 1e6), 1)
+    }
 }
 
 final class NASFolderTests: XCTestCase {
@@ -250,6 +268,18 @@ final class NASFolderTests: XCTestCase {
     }
 
     @MainActor
+    func testANASRemovedDuringItsCheckStaysRemoved() async {
+        let check = NASFolderCheck()
+        var saved: String? = "NAS"
+        let problem = await check.run {
+            check.remove { saved = nil }
+            return nil
+        } save: { saved = "NAS" }
+        XCTAssertNil(problem)
+        XCTAssertNil(saved, "Remove was pressed before the NAS answered")
+    }
+
+    @MainActor
     func testACheckThatWorksSavesTheFolder() async {
         var saves = 0
         let problem = await NASFolderCheck().run { nil } save: { saves += 1 }
@@ -265,6 +295,92 @@ final class NASFolderTests: XCTestCase {
         let item = try XCTUnwrap(JSONDecoder().decode([DownloadItem].self, from: Data(old.utf8)).first)
         XCTAssertEqual(item.state, .done)
         XCTAssertFalse(item.isOnNAS)
+    }
+
+    func testSameSizeDifferentContentOn412NeverCountsAsUploadedOrDeletesLocalFile() async throws {
+        let folder = try XCTUnwrap(URL(string: "http://nas.local/dav/"))
+        let localPayload = Data("local-download-0123456789".utf8)
+        let remotePayload = Data("OTHER-EXISTING-9876543210".utf8)
+        XCTAssertEqual(localPayload.count, remotePayload.count)
+        XCTAssertNotEqual(localPayload, remotePayload)
+
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("nuvio-nas-412-\(UUID().uuidString).mkv")
+        try localPayload.write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        var remoteFiles: [URL: Data] = [
+            folder.appendingPathComponent("Film.mkv"): remotePayload
+        ]
+        var refused: Set<URL> = []
+        var refusedCount = 0
+        var uploaded = false
+        var deletedLocal = false
+
+        // Simulate HEAD falsely reporting .nothing for Film.mkv while PUT rejects with 412
+        // because an unrelated same-size file already exists at that URL.
+        for _ in 0..<4 {
+            guard let target = await DownloadManager.nextAvailableNASURL(
+                address: folder,
+                name: "Film.mkv",
+                avoiding: refused,
+                find: { url in
+                    if url == folder.appendingPathComponent("Film.mkv"), refused.isEmpty { return .nothing }
+                    return remoteFiles[url].map { .file(size: Int64($0.count)) } ?? .nothing
+                }
+            ) else {
+                XCTFail("Expected an unused numbered filename")
+                break
+            }
+
+            if remoteFiles[target] != nil {
+                // Server rejected PUT due to If-None-Match: *
+                let resolution = DownloadManager.nasUploadResolution(
+                    status: 412,
+                    problem: NASFolder.refusal(status: 412),
+                    refusedCount: refusedCount
+                )
+                XCTAssertEqual(resolution, .retryWithNewName)
+                XCTAssertNotEqual(resolution, .verifyWithHEAD)
+                refused.insert(target)
+                refusedCount += 1
+                continue
+            }
+
+            // Second attempt lands on a distinct numbered name and never overwrites the existing file.
+            XCTAssertEqual(target.lastPathComponent, "Film (2).mkv")
+            remoteFiles[target] = localPayload
+            let resolution = DownloadManager.nasUploadResolution(status: 201, problem: nil, refusedCount: refusedCount)
+            XCTAssertEqual(resolution, .verifyWithHEAD)
+            uploaded = true
+            deletedLocal = true
+            break
+        }
+
+        XCTAssertTrue(uploaded)
+        XCTAssertTrue(deletedLocal)
+        XCTAssertEqual(remoteFiles[folder.appendingPathComponent("Film.mkv")], remotePayload, "Existing same-size file must stay untouched")
+        XCTAssertEqual(remoteFiles[folder.appendingPathComponent("Film (2).mkv")], localPayload)
+
+        // When every retry gets 412 (even if HEAD returns the same byte size), upload fails and local file stays intact.
+        let exhausted = DownloadManager.nasUploadResolution(
+            status: 412,
+            problem: NASFolder.refusal(status: 412),
+            refusedCount: 3
+        )
+        XCTAssertEqual(exhausted, .fail(NASFolder.refusal(status: 412)!))
+        XCTAssertNotEqual(exhausted, .verifyWithHEAD)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempURL.path))
+        XCTAssertEqual(try Data(contentsOf: tempURL), localPayload)
+
+        // Exhausting all numbered slots returns nil instead of reusing a refused URL.
+        let allRefused = Set((1...50).map { folder.appendingPathComponent(NASFolder.numbered("Film.mkv", $0)) })
+        let noneAvailable = await DownloadManager.nextAvailableNASURL(
+            address: folder,
+            name: "Film.mkv",
+            avoiding: allRefused,
+            find: { _ in .nothing }
+        )
+        XCTAssertNil(noneAvailable)
     }
 }
 

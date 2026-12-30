@@ -425,4 +425,91 @@ final class AppLanguageTests: XCTestCase {
         L10n.reload(languageTag: "fr")
         XCTAssertEqual(SettingsCategory.whatsNew.title, "Nouveautés")
     }
+
+    func testOnlyEnglishAndTheLanguageInUseAreDecoded() {
+        defer { L10n.reload(languageTag: nil) }
+
+        L10n.reload(languageTag: "fr")
+        XCTAssertEqual(L10n.loadedLanguageTags, ["en", "fr"])
+        XCTAssertEqual(L10n.string("tvos_status_released", fallback: ""), "SORTI")
+        XCTAssertEqual(L10n.englishString("tvos_status_released", fallback: ""), "RELEASED")
+
+        L10n.reload(languageTag: "de")
+        XCTAssertEqual(L10n.loadedLanguageTags, ["en", "de"])
+        XCTAssertEqual(L10n.string("tvos_status_released", fallback: ""), "VERÖFFENTLICHT")
+        XCTAssertEqual(L10n.englishString("tvos_status_released", fallback: ""), "RELEASED")
+    }
+
+    func testDecodedTablesGiveTheStringsOfTheWholeCatalog() throws {
+        defer { L10n.reload(languageTag: nil) }
+
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "AppLanguageCatalog", withExtension: "json"))
+        let whole = try JSONDecoder().decode([String: [String: String]].self, from: Data(contentsOf: url))
+        let english = try XCTUnwrap(whole["en"])
+
+        for tag in ["fr", "zh-TW", "pt-BR"] {
+            let table = try XCTUnwrap(whole[tag])
+            L10n.reload(languageTag: tag)
+            let different = english.keys.filter { key in
+                let expected = [table[key], english[key]].compactMap { $0 }.first { !$0.isEmpty }
+                return L10n.string(key, fallback: "") != expected ?? ""
+            }
+            XCTAssertEqual(different.sorted(), [], tag)
+        }
+    }
+
+    func testSystemLanguageVariantsDecodeTheirTable() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.persistentDomain(forName: Bundle.main.bundleIdentifier!)?["AppleLanguages"]
+        defer {
+            defaults.set(previous, forKey: "AppleLanguages")
+            L10n.reload(languageTag: nil)
+        }
+
+        for (preferred, tag, settings) in [
+            ("zh-Hant-HK", "zh-TW", "設定"), ("pt-BR", "pt-BR", "Ajustes"), ("fr-CA", "fr", "Paramètres"),
+        ] {
+            defaults.set([preferred], forKey: "AppleLanguages")
+            L10n.reload(languageTag: nil)
+            XCTAssertEqual(L10n.loadedLanguageTags, ["en", tag], preferred)
+            XCTAssertEqual(L10n.string("nav_settings", fallback: ""), settings, preferred)
+        }
+    }
+
+    func testArabicWatchPartyAndNewFeatureTranslations() {
+        defer { L10n.reload(languageTag: nil) }
+
+        L10n.reload(languageTag: "ar")
+        XCTAssertEqual(L10n.string("nav_watch_party", fallback: "Watch Party"), "مشاهدة جماعية")
+        XCTAssertFalse(L10n.string("nav_watch_party", fallback: "").contains("Watch Party"))
+        XCTAssertEqual(L10n.string("party_code_label", fallback: "Party code"), "رمز الغرفة")
+        XCTAssertNotEqual(L10n.string("party_code_label", fallback: ""), "كود الحزب")
+
+        XCTAssertEqual(L10n.optionLabel("TV App"), "تطبيق التلفاز")
+        XCTAssertEqual(HomeLayoutOption.label("TV App"), "تطبيق التلفاز")
+        XCTAssertEqual(L10n.optionLabel("Desktop"), "سطح المكتب")
+        XCTAssertEqual(HomeLayoutOption.label("Desktop"), "سطح المكتب")
+        XCTAssertEqual(HomeLayoutOption.label("Grid View"), "شبكة الملصقات")
+
+        XCTAssertEqual(TVAppHome.PageAppearance.light.label, "فاتح")
+        XCTAssertEqual(TVAppHome.PageAppearance.dark.label, "داكن")
+        XCTAssertEqual(TVAppHome.FolderCardStyle.poster.label, "ملصق")
+        XCTAssertEqual(TVAppHome.FolderCardStyle.smallLandscape.label, "أفقي صغير")
+        XCTAssertEqual(TVAppHome.FolderCardStyle.featured.label, "مميز")
+
+        XCTAssertEqual(CollectionTileShape.poster.label, "ملصق")
+        XCTAssertEqual(CollectionTileShape.landscape.label, "أفقي")
+        XCTAssertEqual(CollectionTileShape.square.label, "مربع")
+
+        for (key, english) in [
+            ("settings_assistant_title", "Settings Assistant"),
+            ("settings_guides_title", "Guides"),
+            ("tvos_layout_layout_subtitle_desktop", "Default and Compact follow the focused title with a hero above rows of posters. Poster Grid opens on a slideshow hero above a grid of posters. TV App opens on a full-screen hero above one row per catalog, like the Apple TV app. Desktop scrolls a slideshow hero away above one row per catalog, like the desktop app."),
+            ("party_settings_description", "Join friends with a party code"),
+        ] {
+            let value = L10n.string(key, fallback: "")
+            XCTAssertFalse(value.isEmpty, "ar.\(key) should not be empty")
+            XCTAssertNotEqual(value, english, "ar.\(key) should be translated")
+        }
+    }
 }

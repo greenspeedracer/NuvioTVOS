@@ -2279,6 +2279,8 @@ actor WebVTTStoryboardProvider: TrickplayProviding {
 
     private let cues: [Cue]
     private var spriteCache: [URL: CGImage] = [:]
+    /// The cached sheets in the order they were stored: a dictionary has none.
+    private var spriteOrder: [URL] = []
 
     init(cues: [Cue]) {
         self.cues = cues.sorted(by: { $0.startSeconds < $1.startSeconds })
@@ -2395,9 +2397,12 @@ actor WebVTTStoryboardProvider: TrickplayProviding {
             return nil
         }
 
-        spriteCache[url] = image
-        if spriteCache.count > 10 {
-            spriteCache.remove(at: spriteCache.startIndex)
+        // Two requests can load the same sheet at once: it is listed once.
+        if spriteCache.updateValue(image, forKey: url) == nil {
+            spriteOrder.append(url)
+        }
+        if spriteOrder.count > 10 {
+            spriteCache.removeValue(forKey: spriteOrder.removeFirst())
         }
 
         return image
@@ -3033,6 +3038,29 @@ final class IPTVLivePreviewHandoffStore: ObservableObject {
         if notify && hadPendingReturn {
             returnGeneration &+= 1
         }
+    }
+}
+
+/// The engine publishes several clock values for one tick, all before the main queue runs the
+/// hop of the first: that hop copies them all, and the values behind it ask for no hop of their own.
+enum AetherClockCopy {
+    @MainActor
+    static func observe<Changes: Publisher>(
+        _ changes: Changes,
+        copy: @escaping () -> Void
+    ) -> AnyCancellable where Changes.Failure == Never {
+        var isCopyPending = false
+        return changes
+            .filter { _ in
+                guard !isCopyPending else { return false }
+                isCopyPending = true
+                return true
+            }
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                isCopyPending = false
+                copy()
+            }
     }
 }
 
@@ -3902,14 +3930,17 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
     func makeOpeningSampler(loadedUntil: @escaping @MainActor () -> Double) async -> OpeningSampler? {
         guard !isAwaitingEngineLoad, let context = thumbnailSourceContext, !context.isLive, !context.isKnownHLS else { return nil }
         if context.playbackURL?.isFileURL == true {
-            return SoundSampler { [weak self] in self?.engine.makeAudioSampler().map { ($0, nil) } }
+            return SoundSampler { [weak self] in self?.engine.makeAudioSampler().map { ($0, nil, nil) } }
         }
         if !OpeningSound.readsAhead(in: ProfileSettings.current), let url = context.playbackURL,
            let cached = await PlaybackStreamCacheManager.shared.thumbnailSource(for: url) {
             guard thumbnailSourceContext == context, durationMs > 0 else { return nil }
             let bytesPerSecond = Double(cached.fileLength) / (Double(durationMs) / 1000)
-            return SoundSampler { [weak self] in
-                self?.engine.makeAudioSampler(reader: PlaybackStreamCacheIOReader(source: cached)).map { ($0, nil) }
+            return SoundSampler(cacheRanges: {
+                await PlaybackStreamCacheManager.shared.currentCachedRanges()
+            }) { [weak self] in
+                let cacheReader = PlaybackStreamCacheIOReader(source: cached)
+                return self?.engine.makeAudioSampler(reader: cacheReader).map { ($0, nil, cacheReader) }
             } mayRead: { [weak self] place in
                 let ranges = await PlaybackStreamCacheManager.shared.currentCachedRanges()
                 return self?.thumbnailSourceContext == context
@@ -3923,7 +3954,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             let reader = SeekPreviewRangeReader(
                 transport: transport, maximumFetchBytes: OpeningSamples.requestBytes, cacheLimitBytes: OpeningSamples.keptBytes
             )
-            return self?.engine.makeAudioSampler(reader: reader).map { ($0, reader) }
+            return self?.engine.makeAudioSampler(reader: reader).map { ($0, reader, nil) }
         } mayRead: { [weak self] place in
             guard let self, self.thumbnailSourceContext == context else { return false }
             return (isUsenet && OpeningSamples.isLoaded(place, playing: self.engine.sourceTime, until: loadedUntil()))
@@ -3993,6 +4024,8 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             forwardBufferSeconds: forwardBufferSeconds,
             throughputMbps: telemetry?.networkThroughputMbps.map { max($0, linkMbps) },
             bitrateMbps: telemetry?.averageBitrateMbps ?? containerBitrate,
+            // Only AVPlayer reports its buffer, and only AVPlayer keeps to this target.
+            bufferTargetSeconds: telemetry?.forwardBufferSeconds.map { _ in adaptiveVODBufferPolicy.target },
             playbackHoldsConnection: !UsenetStreamServer.isStreamURL(thumbnailSourceContext?.playbackURL))
     }
 
@@ -5261,13 +5294,11 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             }
             .store(in: &cancellables)
 
-        engine.clock.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self, !self.isAwaitingEngineLoad else { return }
-                self.refreshClock()
-            }
-            .store(in: &cancellables)
+        AetherClockCopy.observe(engine.clock.objectWillChange) { [weak self] in
+            guard let self, !self.isAwaitingEngineLoad else { return }
+            self.refreshClock()
+        }
+        .store(in: &cancellables)
 
         engine.clock.$sourceTime
             .receive(on: DispatchQueue.main)
@@ -6135,6 +6166,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         let isTorrentStream = TorrentStreamServer.isStreamURL(request.videoURL)
         self.isLocalPlaybackCache = isLocalPlaybackCache
         self.isRemoteStream = isRemote || isLocalPlaybackCache || isUsenetStream || isTorrentStream
+            || PluginLoopbackServer.isResolveURL(request.videoURL)
 
         let streamKey = request.canonicalMediaKey
             ?? TrickplayDiskCache.streamKey(for: request.videoURL.absoluteString)
@@ -6282,6 +6314,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         let isTorrentStream = TorrentStreamServer.isStreamURL(request.videoURL)
         self.isLocalPlaybackCache = isLocalPlaybackCache
         self.isRemoteStream = isRemote || isLocalPlaybackCache || isUsenetStream || isTorrentStream
+            || PluginLoopbackServer.isResolveURL(request.videoURL)
         let streamKey = request.canonicalMediaKey
             ?? TrickplayDiskCache.streamKey(for: request.videoURL.absoluteString)
         self.currentStreamKey = streamKey
@@ -6586,6 +6619,11 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             nativeVideoFrameRecovery: isLive
         )
         builtOptions.lineArt = lineArtSettings
+        builtOptions.sharesSourceBytes = Self.shouldShareSourceBytes(
+            isLive: isLive,
+            isRemoteHLS: isRemoteHLS,
+            isLocalPlaybackCache: isLocalPlaybackCache
+        )
         // Preserve native DD+ Atmos instead of silently dropping it for SDR upscaling when
         // Spatial Audio isn't decoding E-AC-3 JOC to a bed (UpscaleRouteDecision.costsAtmos).
         builtOptions.upscaleYieldsToAtmos = true
@@ -6956,6 +6994,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         let preserveSubwooferBass = ProfileSettings.current.bool(forKey: SettingsKey.preserveSubwooferBassInStereo)
         let binauralMode = ProfileSettings.current.string(forKey: SettingsKey.binauralAudio)
         let isHeadphoneRoute = PlaybackSystemMonitor.isHeadphoneAudioRouteActive
+        let downmixMaxChannels = AudioDownmix.maxChannels(in: ProfileSettings.current)
         return Self.resolvedAudioShaping(
             dialogue: activeDialogue,
             reduceLoud: activeReduceLoud,
@@ -6964,6 +7003,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
             preserveSubwooferBassInStereo: preserveSubwooferBass,
             binauralMode: binauralMode,
             isHeadphoneRoute: isHeadphoneRoute,
+            downmixMaxChannels: downmixMaxChannels,
             isStereoRoute: preserveSubwooferBass && PlaybackSystemMonitor.isStereoAudioRouteActive
         )
     }
@@ -7014,6 +7054,7 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         preserveSubwooferBassInStereo: Bool,
         binauralMode: String?,
         isHeadphoneRoute: Bool,
+        downmixMaxChannels: Int? = nil,
         isStereoRoute: Bool
     ) -> AudioShaping {
         let targetLUFS: Double?
@@ -7034,7 +7075,9 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         // surround and Atmos.
         let foldsBassIntoStereo = !binaural && preserveSubwooferBassInStereo && isStereoRoute
         let lfeMixDB: Double? = foldsBassIntoStereo ? 0.0 : nil
-        let maxChannels: Int? = foldsBassIntoStereo ? 2 : nil
+        // Folding the bass already gives two channels. Otherwise Settings → Audio → Downmix sets
+        // the ceiling, when it is on.
+        let maxChannels: Int? = binaural ? nil : (foldsBassIntoStereo ? 2 : downmixMaxChannels)
 
         let dialogueGainDB: Double
         switch dialogue {
@@ -7771,6 +7814,14 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
         (!isLocalPlaybackCache && isRemote) || isUsenetStream || isTorrentStream
     }
 
+    nonisolated static func shouldShareSourceBytes(
+        isLive: Bool,
+        isRemoteHLS: Bool,
+        isLocalPlaybackCache: Bool
+    ) -> Bool {
+        !isLive && !isRemoteHLS && !isLocalPlaybackCache
+    }
+
     /// Upscaling stays enabled by default; users can opt out in Settings.
     nonisolated static let defaultUpscalingEnabled = true
     nonisolated static let defaultProgressiveDeinterlacingEnabled = true
@@ -8461,25 +8512,32 @@ final class AetherPlaybackController: UIViewController, PlaybackEngineControllin
 /// What `makeOpeningSampler` hands out.
 @MainActor
 private final class SoundSampler: OpeningSampler {
-    typealias Source = (sampler: AudioSampler, reader: SeekPreviewRangeReader?)
+    typealias Source = (sampler: AudioSampler, reader: SeekPreviewRangeReader?, cacheReader: PlaybackStreamCacheIOReader?)
 
     private let transport: SeekPreviewRangeTransport?
+    private let cacheRanges: (@MainActor () async -> [Range<Int64>])?
     private let open: @MainActor () -> Source?
     private let mayRead: @MainActor (_ place: Double) async -> Bool
     private var source: Source?
+    private var blockedPlaces: [Double: [Range<Int64>]] = [:]
     private var isReading = false
     private var isClosed = false
 
-    init(over transport: SeekPreviewRangeTransport? = nil, open: @escaping @MainActor () -> Source?,
+    init(over transport: SeekPreviewRangeTransport? = nil,
+         cacheRanges: (@MainActor () async -> [Range<Int64>])? = nil,
+         open: @escaping @MainActor () -> Source?,
          mayRead: @escaping @MainActor (_ place: Double) async -> Bool = { _ in true }) {
-        (self.transport, self.open, self.mayRead) = (transport, open, mayRead)
+        (self.transport, self.cacheRanges, self.open, self.mayRead) = (transport, cacheRanges, open, mayRead)
     }
 
     func sample(at place: Double) async -> AudioSampler.Outcome {
         guard !isClosed, transport?.trippedReason == nil else { return .unavailable }
+        let rangesBefore = await cacheRanges?()
+        if let rangesBefore, blockedPlaces[place] == rangesBefore { return .yielded }
         guard await mayRead(place) else { return .yielded }
         guard !isClosed, let current = source ?? open() else { return .unavailable }
         source = current
+        current.cacheReader?.resetCachedChunkMiss()
         current.reader?.setNetworkPermitted(true)
         isReading = true
         // The next file doesn't wait for a read of this one.
@@ -8488,8 +8546,15 @@ private final class SoundSampler: OpeningSampler {
         } onCancel: {
             current.sampler.close()
             current.reader?.close()
+            current.cacheReader?.close()
         }
         isReading = false
+        if case .unavailable = outcome, let cacheReader = current.cacheReader, cacheReader.didMissCachedChunk {
+            if let rangesBefore { blockedPlaces[place] = rangesBefore }
+            closeSource()
+            return .yielded
+        }
+        blockedPlaces.removeValue(forKey: place)
         return isClosed || source != nil ? outcome : .yielded
     }
 
@@ -8509,6 +8574,7 @@ private final class SoundSampler: OpeningSampler {
     private func closeSource() {
         source?.sampler.close()
         source?.reader?.close()
+        source?.cacheReader?.close()
         source = nil
     }
 }

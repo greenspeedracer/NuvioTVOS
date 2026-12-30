@@ -170,7 +170,7 @@ public class ProfileManager {
                 var profile = profile
                 // A profile can be protected by the account-level PIN service
                 // even when this Apple TV has no locally cached PIN secret.
-                profile.isPinProtected = profile.isPinProtected || ProfilePinStore.hasPin(for: profile.id)
+                profile.isPinProtected = profile.isPinProtected || hasPin(id: profile.id)
                 return profile
             }
             if profiles != rawProfiles {
@@ -212,8 +212,8 @@ public class ProfileManager {
         return profile
     }
 
-    public func getActiveProfile() throws -> Profile? {
-        let profiles = (try? getProfiles()) ?? []
+    /// Takes the loaded list: reading it again would also ask each profile's PIN again.
+    public func getActiveProfile(in profiles: [Profile]) throws -> Profile? {
         if let id = UserDefaults.standard.string(forKey: Self.activePinKey),
            let activeProfile = profiles.first(where: { $0.id == id }) {
             return activeProfile
@@ -665,6 +665,11 @@ public class ProfileViewModel: ObservableObject {
         lastActiveProfileId = UserDefaults.standard.string(forKey: "nuvio.lastActiveProfileId")
         loadProfiles()
         loadActiveProfile()
+        // The language was first read before any profile was active, from the shared
+        // settings, which hold the last one any profile chose.
+        AppLocaleManager.shared.reloadFromProfileStore()
+        // The font falls back to those settings when this profile never saved one.
+        AppFontManager.shared.reloadFromProfileStore()
 
         // Reload when sync (or any other path) writes new profiles so the
         // Who's-Watching screen updates live after login / first sync.
@@ -849,7 +854,7 @@ public class ProfileViewModel: ObservableObject {
             return
         }
         do {
-            let profile = try manager.getActiveProfile()
+            let profile = try manager.getActiveProfile(in: profiles)
             // Scope watch history and settings to this profile before the UI reads them.
             prepareProfileContextChange(to: profile?.id)
             ProfileSettings.setActiveProfile(profile?.id, isPrimary: profile?.isAdmin)

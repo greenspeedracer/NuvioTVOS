@@ -1189,6 +1189,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
     private var pendingHTTPHeaders: [String: String] = [:]
     private var pendingHTTPHeaderSourceURL: URL?
     private var pendingIsLiveStream = false
+    /// The playing file's sound, while openings are to be recognized in it.
+    private(set) var sound: MPVSound?
     private var pendingLoadConfiguration: MPVLoadConfiguration?
     private var currentMediaTitle: String?
     private var currentMediaArtist: String?
@@ -1466,7 +1468,15 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         checkError(mpv_set_option_string(mpv, "ao", Self.defaultAudioOutput))
         // AVSampleBufferAudioRenderer follows tvOS's active output route without
         // using the failing RemoteIO callback from MPV's AudioUnit backend.
-        checkError(mpv_set_option_string(mpv, "audio-channels", "auto-safe"))
+        // Settings → Audio → Downmix names the widest layout allowed. Off
+        // keeps the route's own layout.
+        let downmixChannels = AudioDownmix.mpvChannels(in: ProfileSettings.current)
+        checkError(mpv_set_option_string(mpv, "audio-channels", downmixChannels ?? "auto-safe"), context: "audio-channels")
+        // Maintain Original Audio on Downmix, switched off, lowers the mix so
+        // it cannot clip. Left at mpv's default while Downmix is off.
+        if AudioDownmix.mpvNormalizesDownmix(in: ProfileSettings.current) == true {
+            checkError(mpv_set_option_string(mpv, "audio-normalize-downmix", "yes"), context: "audio-normalize-downmix")
+        }
         // AVFoundation accepts interleaved PCM; packed float preserves decoded
         // precision while supporting route-selected stereo or multichannel audio.
         checkError(mpv_set_option_string(mpv, "audio-format", "float"))
@@ -1513,8 +1523,18 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         checkError(mpv_set_option_string(mpv, "demuxer-mkv-subtitle-preroll", "yes"), context: "demuxer-mkv-subtitle-preroll")
         checkError(mpv_set_option_string(mpv, "demuxer-mkv-subtitle-preroll-secs", "2"), context: "demuxer-mkv-subtitle-preroll-secs")
         checkError(mpv_set_option_string(mpv, "sub-fix-timing", "no"), context: "sub-fix-timing")
-        if let audioLanguage = SubtitleLanguagePreferences.preferredAudioLanguage(),
-           let alang = SubtitleLanguagePreferences.mpvLanguageList(for: [audioLanguage]) {
+        // The preferred language, then the secondary one when it is set.
+        // The secondary only backs up a preferred language. With none, mpv
+        // gets no list and plays the file's default track, as before.
+        var audioLanguages: [String] = []
+        if let preferred = SubtitleLanguagePreferences.preferredAudioLanguage() {
+            audioLanguages = [preferred]
+            if let secondary = SubtitleLanguagePreferences.secondaryAudioLanguage(), secondary != preferred {
+                audioLanguages.append(secondary)
+            }
+        }
+        if !audioLanguages.isEmpty,
+           let alang = SubtitleLanguagePreferences.mpvLanguageList(for: audioLanguages) {
             checkError(mpv_set_option_string(mpv, "alang", alang), context: "alang")
         }
         let preferredSubtitleLanguages = SubtitleLanguagePreferences.orderedFromDefaults()
@@ -2133,7 +2153,11 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         )
         let playerAddress = MPVStreamProtocolBridge.playerAddress(
             for: url, isLiveStream: pendingIsLiveStream, hasHTTPHeaders: sourceHasHTTPHeaders)
-        let loadfileStatus = command("loadfile", args: [playerAddress, "replace"])
+        sound?.stop()
+        sound = lastSubmittedLoadRequest?.isListenedTo == true ? MPVSound(recorder: self) : nil
+        // As the file's own option: the one playing until now would still be recorded otherwise.
+        let recording = sound?.path.map { ["-1", "stream-record=%\($0.utf8.count)%\($0)"] } ?? []
+        let loadfileStatus = command("loadfile", args: [playerAddress, "replace"] + recording)
         // loadfile replace creates its playlist entry synchronously. Unlike
         // path/duration, the entry ID distinguishes reloading the same URL.
         let playlistEntryID = loadfileStatus.flatMap { $0 >= 0 ? readOptionalInt64Property("playlist/0/id") : nil }
@@ -2261,6 +2285,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         seekWatchdogLog("[SeekWatchdog][#\(seekId)] ⏩ Seek started -> target: \(targetMs)ms (current: \(positionMs)ms, duration: \(durationMs)ms, isLocalCache: \(isLocalOrDiskCacheStream))")
         subtitleTranslationState.cancelPendingTranslations()
         rememberExplicitSeek(to: targetMs)
+        sound?.willSeek(to: Double(targetMs) / 1000)
         command("seek", args: [String(format: "%.3f", Double(targetMs) / 1000.0), exact ? "absolute+exact" : "absolute+keyframes"])
     }
 
@@ -2908,11 +2933,23 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         setStringProperty("sub-margin-y", String(style.subMarginY))
         setStringProperty("sub-margin-x", String(style.subMarginX))
         setStringProperty("sub-spacing", String(style.subSpacing))
-        setStringProperty("sub-shadow-offset", style.backgroundEnabled ? "4" : "0")
+        // Subtitle Style → Drop shadow. mpv has one offset for the backdrop
+        // box and the shadow, so the shadow is drawn only while the backdrop
+        // is off. The shadow has its own color option.
+        let drawsShadow = style.hasShadow && !style.backgroundEnabled
+        setStringProperty("sub-shadow-offset", style.backgroundEnabled ? "4" : (drawsShadow ? String(style.resolvedShadowSize) : "0"))
         setStringProperty("sub-border-style", style.backgroundEnabled ? "background-box" : "outline-and-shadow")
         setStringProperty("sub-color", style.subColor)
         setStringProperty("sub-outline-color", style.subOutlineColor)
         setStringProperty("sub-back-color", style.subBackgroundColor)
+        if drawsShadow {
+            setStringProperty("sub-shadow-color", style.subShadowColor)
+        }
+        // Settings → Subtitles → Strip SDH Subtitles: mpv's own filter, for
+        // text subtitles (not image subtitles, not styled ASS).
+        let stripsSDH = ProfileSettings.current.object(forKey: SettingsKey.subtitleStripSDH) as? Bool ?? false
+        setStringProperty("sub-filter-sdh", stripsSDH ? "yes" : "no")
+        setStringProperty("sub-filter-sdh-harder", stripsSDH ? "yes" : "no")
         if !style.mpvFontName.isEmpty {
             setStringProperty("sub-font", style.mpvFontName)
         } else {
@@ -2988,6 +3025,8 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         teardownMPVRemoteCommands()
         #endif
+        sound?.stop()
+        sound = nil
         guard let ctx = mpv else { return }
         mpv = nil  // nil first so the event loop stops reading
         clearPendingTrackCommands()
@@ -4728,6 +4767,7 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             localOrDiskCache: isLocalOrDiskCacheStream
         ))
     }
+#endif
 
     private func readOptionalFlagProperty(_ name: String) -> Bool? {
         guard mpv != nil else { return nil }
@@ -4742,7 +4782,6 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
         let result = String(cString: value)
         return result.isEmpty ? nil : result
     }
-#endif
 
     private func getDouble(_ name: String) -> Double {
         readDoubleProperty(name) ?? 0
@@ -4823,6 +4862,23 @@ final class MPVPlayerViewController: UIViewController, PlaybackEngineControlling
             }
         }
     }
+}
+
+// MARK: - Sound
+
+extension MPVPlayerViewController: MPVSoundRecorder {
+    func record(to path: String?) {
+        setStringProperty("stream-record", path ?? "")
+    }
+
+    var loadedUntil: Double? {
+        readOptionalFlagProperty("seeking") == false ? readDoubleProperty("demuxer-cache-time") : nil
+    }
+
+    var hasLoadedAll: Bool { readOptionalFlagProperty("demuxer-cache-state/eof") == true }
+    var playedUntil: Double { Double(positionMs) / 1000 }
+    var fileSize: Int64? { readOptionalInt64Property("file-size").flatMap { $0 > 0 ? $0 : nil } }
+    var playsHLS: Bool { readOptionalStringProperty("file-format")?.contains("hls") == true }
 }
 
 // MARK: - Metal Layer

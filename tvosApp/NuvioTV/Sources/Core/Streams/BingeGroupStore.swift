@@ -82,9 +82,10 @@ enum BingeGroupStore {
 
         // The legacy value is the recovery copy until the replacement has
         // reached durable storage. Keep it if encoding or the file write fails.
+        // Removing an absent key still tells every observer that settings changed.
         if didPersist {
             let store = defaults(for: profileId)
-            store.removeObject(forKey: prefix + trimmedId)
+            store.setIfChanged(nil, forKey: prefix + trimmedId)
         }
     }
 
@@ -225,5 +226,34 @@ enum BingeGroupStore {
             return ProfileSettings.store(for: profileId)
         }
         return ProfileSettings.current
+    }
+}
+
+enum ContinueWatchingAutoSourceMode: Equatable {
+    /// Open the manual source picker on Details.
+    case manualPicker
+    /// Resolve automatically using full Smart Stream Selection ranking.
+    case smartSelection
+    /// Resolve automatically only when a source matches the remembered series binge group or release.
+    case reuseBingeGroupOnly
+}
+
+enum ContinueWatchingPlaybackPolicy {
+    /// Decides what Continue Watching should do when there is no valid saved
+    /// link for the title or episode being opened.
+    static func sourceMode(
+        startFromBeginning: Bool,
+        isSeries: Bool,
+        smartStreamSelection: Bool,
+        reuseBingeGroup: Bool,
+        hasRememberedBingeGroup: Bool
+    ) -> ContinueWatchingAutoSourceMode {
+        if startFromBeginning || smartStreamSelection {
+            return .smartSelection
+        }
+        if isSeries, reuseBingeGroup, hasRememberedBingeGroup {
+            return .reuseBingeGroupOnly
+        }
+        return .manualPicker
     }
 }

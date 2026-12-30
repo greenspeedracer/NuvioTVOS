@@ -1,7 +1,7 @@
 import XCTest
 @testable import NuvioTV
 
-private enum ProfileManagerTestDefaults {
+enum ProfileManagerTestDefaults {
     private static let profilesKey = "nuvio.profiles"
     private static let primaryProfileKey = "nuvio.tv.profile.settings.isPrimary"
 
@@ -42,7 +42,7 @@ private enum ProfileManagerTestDefaults {
     }
 }
 
-private struct ProfileTestContextSnapshot {
+struct ProfileTestContextSnapshot {
     private static let primaryProfileKey = "nuvio.tv.profile.settings.isPrimary"
     private static let lastActiveProfileKey = "nuvio.lastActiveProfileId"
     private static let managerActiveProfileKey = "nuvio.active_profile_id"
@@ -475,6 +475,75 @@ final class ProfileManagerLimitTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    @MainActor
+    func testLaunchOpensInTheStartingProfilesLanguage() throws {
+        let key = AppLocaleManager.storageKey
+        let sharedLanguage = UserDefaults.standard.object(forKey: key)
+        let language = AppLocaleManager.shared.language
+        defer {
+            AppLocaleManager.shared.setLanguage(language, persist: false)
+            UserDefaults.standard.set(sharedLanguage, forKey: key)
+        }
+        let french = Profile(id: UUID().uuidString, name: "French")
+        let german = Profile(id: UUID().uuidString, name: "German")
+        fixtureProfileIDs = [french.id, german.id]
+        fixtureProfileIDs.forEach(ProfileManagerTestDefaults.seedIsolatedProfileScope)
+        let manager = try ProfileManager(baseDir: tempDir.path)
+        try manager.replaceProfiles([french, german])
+        try manager.switchProfile(id: french.id)
+
+        // The German profile's language is the last one changed, then the app starts again:
+        // no profile is active yet, and the language is the shared one.
+        ProfileSettings.setActiveProfile(french.id, isPrimary: false)
+        AppLocaleManager.shared.setLanguage(.french)
+        ProfileSettings.setActiveProfile(german.id, isPrimary: false)
+        AppLocaleManager.shared.setLanguage(.german)
+        ProfileSettings.clearActiveProfile()
+
+        let viewModel = ProfileViewModel(profileManager: manager)
+        XCTAssertEqual(viewModel.activeProfile?.id, french.id)
+        XCTAssertEqual(AppLocaleManager.shared.language, .french)
+        XCTAssertEqual(L10n.string("nav_calendar", fallback: "Calendar"), "Calendrier")
+
+        // A switch reloads the language as ContentView does when the active profile changes.
+        viewModel.requestSwitch(to: german)
+        AppLocaleManager.shared.reloadFromProfileStore()
+        XCTAssertEqual(AppLocaleManager.shared.language, .german)
+    }
+
+    @MainActor
+    func testLaunchOpensInTheStartingProfilesFont() throws {
+        let key = AppFontManager.storageKey
+        let sharedFont = UserDefaults.standard.object(forKey: key)
+        let font = AppFontManager.shared.currentFont
+        defer {
+            AppFontManager.shared.setFont(font, persist: false)
+            UserDefaults.standard.set(sharedFont, forKey: key)
+        }
+        let untouched = Profile(id: UUID().uuidString, name: "Untouched")
+        let rounded = Profile(id: UUID().uuidString, name: "Rounded")
+        fixtureProfileIDs = [untouched.id, rounded.id]
+        fixtureProfileIDs.forEach(ProfileManagerTestDefaults.seedIsolatedProfileScope)
+        let manager = try ProfileManager(baseDir: tempDir.path)
+        try manager.replaceProfiles([untouched, rounded])
+        try manager.switchProfile(id: untouched.id)
+
+        // Only the Rounded profile ever chose a font, then the app starts again: with none
+        // saved in the starting profile, the font manager takes the shared one.
+        ProfileSettings.setActiveProfile(rounded.id, isPrimary: false)
+        AppFontManager.shared.setFont(.rounded)
+        ProfileSettings.clearActiveProfile()
+
+        let viewModel = ProfileViewModel(profileManager: manager)
+        XCTAssertEqual(viewModel.activeProfile?.id, untouched.id)
+        XCTAssertEqual(AppFontManager.shared.currentFont, .inter)
+
+        // A switch reloads the font as ContentView does when the active profile changes.
+        viewModel.requestSwitch(to: rounded)
+        AppFontManager.shared.reloadFromProfileStore()
+        XCTAssertEqual(AppFontManager.shared.currentFont, .rounded)
+    }
+
     func testProfileLimitEnforcedInProfileManager() throws {
         let manager = try ProfileManager(baseDir: tempDir.path)
 
@@ -500,6 +569,57 @@ final class ProfileManagerLimitTests: XCTestCase {
 
         // Count must remain 6
         XCTAssertEqual(try manager.getProfiles().count, 6)
+    }
+
+    /// Counts what one load asks of the profile store.
+    private final class CountingProfileManager: ProfileManager {
+        private(set) var listReads = 0
+        private(set) var pinQuestions: [String: Int] = [:]
+
+        override func getProfiles() throws -> [Profile] {
+            listReads += 1
+            return try super.getProfiles()
+        }
+
+        override func hasPin(id: String) -> Bool {
+            pinQuestions[id, default: 0] += 1
+            return super.hasPin(id: id)
+        }
+
+        func resetCounts() {
+            listReads = 0
+            pinQuestions = [:]
+        }
+    }
+
+    @MainActor
+    func testEachProfileLoadReadsTheListAndAsksEachPinOnce() async throws {
+        let profiles = ["First", "Second"].map { Profile(id: UUID().uuidString, name: $0) }
+        fixtureProfileIDs = profiles.map(\.id)
+        fixtureProfileIDs.forEach(ProfileManagerTestDefaults.seedIsolatedProfileScope)
+        try JSONEncoder().encode(profiles.map(StoredProfile.init(from:)))
+            .write(to: tempDir.appendingPathComponent("nuvio-profiles.json"))
+        let manager = try CountingProfileManager(baseDir: tempDir.path)
+        try manager.switchProfile(id: profiles[1].id)
+        let askedOnce = [profiles[0].id: 1, profiles[1].id: 1]
+
+        let viewModel = ProfileViewModel(profileManager: manager)
+        XCTAssertEqual(viewModel.profiles.map(\.id), profiles.map(\.id))
+        XCTAssertEqual(viewModel.activeProfile?.id, profiles[1].id)
+        XCTAssertEqual(manager.listReads, 1)
+        XCTAssertEqual(manager.pinQuestions, askedOnce)
+
+        // A rename through the manager is what another writer does: the model hears of it by the notification.
+        try manager.updateProfileName(id: profiles[1].id, name: "Renamed")
+        manager.resetCounts()
+        let reloaded = expectation(description: "active profile reloaded")
+        let observer = viewModel.$activeProfile.dropFirst().first().sink { _ in reloaded.fulfill() }
+        await fulfillment(of: [reloaded], timeout: 5)
+        observer.cancel()
+        XCTAssertEqual(viewModel.profiles.map(\.name), ["First", "Renamed"])
+        XCTAssertEqual(viewModel.activeProfile?.name, "Renamed")
+        XCTAssertEqual(manager.listReads, 1)
+        XCTAssertEqual(manager.pinQuestions, askedOnce)
     }
 
     @MainActor
@@ -578,6 +698,21 @@ final class ProfilePinFailureMessageTests: XCTestCase {
             XCTAssertEqual(unreachable, expected.2)
             let withoutVerifier = try await pinError(verifier: nil)
             XCTAssertEqual(withoutVerifier, expected.2)
+        }
+    }
+
+    @MainActor
+    func testPickerAsksForThePinInTheAppLanguage() throws {
+        let prompts = [
+            "en": ("Enter your PIN to access Locked.", "Enter the 4-digit PIN to continue."),
+            "fr": ("Saisissez votre code PIN pour accéder à Locked.", "Saisissez le code PIN à 4 chiffres pour continuer.")
+        ]
+        for (language, expected) in prompts {
+            L10n.reload(languageTag: language)
+            let viewModel = ProfileViewModel(profileManager: try ProfileManager(baseDir: tempDir.path))
+            XCTAssertEqual(ProfilePinView(viewModel: viewModel).instructions, expected.1)
+            viewModel.requestSwitch(to: profile)
+            XCTAssertEqual(ProfilePinView(viewModel: viewModel).instructions, expected.0)
         }
     }
 

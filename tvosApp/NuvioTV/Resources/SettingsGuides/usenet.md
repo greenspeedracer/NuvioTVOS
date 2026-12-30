@@ -49,7 +49,7 @@ Always check your indexer's rules: some forbid streaming tools whatever the addr
 4. [Connections](setting:usenet_connections) (up to 100, at most what your plan allows): a good start is one per 10 Mbit/s of your internet line: 20 for 200 Mbit/s, 50 for 500 Mbit/s. More only helps until the line is full.
 5. [Priority](setting:usenet_priority): 1 is asked first. Servers with the same priority share the downloading; a lower one is a backup for articles the others lack (a block account). [Use This Server](setting:usenet_enabled) turns a server on or off.
 6. Run [Tune](setting:usenet_tune) on the server's row (below).
-7. Add something that searches: the Usenet Direct plugin (Settings › Integrations › Plugins) or AIOStreams with Newznab add-ons and the NNTP service.
+7. Add something that searches: the Usenet Direct plugin ([Usenet Direct](setting:usenet_direct_title) on the same page installs it) or AIOStreams with Newznab add-ons and the NNTP service.
 8. Open a movie or an episode: Usenet streams are in the stream list. Select one to play.
 
 ## Tune
@@ -86,6 +86,8 @@ An add-on can send its own servers with each stream (AIOStreams' NNTP service do
 - Password-protected RAR and 7z when the NZB carries the password.
 - Blu-ray and DVD disc images (.iso, .img) and Blu-ray folders (BDMV): they play as a disc, with the main title, chapters and track languages. For an episode, a disc plays only when its name is that episode.
 - Subtitle files posted with the video (.srt, .ass, .ssa, .vtt, .sub) are offered in the player with the stream's subtitles.
+- Releases can also be downloaded to watch later: hold Select on the source and choose **Download**. It runs while Nuvio is open; while the Apple TV sleeps it comes in parts (see the guide Downloads and recordings).
+
 Not playable: zip archives, files compressed inside their archive, and passworded releases whose NZB has no password. Pick another release.
 
 ## Starting time

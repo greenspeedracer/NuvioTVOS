@@ -297,11 +297,29 @@ public class LibraryViewModel: ObservableObject {
         }
         invalidatePendingCachedLibraryLoad()
         displayedSource = source
-        displayedWatchedContext = watchedContext
-        self.items = items
-        self.statusMap = LibraryStore.statusMap(forProfileId: watchedContext.profileId)
+        showWatchedContext(watchedContext)
+        if self.items != items {
+            self.items = items
+        }
+        let statusMap = LibraryStore.statusMap(forProfileId: watchedContext.profileId)
+        if self.statusMap != statusMap {
+            self.statusMap = statusMap
+            itemsRevision &+= 1
+        }
         validateFilters()
         return true
+    }
+
+    /// An unchanged context is not published again: the whole page would be evaluated again.
+    private func showWatchedContext(_ context: LibraryWatchedContext) {
+        if displayedWatchedContext != context {
+            displayedWatchedContext = context
+        }
+    }
+
+    private func clearMdbListLists() {
+        if !mdbListLists.isEmpty { mdbListLists = [] }
+        if selectedMdbListListID != nil { selectedMdbListListID = nil }
     }
 
     deinit {
@@ -377,12 +395,11 @@ public class LibraryViewModel: ObservableObject {
             validateFilters()
         }
         displayedSource = source
-        displayedWatchedContext = watchedContext
+        showWatchedContext(watchedContext)
         isLoadingCachedLibrary = items.isEmpty
         updateLoadingState()
         if source != .mdblist {
-            mdbListLists = []
-            selectedMdbListListID = nil
+            clearMdbListLists()
         }
 
         if !forceReload,
@@ -450,11 +467,20 @@ public class LibraryViewModel: ObservableObject {
             return
         }
         displayedSource = currentContext.source
-        displayedWatchedContext = currentContext
-        items = snapshot.items
+        showWatchedContext(currentContext)
+        // An unchanged library is not published again: it would be filtered and sorted again too.
+        if items != snapshot.items {
+            items = snapshot.items
+        }
         isLoadingCachedLibrary = false
         updateLoadingState()
         validateFilters()
+        // A profile switch or a sync changes the statuses without going through `setStatus`.
+        let storedStatuses = LibraryStore.statusMap(forProfileId: currentContext.profileId)
+        if statusMap != storedStatuses {
+            statusMap = storedStatuses
+            itemsRevision &+= 1
+        }
         inFlightLibraryLoadTask = nil
         inFlightLibraryLoadIdentity = nil
     }
@@ -617,8 +643,10 @@ public class LibraryViewModel: ObservableObject {
                     return
                 }
                 self.mdbListLists = lists ?? []
+                // A list switched off in Settings → Tracking → Library lists
+                // is no longer offered, so it cannot stay selected.
                 if let selectedMdbListListID = self.selectedMdbListListID,
-                   self.mdbListLists.contains(where: { $0.id == selectedMdbListListID }) {
+                   self.visibleMdbListLists.contains(where: { $0.id == selectedMdbListListID }) {
                     await self.loadMdbListListItems(
                         selectedMdbListListID,
                         generation: generation,
@@ -629,8 +657,7 @@ public class LibraryViewModel: ObservableObject {
                     self.selectedMdbListListID = nil
                 }
             } else {
-                self.mdbListLists = []
-                self.selectedMdbListListID = nil
+                self.clearMdbListLists()
             }
             self.validateFilters()
         }
@@ -696,6 +723,12 @@ public class LibraryViewModel: ObservableObject {
             && watchedContext.isCurrentScope
             && source != .local
             && SelectedLibraryService.isSelectedAndAuthenticated
+    }
+
+    /// The MDBList lists the Library offers: the account's lists without
+    /// those switched off in Settings → Tracking → Library lists.
+    var visibleMdbListLists: [MdbListUserList] {
+        MdbListLibraryLists.visible(mdbListLists, in: ProfileSettings.current)
     }
 
     public func selectMdbListList(_ listID: Int?) async {

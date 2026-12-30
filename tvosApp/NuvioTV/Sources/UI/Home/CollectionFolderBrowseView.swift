@@ -600,7 +600,6 @@ struct CollectionFolderResultCard: View {
     private var focusHighlighter: Bool { cardAppearance.focusHighlighter }
     private var cardCornerRadiusSetting: String { cardAppearance.cardCornerRadius }
     private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
-    private var liquidGlassCards: Bool { cardAppearance.liquidGlassCards }
     private var customPosterURLPattern: String { cardAppearance.customPosterURLPattern }
     private var customPosterEnabledScreens: String { cardAppearance.customPosterEnabledScreens }
 
@@ -648,8 +647,17 @@ struct CollectionFolderResultCard: View {
                     LiquidGlassCardModifier(
                         cornerRadius: cardCornerRadius,
                         isFocused: focused,
-                        isEnabled: liquidGlassCards,
+                        isEnabled: false,
                         coveredByArtwork: true
+                    )
+                )
+                // Settings → Appearance → Card Depth Effect.
+                .modifier(
+                    CardDepthEffect(
+                        style: cardAppearance.cardDepth,
+                        surface: .posters,
+                        shape: shape,
+                        isFocused: focused
                     )
                 )
                 .overlay(alignment: .topTrailing) {

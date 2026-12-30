@@ -69,7 +69,7 @@ struct RealDebridResolver: DebridProvider {
                 print("[RealDebridResolver] HTTP 429 rate limit reached from Real-Debrid API")
                 return .rateLimited
             }
-            return (error.status == 401 || error.status == 403) ? .error : .stale
+            return (error.status == 401 || error.status == 403) ? .unauthorized : .stale
         } catch is CancellationError {
             return .error
         } catch {
@@ -93,6 +93,7 @@ struct RealDebridResolver: DebridProvider {
     private func request(_ path: String, method: String, key: String, form: [String: String]?) -> URLRequest {
         var req = URLRequest(url: base.appendingPathComponent(path))
         req.httpMethod = method
+        req.timeoutInterval = 15
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         if let form {
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")

@@ -19,6 +19,7 @@ struct PremiumizeResolver: DebridProvider {
 
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
+        req.timeoutInterval = 15
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         let src = request.magnetURI.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) ?? request.magnetURI
@@ -28,12 +29,18 @@ struct PremiumizeResolver: DebridProvider {
             let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse else { return .error }
             guard 200..<300 ~= http.statusCode else {
-                return (http.statusCode == 401 || http.statusCode == 403) ? .error : .stale
+                return (http.statusCode == 401 || http.statusCode == 403) ? .unauthorized : .stale
             }
 
             let decoded = try JSONDecoder().decode(DirectDownload.self, from: data)
-            // Premiumize reports errors in-band with a 200 (e.g. not cached).
-            guard decoded.status?.lowercased() != "error" else { return .stale }
+            // Premiumize reports errors in-band with a 200 (e.g. not cached or invalid key).
+            if decoded.status?.lowercased() == "error" {
+                let message = decoded.message?.lowercased() ?? ""
+                if message.contains("not logged in") || message.contains("invalid api") || message.contains("customer_id") {
+                    return .unauthorized
+                }
+                return .stale
+            }
 
             guard let file = DebridFileSelection.select(
                 from: decoded.content ?? [], request: request,
@@ -55,6 +62,7 @@ struct PremiumizeResolver: DebridProvider {
 
 private struct DirectDownload: Decodable {
     let status: String?
+    let message: String?
     let content: [File]?
 
     struct File: Decodable {

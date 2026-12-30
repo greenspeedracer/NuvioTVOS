@@ -1080,6 +1080,39 @@ final class HomeLayoutSettingsTests: XCTestCase {
         XCTAssertTrue(ProfileSettings.current.bool(forKey: SettingsKey.fastNavigation))
     }
 
+    @MainActor
+    func testClearCacheEmptiesTheAnimeAnswersAndTheBadgeImages() async throws {
+        let caches = try XCTUnwrap(FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first)
+        let name = "ClearCacheTests-\(UUID().uuidString)"
+        let answers = [
+            AniListDiskCache().directory,
+            TenraiClient.cacheDirectory,
+            TenraiClient.cacheDirectory.appendingPathComponent("Official", isDirectory: true),
+            KitsuClient.cacheDirectory
+        ].map { folder in
+            AniListDiskCache(directory: folder).write(Data("answer".utf8), key: name)
+            return folder.appendingPathComponent(name)
+        }
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(name).png")
+        defer { try? FileManager.default.removeItem(at: source) }
+        let pixel = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { $0.fill(CGRect(x: 0, y: 0, width: 4, height: 4)) }
+        try XCTUnwrap(pixel.pngData()).write(to: source)
+        let badge = await StreamBadgeImageStore.shared.image(for: source)
+        XCTAssertNotNil(badge)
+        let files = answers + [caches.appendingPathComponent("StreamBadgeImages/\(StreamBadgeImageStore.fileName(for: source))")]
+        defer { files.forEach { try? FileManager.default.removeItem(at: $0) } }
+        for file in files {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), file.path)
+        }
+
+        await AppCacheManager.clearCache()
+
+        for file in files {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), file.path)
+        }
+        XCTAssertNil(StreamBadgeImageStore.shared.cachedImage(for: source))
+    }
+
     func testCacheLocalizationStrings() {
         L10n.reload(languageTag: "en")
         XCTAssertEqual(L10n.string("settings_cache_title", fallback: "Cache"), "Cache")
@@ -4659,11 +4692,11 @@ final class TVGridHeroUpwardEntryTests: XCTestCase {
             XCTAssertTrue(TVHomeLayout.usesCatalogRowInGrid(sectionID: TVHomeSection.calendarTodayId, effectiveTileShape: .poster, homeLayout: layout))
         }
 
-        // TV App uses TVCatalogRow for landscape, square, and Live TV rows, leaving portrait rows on the grid section.
+        // TV App renders all catalog rows with TVCatalogRow for row-owned focus and exact metrics.
         XCTAssertTrue(TVHomeLayout.usesCatalogRowInGrid(sectionID: "addon_catalog", effectiveTileShape: .landscape, homeLayout: TVAppHome.layout))
         XCTAssertTrue(TVHomeLayout.usesCatalogRowInGrid(sectionID: "addon_catalog", effectiveTileShape: .square, homeLayout: TVAppHome.layout))
         XCTAssertTrue(TVHomeLayout.usesCatalogRowInGrid(sectionID: TVHomeSection.iptvLiveHomeId, effectiveTileShape: .poster, homeLayout: TVAppHome.layout))
-        XCTAssertFalse(TVHomeLayout.usesCatalogRowInGrid(sectionID: "addon_catalog", effectiveTileShape: .poster, homeLayout: TVAppHome.layout))
+        XCTAssertTrue(TVHomeLayout.usesCatalogRowInGrid(sectionID: "addon_catalog", effectiveTileShape: .poster, homeLayout: TVAppHome.layout))
 
         // Grid View remains unchanged.
         XCTAssertFalse(TVHomeLayout.usesCatalogRowInGrid(sectionID: "addon_catalog", effectiveTileShape: .landscape, homeLayout: "Grid View"))
@@ -4726,5 +4759,451 @@ final class TVGridHeroUpwardEntryTests: XCTestCase {
             640,
             accuracy: 0.01
         )
+    }
+
+    func testShouldProgrammaticallyScrollRowForRestrictedFocus() {
+        // System-scrolled TV App rows only slide back to index 0 from a later card.
+        XCTAssertFalse(TVAppHome.shouldProgrammaticallyScrollRowForRestrictedFocus(systemScroll: true, targetIndex: 4, fromIndex: 4))
+        XCTAssertFalse(TVAppHome.shouldProgrammaticallyScrollRowForRestrictedFocus(systemScroll: true, targetIndex: 3, fromIndex: 0))
+        XCTAssertFalse(TVAppHome.shouldProgrammaticallyScrollRowForRestrictedFocus(systemScroll: true, targetIndex: 0, fromIndex: 0))
+        XCTAssertTrue(TVAppHome.shouldProgrammaticallyScrollRowForRestrictedFocus(systemScroll: true, targetIndex: 0, fromIndex: 5))
+
+        // Non-system-scrolled rows always reposition.
+        XCTAssertTrue(TVAppHome.shouldProgrammaticallyScrollRowForRestrictedFocus(systemScroll: false, targetIndex: 4, fromIndex: 4))
+        XCTAssertTrue(TVAppHome.shouldProgrammaticallyScrollRowForRestrictedFocus(systemScroll: false, targetIndex: 0, fromIndex: 0))
+    }
+
+    func testShouldScrollVerticallyOnOverlayRestore() {
+        // Non-TV App layouts always scroll.
+        XCTAssertTrue(
+            TVAppHome.shouldScrollVerticallyOnOverlayRestore(
+                usesSystemVerticalScroll: false,
+                rowMinY: 200,
+                rowHeight: 400,
+                viewportMinY: 0,
+                viewportHeight: 1080
+            )
+        )
+
+        // Visible row (including within ±16pt margin) stays put in TV App.
+        XCTAssertFalse(
+            TVAppHome.shouldScrollVerticallyOnOverlayRestore(
+                usesSystemVerticalScroll: true,
+                rowMinY: 200,
+                rowHeight: 400,
+                viewportMinY: 0,
+                viewportHeight: 1080
+            )
+        )
+        XCTAssertFalse(
+            TVAppHome.shouldScrollVerticallyOnOverlayRestore(
+                usesSystemVerticalScroll: true,
+                rowMinY: -12,
+                rowHeight: 1104,
+                viewportMinY: 0,
+                viewportHeight: 1080
+            )
+        )
+
+        // Off-screen row above or below scrolls back into view.
+        XCTAssertTrue(
+            TVAppHome.shouldScrollVerticallyOnOverlayRestore(
+                usesSystemVerticalScroll: true,
+                rowMinY: -20,
+                rowHeight: 400,
+                viewportMinY: 0,
+                viewportHeight: 1080
+            )
+        )
+        XCTAssertTrue(
+            TVAppHome.shouldScrollVerticallyOnOverlayRestore(
+                usesSystemVerticalScroll: true,
+                rowMinY: 700,
+                rowHeight: 400,
+                viewportMinY: 0,
+                viewportHeight: 1080
+            )
+        )
+
+        // Missing geometry leaves the mounted native scroll view offset untouched.
+        XCTAssertFalse(
+            TVAppHome.shouldScrollVerticallyOnOverlayRestore(
+                usesSystemVerticalScroll: true,
+                rowMinY: nil,
+                rowHeight: 400,
+                viewportMinY: 0,
+                viewportHeight: 1080
+            )
+        )
+    }
+
+    func testTVAppRowMaterializationWindow() {
+        // At rowBuildReach == 0 or -1, keep at least 2 rows above and 3 below.
+        for reach in [-1, 0] {
+            XCTAssertTrue(TVAppHome.isRowMaterialized(index: 3, focusedRowIndex: 5, settledRowIndex: 5, rowBuildReach: reach, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: nil))
+            XCTAssertFalse(TVAppHome.isRowMaterialized(index: 2, focusedRowIndex: 5, settledRowIndex: 5, rowBuildReach: reach, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: nil))
+            XCTAssertTrue(TVAppHome.isRowMaterialized(index: 8, focusedRowIndex: 5, settledRowIndex: 5, rowBuildReach: reach, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: nil))
+            XCTAssertFalse(TVAppHome.isRowMaterialized(index: 9, focusedRowIndex: 5, settledRowIndex: 5, rowBuildReach: reach, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: nil))
+        }
+
+        // At rowBuildReach == 3, keep 18 rows above and 18 below.
+        XCTAssertTrue(TVAppHome.isRowMaterialized(index: 2, focusedRowIndex: 20, settledRowIndex: 20, rowBuildReach: 3, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: nil))
+        XCTAssertFalse(TVAppHome.isRowMaterialized(index: 1, focusedRowIndex: 20, settledRowIndex: 20, rowBuildReach: 3, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: nil))
+        XCTAssertTrue(TVAppHome.isRowMaterialized(index: 38, focusedRowIndex: 20, settledRowIndex: 20, rowBuildReach: 3, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: nil))
+        XCTAssertFalse(TVAppHome.isRowMaterialized(index: 39, focusedRowIndex: 20, settledRowIndex: 20, rowBuildReach: 3, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: nil))
+
+        // wasBuiltDuringRun keeps rows within ±20 materialized.
+        XCTAssertTrue(TVAppHome.isRowMaterialized(index: 25, focusedRowIndex: 5, settledRowIndex: 5, rowBuildReach: 0, isStagingRowsAfterJump: false, wasBuiltDuringRun: true, systemScrollRowIndex: nil))
+        XCTAssertFalse(TVAppHome.isRowMaterialized(index: 26, focusedRowIndex: 5, settledRowIndex: 5, rowBuildReach: 0, isStagingRowsAfterJump: false, wasBuiltDuringRun: true, systemScrollRowIndex: nil))
+
+        // systemScrollRowIndex keeps rows within ±3 materialized.
+        XCTAssertTrue(TVAppHome.isRowMaterialized(index: 23, focusedRowIndex: 5, settledRowIndex: 5, rowBuildReach: 0, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: 20))
+        XCTAssertFalse(TVAppHome.isRowMaterialized(index: 24, focusedRowIndex: 5, settledRowIndex: 5, rowBuildReach: 0, isStagingRowsAfterJump: false, wasBuiltDuringRun: false, systemScrollRowIndex: 20))
+    }
+
+    func testTVAppRowVisibilityWindowKeepsFocusAndViewportRowsActive() {
+        let sectionIDs = (0..<14).map { "row_\($0)" }
+        var rowTops: [String: CGFloat] = [:]
+        var rowHeights: [String: CGFloat] = [:]
+        for index in sectionIDs.indices {
+            rowTops[sectionIDs[index]] = CGFloat(index) * 450
+            rowHeights[sectionIDs[index]] = 420
+        }
+
+        // At row 7 with viewport centered around row 7: ±2 + viewport rows stay active, far ends hidden.
+        let midActive = TVAppRowVisibilityRegistry.activeRowIndices(
+            focusedRowIndex: 7,
+            previousRowIndex: 6,
+            sectionIDs: sectionIDs,
+            rowTops: rowTops,
+            rowHeights: rowHeights,
+            viewportOffsetY: 3000,
+            viewportHeight: 1080
+        )
+        for index in [4, 5, 6, 7, 8, 9] {
+            XCTAssertTrue(midActive.contains(index), "Expected row \(index) to be active")
+        }
+        for index in [0, 1, 2, 12, 13] {
+            XCTAssertFalse(midActive.contains(index), "Expected far off-screen row \(index) to be hidden")
+        }
+
+        // Fast upward scroll: focus at 0/1 while viewport lags at y=2000 keeps both focus & viewport rows active.
+        let upwardActive = TVAppRowVisibilityRegistry.activeRowIndices(
+            focusedRowIndex: 0,
+            previousRowIndex: 1,
+            sectionIDs: sectionIDs,
+            rowTops: rowTops,
+            rowHeights: rowHeights,
+            viewportOffsetY: 2000,
+            viewportHeight: 1080
+        )
+        for index in [0, 1, 2, 3, 4, 5, 6] {
+            XCTAssertTrue(upwardActive.contains(index), "Expected row \(index) active during lagging upward scroll")
+        }
+        for index in [10, 11, 12, 13] {
+            XCTAssertFalse(upwardActive.contains(index), "Expected bottom row \(index) hidden during upward scroll")
+        }
+
+        // Rows without recorded geometry default to active.
+        var sparseTops = rowTops
+        sparseTops.removeValue(forKey: "row_13")
+        let sparseActive = TVAppRowVisibilityRegistry.activeRowIndices(
+            focusedRowIndex: 0,
+            previousRowIndex: nil,
+            sectionIDs: sectionIDs,
+            rowTops: sparseTops,
+            rowHeights: rowHeights,
+            viewportOffsetY: 0,
+            viewportHeight: 1080
+        )
+        XCTAssertTrue(sparseActive.contains(13))
+    }
+
+    func testStagedCardBuildStartsAtZeroForSystemScrollAndClearsWhenInactive() {
+        // System-scrolled rows start at contentOffset.x == 0, so staging begins at index 0.
+        XCTAssertFalse(
+            TVCatalogRow.isCardBuildDeferred(
+                index: 0,
+                isStagingActive: true,
+                stagedCardCount: 0,
+                effectiveScrollIndex: 2,
+                systemScroll: true
+            )
+        )
+        XCTAssertFalse(
+            TVCatalogRow.isCardBuildDeferred(
+                index: 1,
+                isStagingActive: true,
+                stagedCardCount: 0,
+                effectiveScrollIndex: 2,
+                systemScroll: true
+            )
+        )
+        XCTAssertTrue(
+            TVCatalogRow.isCardBuildDeferred(
+                index: 2,
+                isStagingActive: true,
+                stagedCardCount: 0,
+                effectiveScrollIndex: 2,
+                systemScroll: true
+            )
+        )
+
+        // Non-system-scrolled rows still anchor staging at max(0, effectiveScrollIndex - 1).
+        XCTAssertTrue(
+            TVCatalogRow.isCardBuildDeferred(
+                index: 0,
+                isStagingActive: true,
+                stagedCardCount: 0,
+                effectiveScrollIndex: 2,
+                systemScroll: false
+            )
+        )
+        XCTAssertFalse(
+            TVCatalogRow.isCardBuildDeferred(
+                index: 1,
+                isStagingActive: true,
+                stagedCardCount: 0,
+                effectiveScrollIndex: 2,
+                systemScroll: false
+            )
+        )
+        XCTAssertFalse(
+            TVCatalogRow.isCardBuildDeferred(
+                index: 2,
+                isStagingActive: true,
+                stagedCardCount: 0,
+                effectiveScrollIndex: 2,
+                systemScroll: false
+            )
+        )
+
+        // Once staging is inactive, leading cards are never deferred.
+        XCTAssertFalse(
+            TVCatalogRow.isCardBuildDeferred(
+                index: 0,
+                isStagingActive: false,
+                stagedCardCount: 0,
+                effectiveScrollIndex: 2,
+                systemScroll: true
+            )
+        )
+        XCTAssertFalse(
+            TVCatalogRow.isCardBuildDeferred(
+                index: 0,
+                isStagingActive: false,
+                stagedCardCount: 0,
+                effectiveScrollIndex: 2,
+                systemScroll: false
+            )
+        )
+    }
+
+    func testTVAppNativeCardStyleAndCustomGlassPolicy() {
+        XCTAssertTrue(TVAppHome.usesNativeCardButtonStyle(tvAppPage: true))
+        XCTAssertFalse(TVAppHome.usesNativeCardButtonStyle(tvAppPage: false))
+
+        XCTAssertFalse(TVAppHome.usesCustomCardGlass(tvAppPage: true, liquidGlassCards: true))
+        XCTAssertFalse(TVAppHome.usesCustomCardGlass(tvAppPage: true, liquidGlassCards: false))
+        XCTAssertTrue(TVAppHome.usesCustomCardGlass(tvAppPage: false, liquidGlassCards: true))
+        XCTAssertFalse(TVAppHome.usesCustomCardGlass(tvAppPage: false, liquidGlassCards: false))
+    }
+}
+
+final class TVTransientFolderNavigationTests: XCTestCase {
+    private func destination(folderID: String, depth: Int = 0) -> CollectionHomeDestination {
+        let folderJSON = #"{"id":"\#(folderID)","title":"\#(folderID)"}"#.data(using: .utf8)!
+        let folder = try! JSONDecoder().decode(NuvioCollectionFolder.self, from: folderJSON)
+        return CollectionHomeDestination(
+            id: CollectionHomeID(
+                profileID: "p1",
+                collectionID: "browse:\(depth):\(folderID)",
+                folderID: folderID
+            ),
+            collectionTitle: "Collections",
+            folder: TVCollectionFolderItem(
+                collectionId: "browse:\(depth):\(folderID)",
+                folder: folder,
+                sources: [],
+                viewMode: .followLayout,
+                showAllTab: false
+            )
+        )
+    }
+
+    func testPopTargetReturnsPreviousFolderOrHomeAndIgnoresInactiveTab() {
+        let a = destination(folderID: "a", depth: 0)
+        let b = destination(folderID: "b", depth: 1)
+
+        XCTAssertEqual(
+            TVTransientFolderNavigation.popTarget(selectedTab: .collection(a.id), stack: [a]),
+            TVTransientFolderNavigation.PopTransition(nextTab: .home, poppingID: a.id)
+        )
+        XCTAssertEqual(
+            TVTransientFolderNavigation.popTarget(selectedTab: .collection(b.id), stack: [a, b]),
+            TVTransientFolderNavigation.PopTransition(nextTab: .collection(a.id), poppingID: b.id)
+        )
+        // Duplicate Back press during deferred cleanup must not pop again.
+        XCTAssertNil(
+            TVTransientFolderNavigation.popTarget(selectedTab: .home, stack: [a])
+        )
+        XCTAssertNil(
+            TVTransientFolderNavigation.popTarget(selectedTab: .search, stack: [a])
+        )
+    }
+
+    func testPrunedStackClearsWhenLeavingTransientStackAndDropsPoppedNestedEntry() {
+        let a = destination(folderID: "a", depth: 0)
+        let b = destination(folderID: "b", depth: 1)
+        let c = destination(folderID: "c", depth: 2)
+
+        XCTAssertEqual(
+            TVTransientFolderNavigation.prunedStack([a, b], keepingSelectedTab: .home, removing: a.id),
+            []
+        )
+        XCTAssertEqual(
+            TVTransientFolderNavigation.prunedStack([a, b], keepingSelectedTab: .search, removing: nil),
+            []
+        )
+        XCTAssertEqual(
+            TVTransientFolderNavigation.prunedStack([a, b], keepingSelectedTab: .collection(a.id), removing: b.id),
+            [a]
+        )
+        XCTAssertEqual(
+            TVTransientFolderNavigation.prunedStack([a, b, c], keepingSelectedTab: .collection(a.id), removing: b.id),
+            [a]
+        )
+    }
+
+    func testStackBeforePushClearsStaleUnselectedEntriesAndKeepsActiveStack() {
+        let a = destination(folderID: "a", depth: 0)
+        let b = destination(folderID: "b", depth: 1)
+
+        XCTAssertEqual(
+            TVTransientFolderNavigation.stackBeforePush([a], selectedTab: .home),
+            []
+        )
+        XCTAssertEqual(
+            TVTransientFolderNavigation.stackBeforePush([a], selectedTab: .collection(a.id)),
+            [a]
+        )
+        XCTAssertEqual(
+            TVTransientFolderNavigation.stackBeforePush([a, b], selectedTab: .collection(b.id)),
+            [a, b]
+        )
+    }
+
+    @MainActor
+    func testTopBarContentVisibilityRepairRestoresAlphaAndHiddenSelectedView() throws {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        let homeVC = UIViewController()
+        homeVC.tabBarItem = UITabBarItem(title: "Home", image: nil, tag: 0)
+        homeVC.view.backgroundColor = .red
+        let searchVC = UIViewController()
+        searchVC.tabBarItem = UITabBarItem(title: "Search", image: nil, tag: 1)
+        let tabVC = UITabBarController()
+        tabVC.viewControllers = [homeVC, searchVC]
+        tabVC.selectedIndex = 0
+        window.rootViewController = tabVC
+        window.makeKeyAndVisible()
+        tabVC.view.setNeedsLayout()
+        tabVC.view.layoutIfNeeded()
+        defer { window.isHidden = true }
+
+        let wrapper = try XCTUnwrap(homeVC.view.superview)
+        homeVC.view.alpha = 0
+        homeVC.view.isHidden = true
+        wrapper.alpha = 0
+
+        XCTAssertTrue(TVTopBarContentVisibilityRepair.repairIfNeeded(tabBarController: tabVC))
+        XCTAssertFalse(homeVC.view.isHidden)
+        XCTAssertEqual(homeVC.view.alpha, 1, accuracy: 0.001)
+        XCTAssertEqual(homeVC.view.layer.opacity, 1, accuracy: 0.001)
+        XCTAssertEqual(wrapper.alpha, 1, accuracy: 0.001)
+        XCTAssertEqual(wrapper.layer.opacity, 1, accuracy: 0.001)
+
+        // Second pass on an already healthy controller is a no-op.
+        XCTAssertFalse(TVTopBarContentVisibilityRepair.repairIfNeeded(tabBarController: tabVC))
+    }
+
+    @MainActor
+    func testTwoPhaseTransientTabPopKeepsHomeVisibleInStandardTabView() async throws {
+        enum TestTab: Hashable {
+            case home, search, settings
+            case transient(String)
+        }
+
+        @MainActor
+        final class TestState: ObservableObject {
+            @Published var selectedTab: TestTab = .home
+            @Published var transientStack: [String] = []
+        }
+
+        struct TestRoot: View {
+            @ObservedObject var state: TestState
+
+            var body: some View {
+                AnyView(
+                    TabView(selection: $state.selectedTab) {
+                        Color.red
+                            .tabItem { Label("Home", systemImage: "house") }
+                            .tag(TestTab.home)
+                        Color.blue
+                            .tabItem { Label("Search", systemImage: "magnifyingglass") }
+                            .tag(TestTab.search)
+                        Color.green
+                            .tabItem { Label("Settings", systemImage: "gear") }
+                            .tag(TestTab.settings)
+                        ForEach(state.transientStack, id: \.self) { id in
+                            Color.orange
+                                .tabItem { Label(id, systemImage: "rectangle.stack") }
+                                .tag(TestTab.transient(id))
+                        }
+                    }
+                )
+            }
+        }
+
+        func findTabBarController(in root: UIViewController) -> UITabBarController? {
+            if let tab = root as? UITabBarController { return tab }
+            for child in root.children {
+                if let found = findTabBarController(in: child) { return found }
+            }
+            return nil
+        }
+
+        let state = TestState()
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        window.frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let host = UIHostingController(rootView: TestRoot(state: state))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        defer { window.isHidden = true }
+
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let tabVC = try XCTUnwrap(findTabBarController(in: host))
+
+        state.transientStack.append("t1")
+        state.selectedTab = .transient("t1")
+        try await Task.sleep(nanoseconds: 350_000_000)
+
+        // Phase 1: select Home first while the transient tab is still mounted.
+        state.selectedTab = .home
+        try await Task.sleep(nanoseconds: 350_000_000)
+        // Phase 2: remove the now-inactive transient tab.
+        state.transientStack.removeAll()
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let homeVC = try XCTUnwrap(tabVC.viewControllers?.first)
+        XCTAssertEqual(tabVC.selectedIndex, 0)
+        XCTAssertNotNil(homeVC.view.window)
+        XCTAssertFalse(homeVC.view.isHidden)
+        XCTAssertEqual(homeVC.view.alpha, 1.0, accuracy: 0.001)
     }
 }

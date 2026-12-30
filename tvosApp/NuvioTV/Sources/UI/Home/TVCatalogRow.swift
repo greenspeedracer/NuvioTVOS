@@ -7,12 +7,15 @@
 
 import SwiftUI
 import Foundation
+#if os(tvOS)
+import UIKit
+#endif
 
 /// Shared Home vertical rhythm for catalog *and* collection folder rows.
 enum TVHomeLayout {
-    /// Grid View and TV App share the hero slideshow and grid catalog code.
+    /// Grid View, Desktop and TV App share the hero slideshow and grid catalog code.
     static func isGrid(_ layout: String) -> Bool {
-        layout == "Grid View" || TVAppHome.isActive(layout)
+        layout == "Grid View" || layout == "Desktop" || TVAppHome.isActive(layout)
     }
     /// Switching into TV App from another layout should land on the hero slideshow
     /// instead of restoring the previous layout's saved card and scrolling down to it.
@@ -29,9 +32,10 @@ enum TVHomeLayout {
               hasHeroItems else { return false }
         return true
     }
-    /// TV App: one row per catalog with every title, as the Apple TV app's Home.
+    /// Desktop and TV App: one row per catalog with every title, as the desktop app's Home
+    /// and the Apple TV app's.
     static func showsOneRowPerCatalog(_ layout: String) -> Bool {
-        TVAppHome.isActive(layout)
+        layout == "Desktop" || TVAppHome.isActive(layout)
     }
     static func effectiveGridRows(_ stored: Int, layout: String) -> Int {
         showsOneRowPerCatalog(layout) ? 1 : stored
@@ -39,23 +43,22 @@ enum TVHomeLayout {
     static func effectiveGridItemsPerRow(_ stored: Int, layout: String) -> Int {
         showsOneRowPerCatalog(layout) ? TVHomeGridLayout.seeAllItemsPerRow : stored
     }
-    /// Whether `homeGrid` renders `section` with `TVCatalogRow` (respecting its tile shape)
-    /// instead of the portrait `TVHomeCatalogGridSection`.
-    /// Only **TV App** extends this beyond Continue Watching, Upcoming and Today so non-portrait
-    /// catalogs (such as landscape Live TV rows or when Landscape Posters is enabled) match
-    /// Modern Home; **Grid View** keeps its existing behavior.
+    /// Whether `homeGrid` renders `section` with `TVCatalogRow` instead of the portrait
+    /// `TVHomeCatalogGridSection`.
+    /// **TV App** renders all sections with `TVCatalogRow` (supporting row-owned focus,
+    /// `.equatable()`, `stagesCardBuild`, and exact metrics); **Grid View** keeps its existing
+    /// behavior for Continue Watching, Upcoming and Today only.
     static func usesCatalogRowInGrid(
         sectionID: String,
         effectiveTileShape: CollectionTileShape,
         homeLayout: String
     ) -> Bool {
-        if sectionID == TVHomeSection.continueWatchingId
-            || sectionID == TVHomeSection.upcomingId
-            || sectionID == TVHomeSection.calendarTodayId {
+        if TVAppHome.isActive(homeLayout) {
             return true
         }
-        guard TVAppHome.isActive(homeLayout) else { return false }
-        return effectiveTileShape != .poster || sectionID == TVHomeSection.iptvLiveHomeId
+        return sectionID == TVHomeSection.continueWatchingId
+            || sectionID == TVHomeSection.upcomingId
+            || sectionID == TVHomeSection.calendarTodayId
     }
     static let sectionSpacing: CGFloat = 28
     /// Keep the first catalog heading close to the hero description.
@@ -125,6 +128,66 @@ enum TVAppHome {
     /// `setContentOffset(..., animated: true)` so the full hero stays visible.
     static func usesSystemVerticalScroll(_ layout: String) -> Bool { isActive(layout) }
 
+    /// TV App cards use tvOS's native `.buttonStyle(.card)` for real Liquid Glass + 3D parallax.
+    static func usesNativeCardButtonStyle(tvAppPage: Bool) -> Bool {
+        tvAppPage
+    }
+
+    /// Custom specular glass borders / frosted glass covers are skipped on TV App (where native
+    /// `.buttonStyle(.card)` provides Liquid Glass) and whenever Liquid Glass Cards is off.
+    static func usesCustomCardGlass(tvAppPage: Bool, liquidGlassCards: Bool) -> Bool {
+        !tvAppPage && liquidGlassCards
+    }
+
+    /// Whether `TVCatalogRow` should programmatically scroll horizontally when
+    /// `restrictedFocusIndex` changes. For system-scrolled TV App rows, only Back-to-beginning
+    /// (`targetIndex == 0 && fromIndex > 0`) slides the row; overlay/Details restore leaves the
+    /// native `UIScrollView` horizontal offset untouched.
+    static func shouldProgrammaticallyScrollRowForRestrictedFocus(
+        systemScroll: Bool,
+        targetIndex: Int,
+        fromIndex: Int
+    ) -> Bool {
+        guard systemScroll else { return true }
+        return targetIndex == 0 && fromIndex > 0
+    }
+
+    /// Whether returning from an overlay should programmatically scroll the vertical scroll view.
+    /// In TV App the scroll view stays mounted behind Details, so only scroll when the row is
+    /// actually outside the visible viewport (with a small margin).
+    static func shouldScrollVerticallyOnOverlayRestore(
+        usesSystemVerticalScroll: Bool,
+        rowMinY: CGFloat?,
+        rowHeight: CGFloat?,
+        viewportMinY: CGFloat,
+        viewportHeight: CGFloat
+    ) -> Bool {
+        guard usesSystemVerticalScroll else { return true }
+        guard let rowMinY, let rowHeight, viewportHeight > 0 else { return false }
+        let margin: CGFloat = 16
+        return rowMinY < viewportMinY - margin || (rowMinY + rowHeight) > viewportMinY + viewportHeight + margin
+    }
+
+    /// Row materialization window for TV App's native vertical `UIScrollView`, keeping a
+    /// never-empty buffer above and below focus so held Up/Down does not hit empty placeholders.
+    static func isRowMaterialized(
+        index: Int,
+        focusedRowIndex: Int,
+        settledRowIndex: Int,
+        rowBuildReach: Int,
+        isStagingRowsAfterJump: Bool,
+        wasBuiltDuringRun: Bool,
+        systemScrollRowIndex: Int?
+    ) -> Bool {
+        let above = rowBuildReach <= 0 ? 2 : (rowBuildReach >= 3 ? 18 : rowBuildReach * 4 + 2)
+        let below = rowBuildReach <= 0 ? 3 : (rowBuildReach >= 3 ? 18 : rowBuildReach * 4 + 2)
+        let inBuildWindow = (index >= focusedRowIndex - above && index <= focusedRowIndex + below)
+            || ((rowBuildReach >= 3 || isStagingRowsAfterJump) && abs(index - settledRowIndex) <= 18)
+        return inBuildWindow
+            || (abs(index - focusedRowIndex) <= 20 && wasBuiltDuringRun)
+            || systemScrollRowIndex.map { abs(index - $0) <= 3 } == true
+    }
+
     /// The room after a row's last card. A row tvOS scrolls ends at its own margin: with more
     /// room, tvOS took the row a card past its end. A row that moves itself leaves room for the
     /// last card to come under the title, and `buildRoom` to build cards past the screen.
@@ -182,10 +245,10 @@ enum TVAppHome {
 
         var label: String {
             switch self {
-            case .poster: return "Poster"
-            case .landscape: return "Landscape"
-            case .smallLandscape: return "Small landscape"
-            case .featured: return "Featured"
+            case .poster: return L10n.string("tvos_settings_tv_app_card_poster", fallback: "Poster")
+            case .landscape: return L10n.string("tvos_settings_tv_app_card_landscape", fallback: "Landscape")
+            case .smallLandscape: return L10n.string("tvos_settings_tv_app_card_small_landscape", fallback: "Small landscape")
+            case .featured: return L10n.string("tvos_settings_tv_app_card_featured", fallback: "Featured")
             }
         }
 
@@ -403,8 +466,11 @@ final class TVScrollViewBox {
     /// card, and the focused card was no longer under the row's title.
     private var heldOffset: CGFloat?
     private var heldAxis: Axis = .horizontal
+    private var heldIsRTL = false
     private var heldUntil: TimeInterval = 0
     private var holdObservation: NSKeyValueObservation?
+    private var pinnedRTLLeadingDistance: CGFloat?
+    private var contentSizeObservation: NSKeyValueObservation?
     private var isRestoringHeldOffset = false
 
     var isHolding: Bool {
@@ -413,15 +479,28 @@ final class TVScrollViewBox {
 
     /// Keeps the scroll view at `offset` along `axis` for `duration`. Anything else that
     /// moves it meanwhile is undone in the same update, so no frame shows the other offset.
-    func hold(_ offset: CGFloat, axis: Axis = .horizontal, for duration: TimeInterval) {
+    func hold(_ offset: CGFloat, axis: Axis = .horizontal, isRTL: Bool = false, for duration: TimeInterval) {
         heldOffset = offset
         heldAxis = axis
+        heldIsRTL = isRTL
         heldUntil = ProcessInfo.processInfo.systemUptime + duration
         if holdObservation == nil, let scrollView { observeForHold(scrollView) }
     }
 
+    func pinRTLLeadingDistance(_ distance: CGFloat?) {
+        pinnedRTLLeadingDistance = distance
+        if distance != nil {
+            if contentSizeObservation == nil, let scrollView {
+                observeForContentSize(scrollView)
+            }
+        } else {
+            contentSizeObservation = nil
+        }
+    }
+
     func releaseHold() {
         heldOffset = nil
+        heldIsRTL = false
         heldUntil = 0
     }
 
@@ -470,7 +549,9 @@ final class TVScrollViewBox {
             switch self.heldAxis {
             case .horizontal:
                 // Clamped to the content as it is now, which a backdrop change resizes.
-                let target = TVScrollMove.clamped(CGPoint(x: held, y: scrollView.contentOffset.y), in: scrollView).x
+                let target = self.heldIsRTL
+                    ? TVScrollMove.horizontalOffsetX(forLeadingDistance: held, in: scrollView, isRTL: true)
+                    : TVScrollMove.clamped(CGPoint(x: held, y: scrollView.contentOffset.y), in: scrollView).x
                 guard let x = change.newValue?.x, abs(x - target) > 0.5 else { return }
                 self.isRestoringHeldOffset = true
                 scrollView.contentOffset.x = target
@@ -485,11 +566,44 @@ final class TVScrollViewBox {
         }
     }
 
+    private func observeForContentSize(_ scrollView: UIScrollView) {
+        contentSizeObservation = scrollView.observe(\.contentSize, options: [.old, .new]) { [weak self] scrollView, change in
+            guard let self,
+                  !self.isRestoringHeldOffset,
+                  let distance = self.pinnedRTLLeadingDistance,
+                  let newWidth = change.newValue?.width,
+                  let oldWidth = change.oldValue?.width,
+                  abs(newWidth - oldWidth) > 0.5 else { return }
+            let target = TVScrollMove.horizontalOffsetX(forLeadingDistance: distance, in: scrollView, isRTL: true)
+            if scrollView.layer.animation(forKey: "bounds") != nil {
+                let deltaW = newWidth - oldWidth
+                let visOld = scrollView.layer.presentation()?.bounds.origin.x ?? scrollView.contentOffset.x
+                let visNew = TVScrollMove.clamped(CGPoint(x: visOld + deltaW, y: scrollView.contentOffset.y), in: scrollView).x
+                self.isRestoringHeldOffset = true
+                scrollView.layer.removeAnimation(forKey: "bounds")
+                scrollView.contentOffset.x = visNew
+                self.isRestoringHeldOffset = false
+                if abs(visNew - target) > 0.5 {
+                    TVScrollMove.move(scrollView, to: CGPoint(x: target, y: scrollView.contentOffset.y), animated: true)
+                }
+            } else if abs(scrollView.contentOffset.x - target) > 0.5 {
+                self.isRestoringHeldOffset = true
+                scrollView.contentOffset.x = target
+                self.isRestoringHeldOffset = false
+            }
+        }
+    }
+
     weak var scrollView: UIScrollView? {
         didSet {
             if scrollView !== oldValue {
                 holdObservation = nil
                 heldOffset = nil
+                heldIsRTL = false
+                contentSizeObservation = nil
+                if let scrollView, pinnedRTLLeadingDistance != nil {
+                    observeForContentSize(scrollView)
+                }
             }
             guard scrollView !== oldValue, let scrollView, oldValue != nil else { return }
             onReplaced?(scrollView)
@@ -502,21 +616,29 @@ final class TVScrollViewBox {
 
 struct TVScrollViewFinder: UIViewRepresentable {
     let box: TVScrollViewBox
+    var disablesContentInsetAdjustment: Bool = false
+    var onFound: ((UIScrollView) -> Void)? = nil
 
     func makeUIView(context: Context) -> FinderView {
         let view = FinderView()
         view.box = box
+        view.disablesContentInsetAdjustment = disablesContentInsetAdjustment
+        view.onFound = onFound
         view.isUserInteractionEnabled = false
         return view
     }
 
     func updateUIView(_ uiView: FinderView, context: Context) {
         uiView.box = box
+        uiView.disablesContentInsetAdjustment = disablesContentInsetAdjustment
+        uiView.onFound = onFound
         uiView.findScrollView()
     }
 
     final class FinderView: UIView {
         weak var box: TVScrollViewBox?
+        var disablesContentInsetAdjustment = false
+        var onFound: ((UIScrollView) -> Void)?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -531,12 +653,147 @@ struct TVScrollViewFinder: UIViewRepresentable {
             var view = superview
             while let current = view {
                 if let scrollView = current as? UIScrollView {
+                    if disablesContentInsetAdjustment, scrollView.contentInsetAdjustmentBehavior != .never {
+                        scrollView.contentInsetAdjustmentBehavior = .never
+                    }
                     if box.scrollView !== scrollView { box.scrollView = scrollView }
+                    onFound?(scrollView)
                     return
                 }
                 view = current.superview
             }
         }
+    }
+}
+
+/// Pure UIKit visibility registry for TV App Home's horizontal row `UIScrollView`s.
+/// Hiding far off-screen rows via `isHidden` removes their cards from `UIFocusSystem`'s
+/// spatial search on every Up/Down press while keeping SwiftUI views mounted (`body` = 0).
+@MainActor
+final class TVAppRowVisibilityRegistry {
+    private struct WeakScrollView {
+        weak var scrollView: UIScrollView?
+    }
+
+    private var scrollViewsBySectionID: [String: WeakScrollView] = [:]
+    private var hiddenSectionIDs: Set<String> = []
+
+    nonisolated static func activeRowIndices(
+        focusedRowIndex: Int,
+        previousRowIndex: Int?,
+        sectionIDs: [String],
+        rowTops: [String: CGFloat],
+        rowHeights: [String: CGFloat],
+        viewportOffsetY: CGFloat?,
+        viewportHeight: CGFloat,
+        rowPadding: Int = 2,
+        viewportMargin: CGFloat = 360
+    ) -> Set<Int> {
+        guard !sectionIDs.isEmpty else { return [] }
+        let lowFocus = min(focusedRowIndex, previousRowIndex ?? focusedRowIndex) - rowPadding
+        let highFocus = max(focusedRowIndex, previousRowIndex ?? focusedRowIndex) + rowPadding
+        let minVisibleY = (viewportOffsetY ?? 0) - viewportMargin
+        let maxVisibleY = (viewportOffsetY ?? 0) + viewportHeight + viewportMargin
+
+        var active = Set<Int>()
+        active.reserveCapacity(sectionIDs.count)
+        for index in sectionIDs.indices {
+            if index >= lowFocus && index <= highFocus {
+                active.insert(index)
+                continue
+            }
+            guard viewportOffsetY != nil else {
+                active.insert(index)
+                continue
+            }
+            let id = sectionIDs[index]
+            guard let top = rowTops[id] else {
+                active.insert(index)
+                continue
+            }
+            let bottom = top + max(rowHeights[id] ?? 420, 1)
+            if bottom >= minVisibleY && top <= maxVisibleY {
+                active.insert(index)
+            }
+        }
+        return active
+    }
+
+    func register(_ scrollView: UIScrollView, for sectionID: String) {
+        scrollViewsBySectionID[sectionID] = WeakScrollView(scrollView: scrollView)
+        let shouldHide = hiddenSectionIDs.contains(sectionID)
+        if scrollView.isHidden != shouldHide {
+            scrollView.isHidden = shouldHide
+        }
+    }
+
+    @discardableResult
+    func updateVisibility(
+        focusedRowIndex: Int,
+        previousRowIndex: Int?,
+        sectionIDs: [String],
+        rowTops: [String: CGFloat],
+        rowHeights: [String: CGFloat],
+        viewportOffsetY: CGFloat?,
+        viewportHeight: CGFloat
+    ) -> (active: Int, total: Int) {
+        let activeIndices = Self.activeRowIndices(
+            focusedRowIndex: focusedRowIndex,
+            previousRowIndex: previousRowIndex,
+            sectionIDs: sectionIDs,
+            rowTops: rowTops,
+            rowHeights: rowHeights,
+            viewportOffsetY: viewportOffsetY,
+            viewportHeight: viewportHeight
+        )
+        var newHidden = Set<String>()
+        for (index, id) in sectionIDs.enumerated() where !activeIndices.contains(index) {
+            newHidden.insert(id)
+        }
+        hiddenSectionIDs = newHidden
+
+        var deadIDs: [String] = []
+        var activeCount = 0
+        var totalCount = 0
+        for (id, entry) in scrollViewsBySectionID {
+            guard let scrollView = entry.scrollView else {
+                deadIDs.append(id)
+                continue
+            }
+            totalCount += 1
+            let shouldHide = newHidden.contains(id)
+            if scrollView.isHidden != shouldHide {
+                scrollView.isHidden = shouldHide
+            }
+            if !shouldHide {
+                activeCount += 1
+            }
+        }
+        for id in deadIDs {
+            scrollViewsBySectionID.removeValue(forKey: id)
+        }
+        return (activeCount, totalCount)
+    }
+
+    func unhideAll() {
+        hiddenSectionIDs.removeAll()
+        for entry in scrollViewsBySectionID.values {
+            guard let scrollView = entry.scrollView else { continue }
+            if scrollView.isHidden {
+                scrollView.isHidden = false
+            }
+        }
+    }
+}
+
+private struct TVAppRowVisibilityRegistryKey: EnvironmentKey {
+    static let defaultValue: TVAppRowVisibilityRegistry? = nil
+}
+
+extension EnvironmentValues {
+    var tvAppRowVisibilityRegistry: TVAppRowVisibilityRegistry? {
+        get { self[TVAppRowVisibilityRegistryKey.self] }
+        set { self[TVAppRowVisibilityRegistryKey.self] = newValue }
     }
 }
 
@@ -575,6 +832,22 @@ enum TVScrollMove {
         ) {
             scrollView.contentOffset = offset
         }
+    }
+
+    /// Converts a leading-edge scroll distance (`0` = first item under the title,
+    /// increasing as focus advances along the row) to UIKit `UIScrollView.contentOffset.x`.
+    /// In LTR, `0` sits at `-inset.left` and advancing increases `x`.
+    /// In RTL, leading items sit at `maxX` and advancing decreases `x` toward `-inset.left`.
+    static func horizontalOffsetX(
+        forLeadingDistance distance: CGFloat,
+        in scrollView: UIScrollView,
+        isRTL: Bool
+    ) -> CGFloat {
+        let inset = scrollView.adjustedContentInset
+        let minX = -inset.left
+        let maxX = max(scrollView.contentSize.width + inset.right - scrollView.bounds.width, minX)
+        let raw = isRTL ? (maxX - distance) : (minX + distance)
+        return min(max(raw, minX), maxX)
     }
 
     /// `target` kept inside the scroll view's content.
@@ -893,6 +1166,105 @@ enum TVGridHeroUpwardEntry {
     }
 }
 
+/// The grid layouts: keeps the hero slideshow's logo on screen above the first row. tvOS
+/// scrolls just enough to show the focused card, which cut the hero's logo at the top of the
+/// screen, or left only the hero's bottom edge there after Back from a lower row. Every scroll
+/// of the page passes here: tvOS's own for focus, and Home's `scrollTo`.
+struct TVGridHeroScrollTarget: ScrollTargetBehavior {
+    /// The hero's text, logo first, in the page's content. Nil without a hero.
+    let heroText: () -> CGRect?
+    /// Where the first row starts there: under the hero, or under a banner between the two.
+    let rowsTop: () -> CGFloat?
+    let heroHasFocus: Bool
+    /// Height of the first row, or of a catalog's first row of cards.
+    let firstRowHeight: CGFloat
+    /// Desktop: Home scrolls to its rows itself, on top of tvOS's scroll for focus, and
+    /// `firstRowHeight` is the row's as laid out.
+    var homePlacesRows = false
+
+    private static let topInset: CGFloat = 60
+    /// About what a full logo, details, ratings and two lines of description take. The slides
+    /// change by themselves: a short one leaves room for the next.
+    private static let tallestText: CGFloat = 288
+    /// From the description to the first row without a banner: the hero's buttons, then the page's spacing.
+    private static let textToRows = TVAppHeroButtonLook.side + 34 + 58 + TVHomeGridLayout.sectionSpacing
+
+    func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+        guard target.anchor != TVHomeLazyRows.jumpAnchor, let text = heroText(), let rowsTop = rowsTop() else { return }
+        if homePlacesRows || target.anchor == nil, let rect = rowTarget(
+            target.rect,
+            isPlaced: target.anchor != nil,
+            heroText: text,
+            rowsTop: rowsTop,
+            viewHeight: context.containerSize.height
+        ) {
+            target.rect = rect
+        } else if target.anchor == nil {
+            target.rect.origin.y = offset(
+                target.rect.minY,
+                from: context.originalTarget.rect.minY,
+                heroText: text,
+                rowsTop: rowsTop,
+                viewHeight: context.containerSize.height
+            )
+        } else if target.anchor == .top, target.rect.minY > text.maxY + Self.textToRows + 1 {
+            target.rect.origin.y -= Self.topInset
+        }
+    }
+
+    func offset(_ asked: CGFloat, from current: CGFloat, heroText: CGRect, rowsTop: CGFloat, viewHeight: CGFloat) -> CGFloat {
+        // Back to the hero: tvOS stops at its button, and ends Home's own scroll to the top.
+        if heroHasFocus, asked <= current { return 0 }
+        // A row keeps about this much room empty under its cards.
+        let rowBottom = rowsTop + firstRowHeight - (homePlacesRows ? 0 : 60)
+        guard let rest = firstRowOffset(rowBottom: rowBottom, heroText: heroText, rowsTop: rowsTop, viewHeight: viewHeight) else {
+            return asked
+        }
+        guard asked > min(rest, heroText.minY), asked < rowsTop - Self.topInset else { return asked }
+        // Going down, tvOS leaves about 170 pt under the card: more is a lower row of cards.
+        guard asked < current || asked + viewHeight - rowBottom < 240 else { return asked }
+        return rest
+    }
+
+    /// Where the page stops with the first row under the hero's text, or past the hero when a
+    /// banner takes the room. Nil when that row is too tall to fit there: the card comes first.
+    private func firstRowOffset(rowBottom: CGFloat, heroText: CGRect, rowsTop: CGFloat, viewHeight: CGFloat) -> CGFloat? {
+        let logoTop = min(heroText.minY, heroText.maxY - Self.tallestText)
+        // Desktop builds a row once it is on screen: Down needs the edge of the next one there.
+        let lowest = rowBottom - viewHeight + (homePlacesRows ? TVHomeGridLayout.sectionSpacing + 10 : 0)
+        guard lowest < logoTop + (homePlacesRows ? 0 : 40) else {
+            let heroEnd = heroText.maxY + Self.textToRows
+            return rowsTop > heroEnd + 1 ? heroEnd - Self.topInset : nil
+        }
+        return min(logoTop, max(logoTop - Self.topInset, lowest))
+    }
+
+    /// What to show for one of Home's own scrolls to a row, whose frame is `row`: Desktop's, placed
+    /// by an anchor, and those that only bring it into view. Nil for other scrolls; tvOS's own
+    /// have the screen's height.
+    func rowTarget(_ row: CGRect, isPlaced: Bool, heroText: CGRect, rowsTop: CGFloat, viewHeight: CGFloat) -> CGRect? {
+        guard row.height < viewHeight, row.minY > rowsTop - 1 else { return nil }
+        var shown = row
+        if row.minY <= rowsTop + 1 {
+            guard let rest = firstRowOffset(rowBottom: row.maxY, heroText: heroText, rowsTop: rowsTop, viewHeight: viewHeight) else {
+                return nil
+            }
+            // The whole screen, so that every anchor stops there.
+            shown.origin.y = rest
+            shown.size.height = viewHeight
+        } else {
+            guard !isPlaced else { return nil }
+            // With the room over its title, the edge of the next row, which Down needs there, and
+            // far enough down to leave nothing of the hero.
+            shown.origin.y -= Self.topInset
+            let heroEnd = heroText.maxY + Self.textToRows
+            let bottom = max(row.maxY + TVHomeGridLayout.sectionSpacing + 10, heroEnd - Self.topInset + viewHeight)
+            shown.size.height = bottom - shown.minY
+        }
+        return shown
+    }
+}
+
 enum TVHomeBackAction: Equatable {
     case returnToRowBeginning(sectionID: String, cardKey: String)
     case moveToContinueWatchingOrTop(sectionID: String, cardKey: String)
@@ -965,6 +1337,51 @@ enum CollectionFolderGridMetrics: ScalablePosterMetrics {
 final class TVRowCardStaging {
     var isDecided = false
     var isActive = false
+}
+
+/// Tracks the focused horizontal card index for system-scrolled rows without
+/// triggering a SwiftUI `@State` body re-evaluation on row entry.
+final class TVRowScrollIndexBox {
+    var index: Int?
+}
+
+/// The rows a grid layout's lazy stack holds at the moment. It takes down those far above the
+/// screen. Not observed: only a press of Back reads it.
+final class TVHomeLazyRows {
+    fileprivate var built: Set<String> = []
+
+    /// `.top` for a page, but known to `TVGridHeroScrollTarget`, which leaves the jump alone. SwiftUI
+    /// sets the jump's offset again without that rule once the row is built, then with it, while
+    /// tvOS scrolls for focus: the rule's correction counted twice and the page ended above its
+    /// top. tvOS's scroll follows the rule, so it puts the row in its place.
+    static let jumpAnchor = UnitPoint.topLeading
+
+    /// Desktop: Back from far down the page puts row `id` at the top at once when the stack has
+    /// taken it down; false when it is there to scroll to. SwiftUI's animated scroll goes by an
+    /// estimate of where such a row is, and ended below it: the row was never built, the card
+    /// Back asked focus for did not exist, and tvOS gave focus to a card of the second row.
+    @MainActor
+    func jump(to id: String, using proxy: ScrollViewProxy) -> Bool {
+        guard !built.contains(id) else { return false }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(id, anchor: Self.jumpAnchor)
+        }
+        return true
+    }
+}
+
+/// Records row `id` in `rows` while the lazy stack holds it.
+struct TVHomeLazyRowPresence: ViewModifier {
+    let id: String
+    let rows: TVHomeLazyRows
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { rows.built.insert(id) }
+            .onDisappear { rows.built.remove(id) }
+    }
 }
 
 /// Home asking a row (which holds its cards' focus, `TVCatalogRow.ownsCardFocus`) to put focus
@@ -1244,6 +1661,7 @@ struct TVCatalogRow: View {
     var onMove: ((MoveCommandDirection) -> Void)? = nil
 
     @State private var scrollIndex: Int?
+    @State private var systemScrollIndexBox = TVRowScrollIndexBox()
     @FocusState private var ownCardFocus: String?
     @ObservedObject private var cardDisintegration = CardDisintegration.shared
     @State private var stagedCardCount = 0
@@ -1259,9 +1677,13 @@ struct TVCatalogRow: View {
     @AppStorage(SettingsKey.landscapePosters) private var landscapePosters = false
     @AppStorage(SettingsKey.continueWatchingLandscape) private var continueWatchingLandscape = false
     @Environment(\.cardAppearance) private var cardAppearance
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.tvAppLightPage) private var tvAppLightPage
     @Environment(\.tvAppRowTitleOnArt) private var titleOnArt
+    @Environment(\.tvAppRowVisibilityRegistry) private var tvAppRowVisibilityRegistry
+    private var isRTL: Bool { layoutDirection == .rightToLeft }
     private var cardSizeScale: CGFloat { cardAppearance.sizeScale }
+    @AppStorage(SettingsKey.continueWatchingEpisodeThumbnails) private var continueWatchingEpisodeThumbnails = true
     /// The row's UIKit scroll view, which the row moves itself.
     @State private var scrollBox = TVScrollViewBox()
 
@@ -1411,20 +1833,41 @@ struct TVCatalogRow: View {
     private func finishCardStaging() {
         guard cardStaging.isActive else { return }
         cardStaging.isActive = false
-        stagedCardCount = Int.max / 2
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            stagedCardCount = Int.max / 2
+        }
     }
 
     /// Cards an off-screen row adds every 40 ms, and how many it is done at (a screen's width).
     private static let stagedCardStep = 3
     private static let stagedCardTarget = 12
 
-    /// Whether card `index` waits its turn in an off-screen row built a few cards at a time:
-    /// the cards from just before where the row is scrolled come first.
-    private func isCardBuildDeferred(_ index: Int) -> Bool {
-        decideCardStaging()
-        guard cardStaging.isActive else { return false }
-        let start = max(0, effectiveScrollIndex - 1)
+    static func isCardBuildDeferred(
+        index: Int,
+        isStagingActive: Bool,
+        stagedCardCount: Int,
+        effectiveScrollIndex: Int,
+        systemScroll: Bool
+    ) -> Bool {
+        guard isStagingActive else { return false }
+        let start = systemScroll ? 0 : max(0, effectiveScrollIndex - 1)
         return index < start || index >= start + max(2, stagedCardCount)
+    }
+
+    /// Whether card `index` waits its turn in an off-screen row built a few cards at a time:
+    /// the cards from just before where the row is scrolled come first (index 0 for system-scrolled rows).
+    private func isCardBuildDeferred(_ index: Int) -> Bool {
+        let builtCount = stagedCardCount
+        decideCardStaging()
+        return Self.isCardBuildDeferred(
+            index: index,
+            isStagingActive: cardStaging.isActive,
+            stagedCardCount: builtCount,
+            effectiveScrollIndex: effectiveScrollIndex,
+            systemScroll: TVAppHome.usesSystemRowScroll(homeLayout)
+        )
     }
 
     /// What the cards bind their focus to: the row's own, or Home's (Grid View).
@@ -1484,16 +1927,23 @@ struct TVCatalogRow: View {
         let episodeText: String? = progressItem?.episodeLabel ?? calendarLabel?.episode
         let episodeTitleText: String? = progressItem?.episodeDisplayTitle ?? calendarLabel?.episodeTitle
         let upcomingArtworkURL: String? = id == TVHomeSection.upcomingId ? progressItem?.meta.backdropUrl : nil
-        let episodeArtworkURL: String? = progressItem?.episodeArtworkURL ?? upcomingArtworkURL ?? calendarLabel?.artworkURL
+        // Off in Settings → Continue Watching leaves the card on the title's own artwork.
+        let progressArtworkURL: String? = continueWatchingEpisodeThumbnails ? progressItem?.episodeArtworkURL : nil
+        let episodeArtworkURL: String? = progressArtworkURL ?? upcomingArtworkURL ?? calendarLabel?.artworkURL
         let isUpNext: Bool = progressItem?.isUpNextEntry == true || calendarLabel != nil
         let upNextBadgeText: String? = progressLabels?.badge ?? calendarLabel?.badge
         let handleFocus: (NuvioMeta) -> Void = { focused in
             // Focus came into a row still being built a few cards at a time: the rest now.
             finishCardStaging()
             let focusStarted = TVHomeDebugTrace.now()
-            let targetIndex = items.firstIndex(where: {
-                TVHomeCardIdentity.key(rowID: id, item: $0) == cardKey
-            }) ?? items.firstIndex(where: { $0.id == focused.id }) ?? itemIndex
+            let targetIndex: Int
+            if items.indices.contains(itemIndex), items[itemIndex].id == focused.id {
+                targetIndex = itemIndex
+            } else {
+                targetIndex = items.firstIndex(where: {
+                    TVHomeCardIdentity.key(rowID: id, item: $0) == cardKey
+                }) ?? items.firstIndex(where: { $0.id == focused.id }) ?? itemIndex
+            }
 
             TVHomeDebugTrace.log(
                 "focus.begin row=\(id) index=\(targetIndex) items=\(items.count) "
@@ -1501,7 +1951,12 @@ struct TVCatalogRow: View {
             )
             // tvOS scrolls the row itself; only remember where it is.
             if let restrictFocusToCardKey, restrictFocusToCardKey != cardKey { return }
-            if scrollIndex != targetIndex {
+            if TVAppHome.usesSystemRowScroll(rowHomeLayout) {
+                if systemScrollIndexBox.index != targetIndex {
+                    systemScrollIndexBox.index = targetIndex
+                    onScrollIndexChange(targetIndex)
+                }
+            } else if scrollIndex != targetIndex {
                 scrollIndex = targetIndex
                 onScrollIndexChange(targetIndex)
             }
@@ -1536,6 +1991,7 @@ struct TVCatalogRow: View {
             continueEpisodeSpoilerRevealable: (id == TVHomeSection.continueWatchingId || id == TVHomeSection.upcomingId)
                 && progressItem?.isUpNextEntry == true
                 && revealableNextEpisodeMetaIDs.contains(item.id),
+            continueIsPremiere: progressItem?.isLibraryPremiere == true,
             continueUpNextBadgeText: upNextBadgeText,
             collectionOrigin: id == TVHomeSection.continueWatchingId && progressItem?.isUpNextEntry == false
                 ? collectionOriginsByItemId[item.id] : nil,
@@ -1654,9 +2110,15 @@ struct TVCatalogRow: View {
                 value: landscapeFocusedId
             )
             .background {
-                TVScrollViewFinder(box: scrollBox)
-                    .frame(width: 1, height: 1)
-                    .allowsHitTesting(false)
+                TVScrollViewFinder(
+                    box: scrollBox,
+                    disablesContentInsetAdjustment: !systemScroll,
+                    onFound: systemScroll ? { [id, tvAppRowVisibilityRegistry] sv in
+                        tvAppRowVisibilityRegistry?.register(sv, for: id)
+                    } : nil
+                )
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
             }
         }
         // The row moves itself (below), so the focused card is always under the title, as in
@@ -1684,16 +2146,21 @@ struct TVCatalogRow: View {
             // tvOS scrolls is left to it: this would put the focused card under the title, and
             // tvOS brings a card into view itself when focus goes back to it.
             let index = effectiveScrollIndex
-            guard !systemScroll, index > 0, cards.indices.contains(index) else { return }
+            guard !systemScroll, (index > 0 || isRTL), cards.indices.contains(index) else { return }
             moveRowOnceFound(to: rowOffset(of: index, in: cards, spacing: rowCardSpacing))
         }
         .onChange(of: restrictedFocusIndex) { _, index in
             guard let index, cards.indices.contains(index) else { return }
+            let from = (systemScroll ? systemScrollIndexBox.index : scrollIndex) ?? initialScrollIndex
+            guard TVAppHome.shouldProgrammaticallyScrollRowForRestrictedFocus(
+                systemScroll: systemScroll,
+                targetIndex: index,
+                fromIndex: from
+            ) else { return }
             // Back to the row's first card (Home's Back) from a card further along: the row
             // slides back, so the cards between come on screen, and are built, a few at a
             // time. Jumped there at once, all of them were built in one frame (a 250 ms stall
             // after Back). Focus waits for the first card meanwhile (the restore lock).
-            let from = scrollIndex ?? initialScrollIndex
             moveRowOnceFound(
                 to: rowOffset(of: index, in: cards, spacing: rowCardSpacing),
                 animated: index == 0 && (1...Self.backSlideLimit).contains(from),
@@ -1759,17 +2226,21 @@ struct TVCatalogRow: View {
 
     @discardableResult
     private func moveRow(
-        to x: CGFloat,
+        to distance: CGFloat,
         animated: Bool,
         duration: TimeInterval = TVScrollMove.duration
     ) -> Bool {
         guard let scrollView = scrollBox.scrollView else { return false }
-        let target = TVScrollMove.clamped(CGPoint(x: x, y: scrollView.contentOffset.y), in: scrollView)
+        let targetX = TVScrollMove.horizontalOffsetX(forLeadingDistance: distance, in: scrollView, isRTL: isRTL)
+        let target = CGPoint(x: targetX, y: scrollView.contentOffset.y)
         scrollBox.noteMove()
         // Held before the move, which would otherwise be put back to the last offset held. Not
         // where tvOS scrolls the row: the hold would put its next scroll back too.
         if !TVAppHome.usesSystemRowScroll(homeLayout) {
-            scrollBox.hold(target.x, for: Self.heldOffsetDuration)
+            scrollBox.pinRTLLeadingDistance(isRTL ? distance : nil)
+            scrollBox.hold(isRTL ? distance : target.x, axis: .horizontal, isRTL: isRTL, for: Self.heldOffsetDuration)
+        } else {
+            scrollBox.pinRTLLeadingDistance(nil)
         }
         TVScrollMove.move(scrollView, to: target, animated: animated, duration: duration)
         return true
@@ -1829,6 +2300,7 @@ enum TVContinueWatchingCardLabels {
             String(item.duration),
             String(item.lastWatchedAt.timeIntervalSinceReferenceDate),
             item.isUpNext == true ? "u" : "",
+            item.premiereStatus?.rawValue ?? "",
             item.upNextSeedSeason.map(String.init) ?? "",
             String(AppLocaleManager.shared.revision),
         ].joined(separator: "\u{1f}")
@@ -1949,6 +2421,9 @@ enum TVHomeGridLayout: ScalablePosterMetrics {
     static let itemSpacing: CGFloat = 28
     static let sectionSpacing: CGFloat = 54
     static let heroPageLimit = 7
+    /// The desktop app's collection hero limits: sources read, titles per source.
+    static let collectionHeroSourceLimit = 6
+    static let collectionHeroSourceItemLimit = 8
     static let seeAllID = "__see_all__"
     /// Inset inside tvOS's 80pt safe area (80 + 61 = 141pt from screen edges) to center the 7-column grid symmetrically.
     static let horizontalPadding: CGFloat = 61
@@ -2152,7 +2627,8 @@ struct TVHomeCatalogGridSection: View {
         }
         // TV App's row starts at the safe area's edge, as the Apple TV app's does.
         .padding(.horizontal, isTVApp ? 0 : TVHomeGridLayout.horizontalPadding)
-        .modifier(OptionalFocusSection(enabled: isTVApp))
+        // Desktop and TV App: a row is a focus section, so Up finds the row above.
+        .modifier(OptionalFocusSection(enabled: TVHomeLayout.showsOneRowPerCatalog(gridHomeLayout)))
         .defaultFocusIfAvailable(externalFocus, defaultFocusCardKey)
     }
 }
@@ -2215,7 +2691,7 @@ struct TVHomeSeeAllCard: View {
             }
             .foregroundColor(.white)
             .frame(width: TVHomeGridLayout.scaledWidth(cardSizeScale), height: TVHomeGridLayout.scaledHeight(cardSizeScale))
-            .modifier(LiquidGlassSurface(cornerRadius: cardCornerRadius, prominent: showsFocusedAppearance))
+            .modifier(LiquidGlassSurface(cornerRadius: cardCornerRadius, prominent: showsFocusedAppearance, isEnabled: cardAppearance.liquidGlassCards))
             .overlay(
                 shape.stroke(
                     showsFocusedAppearance ? AppFocusOutline.color : .clear,
@@ -2674,6 +3150,8 @@ struct TVCollectionFolderRow: View {
     var onMove: ((MoveCommandDirection) -> Void)? = nil
 
     @State private var scrollIndex: Int?
+    @State private var scrollBox = TVScrollViewBox()
+    @State private var systemScrollIndexBox = TVRowScrollIndexBox()
     @FocusState private var ownCardFocus: String?
     @AppStorage(SettingsKey.homeLayout) private var homeLayout = "Modern"
     @AppStorage(SettingsKey.posterLabels) private var posterLabels = false
@@ -2682,6 +3160,7 @@ struct TVCollectionFolderRow: View {
     @AppStorage(SettingsKey.fastNavigation) private var fastNavigation = false
     @Environment(\.tvAppLightPage) private var tvAppLightPage
     @Environment(\.tvAppRowTitleOnArt) private var titleOnArt
+    @Environment(\.tvAppRowVisibilityRegistry) private var tvAppRowVisibilityRegistry
 
     /// TV App's cards start at the safe area's edge, as the Apple TV app's do.
     private var rowLeading: CGFloat {
@@ -2877,6 +3356,11 @@ struct TVCollectionFolderRow: View {
                 if let restrictFocusToCardKey {
                     guard restrictFocusToCardKey == cardKey else { return }
                     alignScrollIndexToRestrictedFocus()
+                } else if TVAppHome.usesSystemRowScroll(rowHomeLayout) {
+                    if systemScrollIndexBox.index != targetIndex {
+                        systemScrollIndexBox.index = targetIndex
+                        onScrollIndexChange(targetIndex)
+                    }
                 } else if effectiveScrollIndex != targetIndex {
                     scrollIndex = targetIndex
                     onScrollIndexChange(targetIndex)
@@ -2943,6 +3427,17 @@ struct TVCollectionFolderRow: View {
                     .padding(.horizontal, rowLeading)
                     .padding(.top, stripPadding.top)
                     .padding(.bottom, stripPadding.bottom)
+                    .background {
+                        TVScrollViewFinder(
+                            box: scrollBox,
+                            disablesContentInsetAdjustment: false,
+                            onFound: { [id, tvAppRowVisibilityRegistry] sv in
+                                tvAppRowVisibilityRegistry?.register(sv, for: id)
+                            }
+                        )
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                    }
                 }
                 .scrollClipDisabled()
                 .frame(
@@ -3141,28 +3636,109 @@ struct TVCollectionFolderCard: View {
         min(cardWidth, cardHeight) * 0.28
     }
 
+    private var usesNativeTVAppCardStyle: Bool {
+        TVAppHome.usesNativeCardButtonStyle(tvAppPage: tvAppPage)
+    }
+
     private var focusedBorderColor: Color {
-        guard showFocus, !tvAppPage else { return .clear }
+        guard !tvAppPage, showFocus else { return .clear }
         return AppFocusOutline.color
     }
 
     /// TV App draws no ring: the focused card grows instead.
     private var focusedBorderWidth: CGFloat {
-        guard showFocus, !tvAppPage else { return 0 }
+        guard !tvAppPage, showFocus else { return 0 }
         return focusHighlighterEnabled ? AppFocusOutline.emphasizedWidth : AppFocusOutline.width
     }
 
     // Only the focused card casts a shadow (see PosterCard). On TV App's page
-    // `TVAppFocusLift` draws it instead, and native `.glassEffect()` covers already
-    // cast their own surface shadow across every layout.
-    private var shadowOpacity: Double { showFocus && !tvAppPage && !usesNativeGlassCover ? 0.5 : 0 }
-    private var shadowRadius: CGFloat { showFocus && !tvAppPage && !usesNativeGlassCover ? 16 : 0 }
+    // native `.buttonStyle(.card)` owns the shadow, and native `.glassEffect()` covers
+    // already cast their own surface shadow across other layouts.
+    private var shadowOpacity: Double { !tvAppPage && !usesNativeGlassCover && showFocus ? 0.5 : 0 }
+    private var shadowRadius: CGFloat { !tvAppPage && !usesNativeGlassCover && showFocus ? 16 : 0 }
 
     private var focusGifURLString: String? {
         folder.activeFocusGifURLString
     }
 
+    #if os(tvOS)
+    private var usesStatelessTVAppFocus: Bool {
+        usesNativeTVAppCardStyle
+            && !(showPosterLabels && !folder.hideTitle)
+            && focusGifURLString == nil
+            && !(coverImageURL.map(isCoverGifURL) ?? false)
+    }
+    #endif
+
     var body: some View {
+        #if os(tvOS)
+        if usesStatelessTVAppFocus {
+            Button(action: onSelect) {
+                artTile
+                    .frame(width: cardWidth, height: cardHeight)
+                    .background {
+                        TVNativeFocusObserver(onFocusChange: { focused in
+                            if focused { onFocus?() } else { onBlur?() }
+                        })
+                    }
+            }
+            .buttonStyle(.card)
+            .buttonBorderShape(.roundedRectangle(radius: cardCornerRadius))
+            .disabled(!allowsFocus)
+            .modifier(TVAppInitialFocusModifier(
+                shouldRequestInitialFocus: shouldRequestInitialFocus,
+                onInitialFocusRequested: onInitialFocusRequested
+            ))
+            .modifier(ExternalFocusBinding(binding: externalFocus, id: externalFocusValue ?? folder.id))
+            .modifier(OptionalMoveCommandHandler(handler: onMove))
+            .frame(width: cardWidth, height: totalCardHeight, alignment: .topLeading)
+        } else if usesNativeTVAppCardStyle {
+            VStack(alignment: .leading, spacing: 12) {
+                Button(action: onSelect) {
+                    artTile
+                        .frame(width: cardWidth, height: cardHeight)
+                        .background {
+                            TVNativeFocusObserver(onFocusChange: { focused in
+                                if focused { onFocus?() } else { onBlur?() }
+                            })
+                        }
+                }
+                .buttonStyle(.card)
+                .buttonBorderShape(.roundedRectangle(radius: cardCornerRadius))
+                .disabled(!allowsFocus)
+                .focused($isFocused)
+                .modifier(ExternalFocusBinding(binding: externalFocus, id: externalFocusValue ?? folder.id))
+                .modifier(OptionalMoveCommandHandler(handler: onMove))
+                .onAppear {
+                    if let raw = focusGifURLString, let url = URL(string: raw) {
+                        AnimatedGIFCache.shared.preload(url: url)
+                    }
+                    guard shouldRequestInitialFocus, !didRequestInitialFocus else { return }
+                    didRequestInitialFocus = true
+                    onInitialFocusRequested?()
+                    DispatchQueue.main.async {
+                        isFocused = true
+                    }
+                }
+                .frame(width: cardWidth, height: cardHeight, alignment: .topLeading)
+
+                if showPosterLabels && !folder.hideTitle {
+                    folderLabelView
+                        .offset(y: showFocus ? 8 : 0)
+                        .animation(smoothFocusAnimations ? TVAppHome.focusAnimation : nil, value: showFocus)
+                }
+            }
+            .frame(width: cardWidth, height: totalCardHeight, alignment: .topLeading)
+            .zIndex(showFocus ? 1 : 0)
+        } else {
+            legacyFolderCardBody
+        }
+        #else
+        legacyFolderCardBody
+        #endif
+    }
+
+    private var legacyFolderCardBody: some View {
         ZStack(alignment: .topLeading) {
             Button(action: onSelect) {
                 cardContent
@@ -3193,7 +3769,9 @@ struct TVCollectionFolderCard: View {
     }
 
     private var usesNativeGlassCover: Bool {
-        guard usesLogoCoverPresentation || (coverImageURL == nil && usesEmojiCover),
+        guard !usesNativeTVAppCardStyle,
+              cardAppearance.liquidGlassCards,
+              usesLogoCoverPresentation || (coverImageURL == nil && usesEmojiCover),
               !(cardAppearance.amoled && cardAppearance.amoledSurfaces) else {
             return false
         }
@@ -3205,30 +3783,41 @@ struct TVCollectionFolderCard: View {
         return false
     }
 
+    private var nativeTVAppCoverBackingColor: Color {
+        if cardAppearance.amoled && cardAppearance.amoledSurfaces {
+            return .black
+        }
+        return tvAppLightPage ? Color.white.opacity(0.48) : Color.white.opacity(0.08)
+    }
+
+    private var folderLabelView: some View {
+        let labelColor: Color = tvAppLightPage ? TVAppHome.text : .white
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(displayTitle)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundColor(labelColor.opacity(0.86))
+                .lineLimit(1)
+            Text(subtitle)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundColor(labelColor.opacity(tvAppLightPage ? 0.6 : 0.45))
+                .lineLimit(1)
+        }
+        .frame(width: cardWidth, alignment: .leading)
+        .animation(nil, value: showFocus)
+    }
+
     private var cardContent: some View {
         VStack(alignment: .leading, spacing: 9) {
             artTile
                 .modifier(TVAppFocusLift(
                     isFocused: showFocus,
-                    isActive: tvAppPage,
+                    isActive: tvAppPage && !usesNativeTVAppCardStyle,
                     animates: smoothFocusAnimations,
                     drawsShadow: !usesNativeGlassCover
                 ))
 
             if showPosterLabels && !folder.hideTitle {
-                let labelColor: Color = tvAppLightPage ? TVAppHome.text : .white
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(displayTitle)
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundColor(labelColor.opacity(0.86))
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundColor(labelColor.opacity(tvAppLightPage ? 0.6 : 0.45))
-                        .lineLimit(1)
-                }
-                .frame(width: cardWidth, alignment: .leading)
-                .animation(nil, value: showFocus)
+                folderLabelView
             }
         }
         .frame(width: layoutWidth, height: totalCardHeight, alignment: .topLeading)
@@ -3263,59 +3852,83 @@ struct TVCollectionFolderCard: View {
 
     private func imageCover(url: URL) -> some View {
         ZStack {
-            if usesLogoCoverPresentation {
-                Color.clear
-                    .frame(width: cardWidth, height: cardHeight)
-                    .modifier(
-                        LiquidGlassSurface(
-                            cornerRadius: cardCornerRadius,
-                            prominent: showFocus
-                        )
-                    )
-            }
-            ZStack {
-                if isCoverGifURL(url) {
-                    AnimatedRemoteGIFView(urlString: url.absoluteString, isActive: showFocus)
-                        .frame(width: cardWidth, height: cardHeight)
-                        .clipped()
-                } else {
-                    CachedRemoteImage(url: url, displayLength: max(cardWidth, cardHeight)) { image in
-                        if usesLogoCoverPresentation {
-                            image
-                                .resizable()
-                                .scaledToFit()
-                                .padding(.horizontal, cardWidth * 0.10)
-                                .padding(.vertical, cardHeight * 0.10)
-                        } else if showsWholeLandscapeArt {
-                            // TV App's landscape card is less wide for its height than 16:9
-                            // artwork, and filling it cut the sides off, with any words drawn
-                            // there. The whole picture is shown, over a blurred copy of itself
-                            // that fills the rest of the card.
-                            ZStack {
+            if usesNativeTVAppCardStyle && !isCoverGifURL(url) && focusGifURLString == nil {
+                StaticTVAppFolderImageCover(
+                    url: url,
+                    usesLogoCoverPresentation: usesLogoCoverPresentation,
+                    showsWholeLandscapeArt: showsWholeLandscapeArt,
+                    cardWidth: cardWidth,
+                    cardHeight: cardHeight,
+                    cardCornerRadius: cardCornerRadius,
+                    backingColor: nativeTVAppCoverBackingColor,
+                    emptyCoverColor: tvAppLightPage ? TVAppHome.text.opacity(0.1) : Color.white.opacity(0.07)
+                )
+                .equatable()
+            } else {
+                if usesLogoCoverPresentation {
+                    if usesNativeTVAppCardStyle {
+                        cardShape
+                            .fill(nativeTVAppCoverBackingColor)
+                            .frame(width: cardWidth, height: cardHeight)
+                    } else {
+                        Color.clear
+                            .frame(width: cardWidth, height: cardHeight)
+                            .modifier(
+                                LiquidGlassSurface(
+                                    cornerRadius: cardCornerRadius,
+                                    prominent: showFocus,
+                                    isEnabled: cardAppearance.liquidGlassCards
+                                )
+                            )
+                    }
+                }
+                ZStack {
+                    if isCoverGifURL(url) {
+                        AnimatedRemoteGIFView(urlString: url.absoluteString, isActive: showFocus)
+                            .frame(width: cardWidth, height: cardHeight)
+                            .clipped()
+                    } else {
+                        CachedRemoteImage(url: url, displayLength: max(cardWidth, cardHeight)) { image in
+                            if usesLogoCoverPresentation {
+                                image
+                                    .resizable()
+                                    .scaledToFit()
+                                    .padding(.horizontal, cardWidth * 0.10)
+                                    .padding(.vertical, cardHeight * 0.10)
+                            } else if showsWholeLandscapeArt {
+                                // TV App's landscape card is less wide for its height than 16:9
+                                // artwork, and filling it cut the sides off, with any words drawn
+                                // there. The whole picture is shown, over a blurred copy of itself
+                                // that fills the rest of the card.
+                                ZStack {
+                                    image
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                        .frame(width: cardWidth, height: cardHeight)
+                                        .blur(radius: 28, opaque: true)
+                                        .clipped()
+                                    image
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fit)
+                                }
+                                .frame(width: cardWidth, height: cardHeight)
+                                .clipped()
+                                .drawingGroup(opaque: true)
+                            } else {
                                 image
                                     .resizable()
                                     .aspectRatio(contentMode: .fill)
-                                    .frame(width: cardWidth, height: cardHeight)
-                                    .blur(radius: 28, opaque: true)
-                                    .clipped()
-                                image
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fit)
                             }
-                        } else {
-                            image
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
+                        } placeholder: {
+                            emptyCoverFill
                         }
-                    } placeholder: {
-                        emptyCoverFill
                     }
+                    focusGifOverlay
                 }
-                focusGifOverlay
+                .frame(width: cardWidth, height: cardHeight)
+                .clipped()
+                .clipShape(cardShape)
             }
-            .frame(width: cardWidth, height: cardHeight)
-            .clipped()
-            .clipShape(cardShape)
         }
         .frame(width: cardWidth, height: cardHeight)
         .overlay(cardShape.stroke(focusedBorderColor, lineWidth: focusedBorderWidth))
@@ -3324,11 +3937,25 @@ struct TVCollectionFolderCard: View {
 
     private var emojiGlassCover: some View {
         ZStack {
-            ZStack {
-                coverGlyph
+            if usesNativeTVAppCardStyle {
+                ZStack {
+                    cardShape.fill(nativeTVAppCoverBackingColor)
+                    coverGlyph
+                }
+                .frame(width: cardWidth, height: cardHeight)
+            } else {
+                ZStack {
+                    coverGlyph
+                }
+                .frame(width: cardWidth, height: cardHeight)
+                .modifier(
+                    LiquidGlassSurface(
+                        cornerRadius: cardCornerRadius,
+                        prominent: showFocus,
+                        isEnabled: cardAppearance.liquidGlassCards
+                    )
+                )
             }
-            .frame(width: cardWidth, height: cardHeight)
-            .modifier(LiquidGlassSurface(cornerRadius: cardCornerRadius, prominent: showFocus))
 
             focusGifOverlay
                 .clipShape(cardShape)
@@ -3385,14 +4012,74 @@ extension TVCollectionFolderCard: Equatable {
     }
 }
 
+private struct StaticTVAppFolderImageCover: View, Equatable {
+    let url: URL
+    let usesLogoCoverPresentation: Bool
+    let showsWholeLandscapeArt: Bool
+    let cardWidth: CGFloat
+    let cardHeight: CGFloat
+    let cardCornerRadius: CGFloat
+    let backingColor: Color
+    let emptyCoverColor: Color
+
+    private var cardShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+    }
+
+    var body: some View {
+        ZStack {
+            if usesLogoCoverPresentation {
+                cardShape
+                    .fill(backingColor)
+                    .frame(width: cardWidth, height: cardHeight)
+            }
+            CachedRemoteImage(url: url, displayLength: max(cardWidth, cardHeight)) { image in
+                if usesLogoCoverPresentation {
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .padding(.horizontal, cardWidth * 0.10)
+                        .padding(.vertical, cardHeight * 0.10)
+                } else if showsWholeLandscapeArt {
+                    ZStack {
+                        image
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: cardWidth, height: cardHeight)
+                            .blur(radius: 28, opaque: true)
+                            .clipped()
+                        image
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                    }
+                    .frame(width: cardWidth, height: cardHeight)
+                    .clipped()
+                    .drawingGroup(opaque: true)
+                } else {
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                }
+            } placeholder: {
+                Rectangle().fill(emptyCoverColor)
+            }
+            .frame(width: cardWidth, height: cardHeight)
+            .clipped()
+            .clipShape(cardShape)
+        }
+        .frame(width: cardWidth, height: cardHeight)
+    }
+}
+
 /// Tells `CardDisintegration` where a removable card is, so the dissolve can
 /// capture it. Only Continue Watching and Upcoming cards report.
 private struct DissolveFrameReporter: ViewModifier {
     let isEnabled: Bool
     let key: String
+    @AppStorage(SettingsKey.continueWatchingPerishAnimation) private var perishAnimationEnabled = false
 
     func body(content: Content) -> some View {
-        if isEnabled {
+        if isEnabled && perishAnimationEnabled {
             content
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .global)

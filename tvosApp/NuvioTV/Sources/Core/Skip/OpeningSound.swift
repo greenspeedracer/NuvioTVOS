@@ -27,6 +27,14 @@ enum OpeningSound {
     static let sharedProvider = "shared"
     /// The same from one who shares without an account.
     static let anonymousProvider = "shared-anonymous"
+    /// More bits a second than any disc plays.
+    private static let fastestFile = 150_000_000.0
+
+    /// What an add-on says about how big the file is, unless that is the whole pack's size.
+    static func fileSize(told size: Int64?, duration: Double) -> Int64? {
+        size.flatMap { Double($0) * 8 > duration * fastestFile ? nil : $0 }
+    }
+
     /// Openings later than this are not looked for.
     static let listenSeconds: Double = 15 * 60
     /// Less of the opening than this isn't worth a skip.
@@ -50,9 +58,10 @@ enum OpeningSound {
     /// An opening that may be shorter here is skipped as it is heard. In between, more of it is loaded.
     static let betweenSkips: TimeInterval = 2
 
-    /// On unless turned off.
+    /// On unless turned off, by its own switch or by Skip Intro, which looks nothing up when it is off.
     static func isEnabled(in settings: UserDefaults) -> Bool {
-        settings.object(forKey: SettingsKey.openingBySound) as? Bool ?? true
+        let isOn = { (key: String) in settings.object(forKey: key) as? Bool ?? true }
+        return isOn(SettingsKey.skipIntroEnabled) && isOn(SettingsKey.openingBySound)
     }
 
     /// Whether the rest of the file may be read over a second connection for them. Off unless turned on.
@@ -65,12 +74,12 @@ enum OpeningSound {
 
     /// Who is believed when two tell another time. The file's own chapters and Plex's markers most,
     /// then the song itself heard in this file, then another viewer's times of it, those with a GitHub
-    /// account before those without one, and last IntroDB's, which may come from another release.
+    /// account before those without one, and last IntroDB's and Anime Skip's, which may come from another release.
     private static func trust(_ interval: SkipInterval) -> Int {
         switch interval.provider {
         case "introdb-season": 0
         case unsureProvider: 1
-        case "introdb": 2
+        case "introdb", "animeskip": 2
         case anonymousProvider: 3
         case sharedProvider: 4
         case provider, keptProvider: 5
@@ -84,9 +93,47 @@ enum OpeningSound {
     /// Told for another release, by nobody in particular or only guessed, so worth looking for in this file.
     static func isDoubtful(_ interval: SkipInterval) -> Bool { trust(interval) <= 3 }
 
+    /// Maximum distance on each edge between a sound-measured segment and a container chapter
+    /// for the segment to snap to the chapter's exact cut.
+    static let chapterSnapMaxEdgeDelta: Double = 4
+    /// Minimum shared fraction of the longer of the segment and the chapter when snapping.
+    static let chapterSnapOverlap: Double = 0.85
+
+    /// Aligns a sound- or file-measured opening/ending to a matching container chapter so skips
+    /// land on exact chapter cuts instead of window-edge jitter. Leaves `unsureProvider` alone
+    /// (another season's opening may still be finding its end) and never snaps to chapters named
+    /// as another kind (Recap, Preview, or the opposite song).
+    static func aligned(_ interval: SkipInterval, to chapters: [PlaybackChapter]) -> SkipInterval {
+        guard !chapters.isEmpty, interval.isIntro || interval.isEnding, interval.provider != unsureProvider else { return interval }
+        let length = interval.endTime - interval.startTime
+        guard length > 0 else { return interval }
+        let longest = interval.isIntro ? PlaybackChapters.maxOpeningSeconds : PlaybackChapters.maxEndingSeconds
+        let opposite: PlaybackChapters.Kind = interval.isIntro ? .ending : .opening
+        var best: (chapter: PlaybackChapter, error: Double)?
+        for chapter in chapters where chapter.durationSeconds >= PlaybackChapters.minSegmentSeconds && chapter.durationSeconds <= longest {
+            guard ChapterName.extra(chapter.name) == nil,
+                  ChapterName(chapter.name)?.kind != opposite else { continue }
+            let startDelta = abs(chapter.startSeconds - interval.startTime)
+            let endDelta = abs(chapter.endSeconds - interval.endTime)
+            guard startDelta <= chapterSnapMaxEdgeDelta, endDelta <= chapterSnapMaxEdgeDelta else { continue }
+            let overlap = min(chapter.endSeconds, interval.endTime) - max(chapter.startSeconds, interval.startTime)
+            guard overlap >= chapterSnapOverlap * max(length, chapter.durationSeconds) else { continue }
+            let error = startDelta + endDelta
+            if best.map({ error < $0.error }) ?? true {
+                best = (chapter, error)
+            }
+        }
+        guard let chapter = best?.chapter else { return interval }
+        return SkipInterval(
+            startTime: chapter.startSeconds, endTime: chapter.endSeconds,
+            type: interval.type, provider: interval.provider
+        )
+    }
+
     /// What was recognized or shared takes the place of a segment of the same kind that is trusted less.
-    static func merged(sound: [SkipInterval], others: [SkipInterval]) -> [SkipInterval] {
+    static func merged(sound: [SkipInterval], others: [SkipInterval], chapterList: [PlaybackChapter] = []) -> [SkipInterval] {
         sound.reduce(others) { segments, found in
+            let found = aligned(found, to: chapterList)
             guard !segments.contains(where: { isSameKind($0, found) && trust($0) >= trust(found) }) else { return segments }
             return (segments.filter { !isSameKind($0, found) } + [found]).sorted { $0.startTime < $1.startTime }
         }
@@ -246,6 +293,9 @@ struct HeardEpisode: Codable, Equatable, Sendable {
     /// Only another season told it so far, and this one may play more: nil once two of its episodes
     /// were compared past both ends.
     var isInherited: Bool?
+    /// Set only in memory for ready-made themes from another episode range of the same anime:
+    /// lower priority than the episode's listed theme and never shared under this episode number.
+    var isOtherEpisodeTheme: Bool?
 
     var hasSureOpening: Bool { opening != nil && isUnsure != true }
     /// Good enough for other viewers.
@@ -346,6 +396,8 @@ struct OpeningMatcher {
         let taught: HeardOpening?
         /// The same opening as before, heard further: it ends elsewhere than it seemed.
         var isCorrection = false
+        /// Matched a fallback theme from another episode range of the same anime.
+        var isFallback = false
     }
 
     private struct Run {
@@ -355,6 +407,8 @@ struct OpeningMatcher {
         let first: Double
         var last: Double
         var hits = 1
+        var hitsInOpening: Int
+        var hitsBeforeOpening: Int
         /// Nothing was heard right before it, so it may have begun earlier.
         let isFirstHeard: Bool
         /// The opening it belongs to (an index), once it told one.
@@ -425,10 +479,14 @@ struct OpeningMatcher {
                 if runs[index].last < time {
                     runs[index].last = time
                     runs[index].hits += 1
+                    if isInsideOpening(hit) { runs[index].hitsInOpening += 1 }
+                    if isBeforeOpening(hit) { runs[index].hitsBeforeOpening += 1 }
                 }
             } else {
                 runs.append(Run(
                     episode: hit.episode, shift: shift, first: time, last: time,
+                    hitsInOpening: isInsideOpening(hit) ? 1 : 0,
+                    hitsBeforeOpening: isBeforeOpening(hit) ? 1 : 0,
                     isFirstHeard: previous == nil
                 ))
             }
@@ -459,24 +517,39 @@ struct OpeningMatcher {
 
     private func isOfAnotherSeason(_ hit: Hit) -> Bool { episodes[hit.episode].isOfAnotherSeason == true }
 
+    private func isInsideOpening(_ hit: Hit) -> Bool {
+        guard let opening = episodes[hit.episode].opening else { return false }
+        return hit.time > opening.start - Self.overlap && hit.time < opening.end - Self.overlap
+    }
+
+    private func isBeforeOpening(_ hit: Hit) -> Bool {
+        guard let opening = episodes[hit.episode].opening else { return false }
+        return hit.time <= opening.start - Self.overlap
+    }
+
     /// The other episode knows its opening, and this is it.
     private mutating func known(_ run: inout Run) -> Finding? {
         let other = episodes[run.episode]
-        guard run.hits >= Self.hitsToKnow, let opening = other.opening else { return nil }
+        guard let opening = other.opening else { return nil }
+        let neededHits: Double = run.hitsBeforeOpening >= Self.hitsToKnow
+            ? min(Self.hitsToProve, Self.mostHits * (opening.end - opening.start) / Self.hop)
+            : Double(Self.hitsToKnow)
+        guard Double(run.hitsInOpening) >= neededHits else { return nil }
         let there = run.last - run.shift, end = opening.end + run.shift
         guard there > opening.start - Self.overlap, there < opening.end - Self.overlap, end > 0 else { return nil }
-        let basis: Basis = other.isInherited == true ? .inherited : other.isCertain ? .known : other.hasSureOpening ? .paired : .unsure
+        let isFallback = other.isOtherEpisodeTheme == true
+        let basis: Basis = isFallback ? .paired : other.isInherited == true ? .inherited : other.isCertain ? .known : other.hasSureOpening ? .paired : .unsure
         func finding(_ index: Int, _ basis: Basis, isCorrection: Bool = false) -> Finding {
             Finding(
                 opening: HeardOpening(start: tellings[index].start, end: tellings[index].end),
-                basis: basis, other: run.episode, taught: nil, isCorrection: isCorrection
+                basis: basis, other: run.episode, taught: nil, isCorrection: isCorrection, isFallback: isFallback
             )
         }
 
         guard let index = run.telling else {
             if let same = tellings.lastIndex(where: { $0.episode == run.episode && abs($0.shift - run.shift) <= Self.tolerance }) {
                 // The same place once more, after a pause.
-                tellings[same].hits += run.hits
+                tellings[same].hits += run.hitsInOpening
                 tellings[same].last = run.last
                 run.telling = same
                 return nil
@@ -484,14 +557,16 @@ struct OpeningMatcher {
             // A refrain tells places of its own for a few seconds; the opening is the one heard the longest.
             let longest = tellings.indices.filter { tellings[$0].episode == run.episode }.max { tellings[$0].hits < tellings[$1].hits }
             if let before = longest, goesOn(tellings[before], in: run) {
-                guard run.hits >= Self.hitsToCorrect else { return nil }
-                tellings[before].hits += run.hits
+                guard run.hitsInOpening >= Self.hitsToCorrect else { return nil }
+                tellings[before].hits += run.hitsInOpening
                 (tellings[before].shift, tellings[before].last, tellings[before].end) = (run.shift, run.last, end)
                 run.telling = before
                 return finding(before, tellings[before].isProven ? .known : basis, isCorrection: true)
             }
+            let projectedStart = opening.start + run.shift
+            guard projectedStart >= -Self.lateStart else { return nil }
             tellings.append(Telling(
-                episode: run.episode, start: max(0, opening.start + run.shift), end: end, shift: run.shift, last: run.last, hits: run.hits
+                episode: run.episode, start: max(0, projectedStart), end: end, shift: run.shift, last: run.last, hits: run.hitsInOpening
             ))
             run.telling = tellings.count - 1
             return finding(tellings.count - 1, basis)
@@ -617,6 +692,8 @@ actor OpeningListener {
     private var onFound: Found
     /// What the opening stands on, once there is one.
     private(set) var basis: OpeningMatcher.Basis?
+    /// Episode number of the other recording that matched, once there is a finding.
+    private(set) var matchedEpisode: Int?
     /// The viewer said it's none of these.
     private var refused: [HeardOpening] = []
     /// Ready-made openings are among the others.
@@ -632,6 +709,8 @@ actor OpeningListener {
     /// While another season's opening goes on, how far it was heard: here it may be shorter. Read by
     /// the player at the moment of a skip.
     nonisolated let heardEnd = OSAllocatedUnfairLock<Double?>(initialState: nil)
+    /// Whether the current finding matched a fallback theme from another episode range of the same anime.
+    nonisolated let isFallbackTheme = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     /// What was heard so far, for openings that come later: the sound can be well ahead by the time
     /// they are downloaded.
@@ -684,8 +763,10 @@ actor OpeningListener {
     /// What was found isn't it.
     func forgetOpening() {
         (heard.opening, heard.isUnsure, heard.isNewSong, heard.sameIn, heard.isInherited, basis) = (nil, nil, nil, nil, nil, nil)
+        matchedEpisode = nil
         (taught, agreeing) = ([:], [])
         heardEnd.withLock { $0 = nil }
+        isFallbackTheme.withLock { $0 = false }
     }
 
     /// Openings to compare with that come later, also with what was heard already: ready-made ones,
@@ -810,7 +891,9 @@ actor OpeningListener {
         // One of the two watched again is no third episode.
         if finding.basis == .known, !told.isEmpty, together.count < 3 { return }
         basis = finding.basis
+        matchedEpisode = other.episode
         agreeing = together
+        isFallbackTheme.withLock { $0 = finding.isFallback }
         (heard.opening, heard.isUnsure) = (finding.opening, finding.basis <= .unsure ? true : nil)
         heard.sameIn = finding.basis == .known || together.isEmpty ? nil : together.sorted()
         heard.isInherited = finding.basis == .inherited ? true : nil
@@ -940,12 +1023,7 @@ enum OpeningSoundStore {
         // Watched again, or gone on from the middle: the time that says more about the opening stays.
         let before = episodes.first { $0.episode == heard.episode }
         episodes.removeAll { $0.episode == heard.episode }
-        let better = [before, heard].compactMap { $0 }.filter { !$0.pieces.isEmpty }.max { a, b in
-            if (a.opening == nil) != (b.opening == nil) { return a.opening == nil }
-            if a.certainty != b.certainty { return a.certainty < b.certainty }
-            return a.opening == nil ? a.seconds <= b.seconds : a.heardOpeningSeconds <= b.heardOpeningSeconds
-        }
-        if let better { episodes.append(better) }
+        if let better = combined(before, with: heard) { episodes.append(better) }
 
         // What only two episodes or IntroDB told may be wrong or a few seconds off: the next one needs
         // the rest to find the real one. It needs what is around another season's opening too.
@@ -958,6 +1036,47 @@ enum OpeningSoundStore {
             known.remove(at: poorest)
         }
         return known + episodes.filter { $0.opening == nil }.suffix(maxUnknown)
+    }
+
+    private static let maxUnknownPieces = 20
+
+    private static func combined(_ before: HeardEpisode?, with heard: HeardEpisode) -> HeardEpisode? {
+        guard !heard.pieces.isEmpty else {
+            return before?.pieces.isEmpty == false ? before : nil
+        }
+        guard let before, !before.pieces.isEmpty else {
+            return heard
+        }
+        switch (before.opening, heard.opening) {
+        case (nil, nil):
+            let extra = before.pieces.filter { piece in
+                !heard.covers(piece.start, piece.end)
+                    && !heard.pieces.contains { $0.start <= piece.start + 0.5 && $0.end >= piece.end - 0.5 }
+            }
+            guard !extra.isEmpty else { return heard }
+            var merged = heard
+            var combinedPieces = heard.pieces + extra
+            if combinedPieces.count > maxUnknownPieces {
+                let keptHeard = Array(heard.pieces.suffix(maxUnknownPieces))
+                let room = max(0, maxUnknownPieces - keptHeard.count)
+                combinedPieces = keptHeard + extra.sorted { $0.start < $1.start }.suffix(room)
+            }
+            merged.pieces = combinedPieces.sorted { $0.start < $1.start }
+            return merged
+        case let (oldOpening?, newOpening?):
+            if !OpeningSound.isSamePlace(oldOpening, newOpening),
+               heard.heardOpeningSeconds >= OpeningListener.shortestPiece {
+                return heard
+            }
+            if before.certainty != heard.certainty {
+                return before.certainty < heard.certainty ? heard : before
+            }
+            return before.heardOpeningSeconds <= heard.heardOpeningSeconds ? heard : before
+        case (_?, nil):
+            return before
+        case (nil, _?):
+            return heard
+        }
     }
 
     private static func file(show: String, season: Int, in folder: URL) -> URL {

@@ -15,6 +15,7 @@ Where: Settings › Layout & Discovery. How Home, the details page, search and C
 - [Ambient Mode](setting:layout_ambient_mode) (off): after a minute without the remote on Home, a slideshow of backdrops from your catalogs. The Apple TV screensaver still starts at its usual time.
 - [Continue Watching Labels](setting:tvos_layout_continue_labels) (default always): when episode, time-left and next-up labels appear on cards.
 - [Poster Labels](setting:tvos_layout_poster_labels) (off): titles under poster cards.
+- [Catalog Quality Badges](setting:tvos_layout_catalog_quality_badges) (off): a compact quality strip (such as 4K · BLU-RAY · HDR) in the hero and details metadata rows. Uses loaded stream results and local library files (Plex, SMB, Downloads); falls back to explicit title metadata for 4K/HD and hides unverified Blu-ray/Digital labels when no stream source is loaded.
 - [Catalog Add-on Names](setting:tvos_layout_catalog_addon_names) (on): the add-on's name beside each catalog's title.
 - [Landscape Posters](setting:layout_landscape_posters) (off): landscape cards instead of portrait in the Default layout.
 
@@ -35,8 +36,9 @@ Selecting a Continue Watching card resumes it; an episode that has not aired yet
 - [Sort Order](setting:layout_cw_sort_mode) (default Default; choices Default, Streaming Style, Separate Upcoming Row): Separate Upcoming Row moves episodes not out yet into a row of their own.
 - [On Select](setting:layout_cw_click_action) (default Details for Upcoming Only; choices Open Stream, Open Details, Details for Upcoming Only): what pressing a card opens. Open Stream resumes every card, an episode not out yet too; Open Details always opens the details page; Details for Upcoming Only opens it just for episodes not out yet and resumes the rest.
 - [Up Next From Furthest Episode](setting:tvos_layout_up_next_furthest) (on): the next episode after the furthest one watched. Turn it off for rewatches, to follow the most recently watched episode.
+- [Show Premieres in Continue Watching](setting:layout_show_premieres_in_cw) (on) shows the first episode (S1E1) of an unwatched series saved in your Library for seven days after release. With Show Unaired Next Up on, premieres also appear up to seven days early. Dismissing a premiere keeps the series in your Library.
 - [Show Unaired Next Up](setting:tvos_layout_show_unaired) (on): keeps upcoming episodes in the row with their air date.
-- [Episode Ratings](setting:tvos_layout_episode_ratings): an episode's own rating instead of the series' on in-progress and upcoming titles.
+- **Episode Ratings**: an episode's own rating instead of the series' on in-progress and upcoming titles.
 - [Blur Next Up Artwork](setting:settings_continue_watching_blur_next_up_title) (off): blurs thumbnails of episodes not started yet.
 - [Dissolve Removed Cards](setting:layout_dissolve_removed_cards) (off): a card dissolves into particles when removed from Continue Watching.
 Which service fills Continue Watching (Nuvio Sync, Trakt, Simkl, MDBList, WeTrakr) is chosen in Settings › Integrations › Continue Watching & Scrobbling (see the trackers guide).
@@ -90,7 +92,7 @@ Press the remote's microphone button briefly, then hold it and speak English: a 
 
 ![Settings › Layout › Details Sections › Reset](images/layout-discovery-details-sections-details-sections-reset.jpg)
 
-- [Details Sections](setting:tvos_settings_details_sections) (Manage): turn on or off and reorder the sections (Cast, More Like This, Episodes…). [Reset](setting:action_reset;group=tvos_settings_details_sections) restores the default order and visibility.
+- **Details Sections** (Manage): turn on or off and reorder the sections (Cast, More Like This, Episodes…). [Reset](setting:action_reset;group=tvos_settings_details_sections) restores the default order and visibility.
 
 ## Episode Spoilers
 

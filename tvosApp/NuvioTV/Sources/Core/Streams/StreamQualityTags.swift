@@ -418,8 +418,17 @@ struct StreamQualityTags: Equatable, Codable, Sendable {
 enum LastStreamQualityStore {
     private static let prefix = "nuvio.tv.lastStreamQuality."
     private static let storageDirectoryName = "lastStreamQuality"
-    private static let maxEntries = 200
+    static let maxEntries = 200
     private static let lock = NSLock()
+    /// The records of one profile as its file holds them, guarded by `lock`.
+    ///
+    /// While a title's sources arrive, each add-on answer asks for the title's last quality,
+    /// and each time the whole file was read and decoded on the main thread, or the profile's
+    /// whole settings walked when it has no file. Kept under the profile's storage key, which
+    /// every call works out again: what was read for one profile is never served to another.
+    private static var cached: (key: String, records: [String: StreamQualityTags])?
+    /// Called with the storage key each time the records are read from storage.
+    static var onStorageReadForTesting: ((String) -> Void)?
 
     static func save(metaId: String, tags: StreamQualityTags, profileId: String? = nil) {
         // Never persist low-resolution (< 720p), unknown, or ticket streams as the title's preferred quality
@@ -432,12 +441,15 @@ enum LastStreamQualityStore {
 
         var records = loadRecords(profileId: profileId)
         records[trimmedId] = tags
-        persistRecords(records, profileId: profileId)
+        persistRecords(records, profileId: profileId, keeping: trimmedId)
 
-        // Clear legacy UserDefaults key if present
-        defaults(for: profileId).removeObject(forKey: prefix + trimmedId)
+        // Clear legacy UserDefaults key if present: removing an absent key still tells
+        // every observer of the profile's settings that they changed.
+        defaults(for: profileId).setIfChanged(nil, forKey: prefix + trimmedId)
     }
 
+    /// Saves the quality only. Every place that starts a source saves its group itself
+    /// (`BingeGroupStore.save`), which also keeps the group of a source under 720p.
     static func save(metaId: String, stream: NuvioStream, profileId: String? = nil) {
         if SmartPlaybackSelector.isLowQualityOrTicketStream(stream) { return }
         var tags = StreamQualityTags.parse(stream: stream)
@@ -446,7 +458,6 @@ enum LastStreamQualityStore {
         }
         guard tags.resolution >= 720 else { return }
         save(metaId: metaId, tags: tags, profileId: profileId)
-        BingeGroupStore.save(seriesId: metaId, stream: stream, profileId: profileId)
     }
 
     static func save(
@@ -486,7 +497,7 @@ enum LastStreamQualityStore {
             if tags.resolution >= 720 {
                 var updated = records
                 updated[trimmedId] = tags
-                persistRecords(updated, profileId: profileId)
+                persistRecords(updated, profileId: profileId, keeping: trimmedId)
                 return tags
             }
             return nil
@@ -514,6 +525,87 @@ enum LastStreamQualityStore {
         return nil
     }
 
+    /// Safe IDs for matching remembered stream preferences across IMDb, TMDB,
+    /// and prefixed series aliases without bare numeric IDs that can collide
+    /// between movies and series.
+    static func preferredSeriesCandidateKeys(
+        metaId: String,
+        meta: NuvioMeta? = nil
+    ) -> [String] {
+        var keys: [String] = []
+        func appendUnique(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  !keys.contains(trimmed) else { return }
+            keys.append(trimmed)
+        }
+
+        let trimmed = metaId.trimmingCharacters(in: .whitespacesAndNewlines)
+        appendUnique(trimmed)
+        if !trimmed.isEmpty {
+            appendUnique(NuvioMeta.canonicalImdbID(from: trimmed))
+            if trimmed.hasPrefix("series:") {
+                appendUnique(String(trimmed.dropFirst(7)))
+            }
+        }
+        if let meta {
+            appendUnique(meta.id)
+            if let imdb = meta.imdbId {
+                appendUnique(NuvioMeta.canonicalImdbID(from: imdb))
+            }
+            appendUnique(NuvioMeta.canonicalImdbID(from: meta.id))
+            if let tmdb = meta.tmdbId, tmdb > 0 {
+                appendUnique("tmdb:\(tmdb)")
+            }
+        }
+        return keys
+    }
+
+    /// Loads remembered quality and binge-group identifiers across safe ID
+    /// aliases. `BingeGroupStore` also retains sub-720p selections and
+    /// mid-playback source switches, so when it holds a binge group or release
+    /// fingerprint its latest record wins over older `LastStreamQualityStore`
+    /// identity fields.
+    static func loadPreferred(
+        metaId: String,
+        fallbackContentId: String? = nil,
+        meta: NuvioMeta? = nil,
+        profileId: String? = nil
+    ) -> StreamQualityTags? {
+        var keys = preferredSeriesCandidateKeys(metaId: metaId, meta: meta)
+        if let fallbackContentId {
+            for key in preferredSeriesCandidateKeys(metaId: fallbackContentId) where !keys.contains(key) {
+                keys.append(key)
+            }
+        }
+        let quality = keys.lazy.compactMap { load(metaId: $0, profileId: profileId) }.first
+        let binge = keys
+            .compactMap { BingeGroupStore.load(seriesId: $0, profileId: profileId) }
+            .max { $0.timestamp < $1.timestamp }
+
+        if var tags = quality {
+            if let binge, binge.bingeGroup != nil || binge.releaseFingerprint != nil {
+                tags.bingeGroup = binge.bingeGroup
+                tags.releaseFingerprint = binge.releaseFingerprint
+                if let addon = binge.addonName {
+                    tags.addonName = addon
+                }
+            }
+            return tags
+        }
+        if let binge, binge.bingeGroup != nil || binge.releaseFingerprint != nil {
+            return StreamQualityTags(
+                resolution: binge.resolution,
+                isCached: binge.isCached,
+                quality: binge.quality,
+                bingeGroup: binge.bingeGroup,
+                addonName: binge.addonName,
+                releaseFingerprint: binge.releaseFingerprint
+            )
+        }
+        return nil
+    }
+
     private static func storageKey(for profileId: String?) -> String {
         let id = profileId ?? WatchedStore.activeProfileId ?? ProfileSettings.activeProfileID ?? "default"
         return "lastStreamQuality.\(id)"
@@ -521,8 +613,11 @@ enum LastStreamQualityStore {
 
     private static func loadRecords(profileId: String?) -> [String: StreamQualityTags] {
         let key = storageKey(for: profileId)
+        if let cached, cached.key == key { return cached.records }
+        onStorageReadForTesting?(key)
         if let data = LargePayloadStore.read(key: key, directory: storageDirectoryName),
            let decoded = try? JSONDecoder().decode([String: StreamQualityTags].self, from: data) {
+            cached = (key, decoded)
             return decoded
         }
 
@@ -538,21 +633,32 @@ enum LastStreamQualityStore {
             }
             store.removeObject(forKey: k)
         }
+        cached = (key, migrated)
         if !migrated.isEmpty {
             persistRecords(migrated, profileId: profileId)
         }
         return migrated
     }
 
-    private static func persistRecords(_ records: [String: StreamQualityTags], profileId: String?) {
+    private static func persistRecords(_ records: [String: StreamQualityTags], profileId: String?, keeping savedId: String? = nil) {
         let key = storageKey(for: profileId)
+        // Every writer comes through here with `lock` held: only a finished write is kept.
+        cached = nil
         if records.isEmpty {
             LargePayloadStore.remove(key: key, directory: storageDirectoryName)
             return
         }
-        let bounded = Dictionary(uniqueKeysWithValues: records.prefix(maxEntries).map { ($0.key, $0.value) })
+        var bounded = Dictionary(uniqueKeysWithValues: records.prefix(maxEntries).map { ($0.key, $0.value) })
+        // A dictionary has no order, so its first entries are an arbitrary set: the title
+        // just saved takes the place of one of them when it was left out.
+        if let savedId, bounded[savedId] == nil, let saved = records[savedId], let dropped = bounded.keys.first {
+            bounded[dropped] = nil
+            bounded[savedId] = saved
+        }
         guard let data = try? JSONEncoder().encode(bounded) else { return }
-        LargePayloadStore.write(data, key: key, directory: storageDirectoryName)
+        if LargePayloadStore.write(data, key: key, directory: storageDirectoryName) {
+            cached = (key, bounded)
+        }
     }
 
     private static func defaults(for profileId: String?) -> UserDefaults {
@@ -1608,6 +1714,7 @@ enum StreamBadgeSettingsStore {
         let defaults = ProfileSettings.store(for: profileScope)
         guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let data = raw.data(using: .utf8) else {
+            guard readRulesData(for: profileScope) != nil else { return }
             LargePayloadStore.remove(key: storageKey(for: profileScope), directory: storageDirectoryName)
             defaults.removeObject(forKey: SettingsKey.streamBadgeRules)
             postChanged()
@@ -1615,7 +1722,7 @@ enum StreamBadgeSettingsStore {
         }
         if let decoded = try? JSONDecoder().decode(StreamBadgeRules.self, from: data) {
             saveRules(decoded, for: profileScope)
-        } else {
+        } else if data != readRulesData(for: profileScope) {
             LargePayloadStore.write(data, key: storageKey(for: profileScope), directory: storageDirectoryName)
             defaults.removeObject(forKey: SettingsKey.streamBadgeRules)
             postChanged()
@@ -1631,6 +1738,13 @@ enum StreamBadgeSettingsStore {
 
     static func saveRules(_ rules: StreamBadgeRules, for profileScope: String = ProfileSettings.activeProfileScope) {
         let rules = rules.normalized()
+        // The badge images come down now, not the first time a stream list shows them. Asked for
+        // even when the rules are already stored: the system may have cleared some since.
+        StreamBadgeImageStore.shared.prefetch(rules)
+        // Compared decoded: the same rules are not always encoded to the same text.
+        let storedData = readRulesData(for: profileScope)
+        let stored = storedData.flatMap { try? JSONDecoder().decode(StreamBadgeRules.self, from: $0) }
+        guard rules.imports.isEmpty ? storedData != nil : stored?.imports != rules.imports else { return }
         let defaults = ProfileSettings.store(for: profileScope)
         if rules.imports.isEmpty {
             LargePayloadStore.remove(key: storageKey(for: profileScope), directory: storageDirectoryName)
@@ -1640,8 +1754,15 @@ enum StreamBadgeSettingsStore {
             defaults.removeObject(forKey: SettingsKey.streamBadgeRules)
         }
         postChanged()
-        // The badge images come down now, not the first time a stream list shows them.
-        StreamBadgeImageStore.shared.prefetch(rules)
+    }
+
+    /// The settings kept beside the rules that `snapshot` reads, to tell whether a pull changed one.
+    static func displaySettings(for profileScope: String) -> [NSObject?] {
+        let defaults = ProfileSettings.store(for: profileScope)
+        return [
+            SettingsKey.showFileSizeBadges, SettingsKey.showAddonLogo,
+            SettingsKey.streamBadgePlacement, SettingsKey.streamNuvioBadges
+        ].map { defaults.object(forKey: $0) as? NSObject }
     }
 
     static func setPlacement(_ placement: StreamBadgePlacement) {

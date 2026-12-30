@@ -546,9 +546,17 @@ extension PlaybackStreamCacheTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let holeReader = PlaybackStreamCacheIOReader(source: source)
+        XCTAssertFalse(holeReader.didMissCachedChunk)
         XCTAssertEqual(read(holeReader, size: 8).count, 4)
+        XCTAssertTrue(holeReader.didMissCachedChunk)
+        holeReader.resetCachedChunkMiss()
+        XCTAssertFalse(holeReader.didMissCachedChunk)
         XCTAssertEqual(read(holeReader, size: 1).count, -1)
+        XCTAssertTrue(holeReader.didMissCachedChunk)
+        holeReader.resetCachedChunkMiss()
         holeReader.close()
+        XCTAssertEqual(read(holeReader, size: 1).count, -1)
+        XCTAssertFalse(holeReader.didMissCachedChunk)
 
         try Data([5, 6]).write(to: source.cacheDirectory.appendingPathComponent("chunk_1.bin"))
         let corruptReader = PlaybackStreamCacheIOReader(source: source)
@@ -5204,6 +5212,15 @@ extension PlaybackStreamCacheTests {
         PlaybackStreamDiskBudget.shared.lock.withLock { PlaybackStreamDiskBudget.shared.forget(currentSessionDir) }
     }
 
+    /// A read returns before its last chunk is on disk and before the anchor has moved past it.
+    private func waitForCache(_ server: PlaybackStreamCacheServer, anchor: Int64, cachedBytes: Int64) async throws {
+        for _ in 0..<1500 {
+            if await server.currentEffectiveAnchorOffset == anchor,
+               await server.contiguousCachedBytesAhead(of: 0) == cachedBytes { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
     func testFullyCachedVBRFileFillsRemainingProgressToEOF() async throws {
         let chunkSize = Int(PlaybackStreamDiskCache.defaultChunkSize)
         let fileLength = Int64(chunkSize) * 10 // 20 MiB
@@ -5244,6 +5261,7 @@ extension PlaybackStreamCacheTests {
         XCTAssertEqual(anchorData.count, Int(anchorReadLen))
         await server.updateTimeline(playheadOffset: Int64(chunkSize) * 2, durationSeconds: 100, isSeek: false)
 
+        try await waitForCache(server, anchor: anchorReadLen, cachedBytes: fileLength)
         let progressAt40Pct = await server.contiguousCachedForwardFractionFromAnchor()
         XCTAssertEqual(progressAt40Pct.bytesAhead, Int64(chunkSize) * 6)
         XCTAssertEqual(progressAt40Pct.fractionAhead, 1.0, accuracy: 0.0001)
@@ -5253,6 +5271,7 @@ extension PlaybackStreamCacheTests {
         eofReq.setValue("bytes=\(anchorReadLen)-\(fileLength - 1)", forHTTPHeaderField: "Range")
         let (eofData, _) = try await URLSession.shared.data(for: eofReq)
         XCTAssertEqual(eofData.count, Int(fileLength - anchorReadLen))
+        try await waitForCache(server, anchor: fileLength, cachedBytes: fileLength)
         let progressAtEOF = await server.contiguousCachedForwardFractionFromAnchor()
         XCTAssertEqual(progressAtEOF.bytesAhead, 0)
         XCTAssertEqual(progressAtEOF.fractionAhead, 1.0, accuracy: 0.0001)
@@ -5291,6 +5310,7 @@ extension PlaybackStreamCacheTests {
         let (gapAnchorData, _) = try await URLSession.shared.data(for: gapAnchorReq)
         XCTAssertEqual(gapAnchorData.count, Int(anchorReadLen))
 
+        try await waitForCache(gapServer, anchor: anchorReadLen, cachedBytes: Int64(chunkSize) * 7)
         let gapProgress = await gapServer.contiguousCachedForwardFractionFromAnchor()
         XCTAssertEqual(gapProgress.bytesAhead, Int64(chunkSize) * 3) // chunks 4, 5, 6 = 6 MiB out of 12 MiB remaining
         XCTAssertEqual(gapProgress.fractionAhead, 0.5, accuracy: 0.0001)
@@ -5584,5 +5604,146 @@ extension PlaybackStreamCacheTests {
         XCTAssertTrue(observed.allSatisfy { $0 <= Int64(chunkSize * 2) },
                       "Expected clamped head batch <= \(chunkSize * 2) bytes while tail demand was active, got \(observed)")
         await server.stop()
+    }
+
+    func testDemandFetchPropagatesUpstream404ImmediatelyWithoutRetrying() async throws {
+        let chunkSize = Int(PlaybackStreamDiskCache.defaultChunkSize)
+        let length = Int64(chunkSize * 2)
+        let url = URL(string: "https://cache-test.invalid/missing_404.mkv")!
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PlaybackStreamCacheURLProtocol.self]
+        PlaybackStreamCacheURLProtocol.resetMetrics()
+        PlaybackStreamCacheURLProtocol.handler = { _ in
+            PlaybackStreamCacheURLProtocol.Response(
+                data: Data(),
+                statusCode: 404,
+                contentRange: "",
+                retryAfter: nil,
+                etag: nil,
+                lastModified: nil
+            )
+        }
+        defer { PlaybackStreamCacheURLProtocol.handler = nil }
+
+        let server = PlaybackStreamCacheServer(
+            remoteURL: url,
+            fileLength: length,
+            sessionID: "missing_404_test",
+            cacheRoot: root,
+            sessionConfiguration: configuration,
+            maxBatchChunks: 4,
+            freeSpaceProvider: { _ in 100 * 1024 * 1024 * 1024 }
+        )
+        let localURL = try await server.start()
+
+        var req = URLRequest(url: localURL)
+        req.setValue("bytes=0-\(chunkSize - 1)", forHTTPHeaderField: "Range")
+        let (_, response) = try await URLSession.shared.data(for: req)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 404)
+        XCTAssertEqual(PlaybackStreamCacheURLProtocol.requestCount, 1)
+
+        // Subsequent uncached requests fail immediately without touching upstream again.
+        let (_, secondResponse) = try await URLSession.shared.data(for: req)
+        let secondHTTP = try XCTUnwrap(secondResponse as? HTTPURLResponse)
+        XCTAssertEqual(secondHTTP.statusCode, 404)
+        XCTAssertEqual(PlaybackStreamCacheURLProtocol.requestCount, 1)
+        await server.stop()
+    }
+
+    func testDemandFetchStopsRetryingOnTLSCertificateErrorAndReturns502() async throws {
+        let chunkSize = Int(PlaybackStreamDiskCache.defaultChunkSize)
+        let length = Int64(chunkSize * 2)
+        let url = URL(string: "https://cache-test.invalid/bad_cert.mkv")!
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PlaybackStreamCacheURLProtocol.self]
+        PlaybackStreamCacheURLProtocol.resetMetrics()
+        PlaybackStreamCacheURLProtocol.handler = { _ in
+            PlaybackStreamCacheURLProtocol.Response(
+                data: Data(),
+                statusCode: 0,
+                contentRange: "",
+                retryAfter: nil,
+                etag: nil,
+                lastModified: nil,
+                errorCode: .serverCertificateUntrusted
+            )
+        }
+        defer { PlaybackStreamCacheURLProtocol.handler = nil }
+
+        let server = PlaybackStreamCacheServer(
+            remoteURL: url,
+            fileLength: length,
+            sessionID: "bad_cert_test",
+            cacheRoot: root,
+            sessionConfiguration: configuration,
+            maxBatchChunks: 4,
+            freeSpaceProvider: { _ in 100 * 1024 * 1024 * 1024 }
+        )
+        let localURL = try await server.start()
+
+        var req = URLRequest(url: localURL)
+        req.setValue("bytes=0-\(chunkSize - 1)", forHTTPHeaderField: "Range")
+        let (_, response) = try await URLSession.shared.data(for: req)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 502)
+        XCTAssertEqual(PlaybackStreamCacheURLProtocol.requestCount, 1)
+        await server.stop()
+    }
+
+    func testWarmRevalidationTerminal404StopsActiveServerWithoutDeletingCache() async throws {
+        let chunkSize = Int(PlaybackStreamDiskCache.defaultChunkSize)
+        let length = Int64(chunkSize * 2)
+        let body = Data(repeating: 0x33, count: Int(length))
+        let url = URL(string: "https://cache-test.invalid/warm_revalidate_404.mkv")!
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PlaybackStreamCacheURLProtocol.self]
+        PlaybackStreamCacheURLProtocol.resetMetrics()
+        PlaybackStreamCacheURLProtocol.handler = { request in
+            PlaybackStreamCacheURLProtocol.response(for: request, body: body, total: length, etag: "\"v1\"")
+        }
+        defer { PlaybackStreamCacheURLProtocol.handler = nil }
+
+        let manager = PlaybackStreamCacheManager()
+        let firstPrepared = await manager.prepareCacheServer(
+            for: url, sessionToken: "warm_404_1", cacheRoot: root,
+            sessionConfiguration: configuration, freeSpaceProvider: { _ in 100 * 1024 * 1024 * 1024 }
+        )
+        let firstLocal = try XCTUnwrap(firstPrepared)
+        var req = URLRequest(url: firstLocal)
+        req.setValue("bytes=0-\(chunkSize - 1)", forHTTPHeaderField: "Range")
+        _ = try await URLSession.shared.data(for: req)
+        await manager.stopActiveSession(token: "warm_404_1")
+
+        let dirsBefore = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        XCTAssertEqual(dirsBefore.count, 1)
+
+        PlaybackStreamCacheURLProtocol.handler = { _ in
+            PlaybackStreamCacheURLProtocol.Response(
+                data: Data(), statusCode: 404, contentRange: "", retryAfter: nil,
+                etag: nil, lastModified: nil
+            )
+        }
+        let optimistic = await manager.prepareCacheServer(
+            for: url, sessionToken: "warm_404_2", cacheRoot: root,
+            sessionConfiguration: configuration, freeSpaceProvider: { _ in 100 * 1024 * 1024 * 1024 }
+        )
+        XCTAssertNotNil(optimistic)
+
+        for _ in 0..<200 {
+            let active = await manager.hasActiveServer
+            if !active { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let activeAfter = await manager.hasActiveServer
+        let dirsAfter = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        XCTAssertFalse(activeAfter)
+        XCTAssertEqual(dirsAfter.count, 1)
     }
 }

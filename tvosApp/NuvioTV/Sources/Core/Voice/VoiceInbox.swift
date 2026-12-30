@@ -55,9 +55,9 @@ final class VoiceInbox: ObservableObject {
 
     final class PlayerRequest {
         let action: VoicePlayerAction
-        /// Ends the video when nothing is open over it to close.
-        let leave: () -> Void
-        init(_ action: VoicePlayerAction, leave: @escaping () -> Void) {
+        /// Ends the video when nothing is open over it to close; nil leaves it on.
+        let leave: (() -> Void)?
+        init(_ action: VoicePlayerAction, leave: (() -> Void)?) {
             self.action = action
             self.leave = leave
         }
@@ -69,12 +69,14 @@ final class VoiceInbox: ObservableObject {
 
     private init() {}
 
-    func receive(_ words: String) {
+    /// - Parameter language: what they are in, such as `cs-CZ`; nil is English.
+    func receive(_ words: String, language: String? = nil) {
         Self.log.notice("heard \"\(words, privacy: .private)\"")
         var link = URLComponents()
         link.scheme = "nuvio"
         link.host = "voice"
         link.queryItems = [URLQueryItem(name: "say", value: words)]
+        if let language { link.queryItems?.append(URLQueryItem(name: "lang", value: language)) }
         self.link = link.url
     }
 

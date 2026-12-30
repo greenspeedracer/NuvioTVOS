@@ -175,6 +175,8 @@ final class PlaybackClock: ObservableObject {
     @Published var liveBuffered: Double = 0
     /// Live scrub position while the Infuse scrub HUD is up.
     @Published var scrubTarget: Double?
+    /// Accumulated D-pad skip preview (seconds). Written through `PlayerViewModel.pendingSeekDelta`.
+    @Published fileprivate(set) var pendingSeekDelta: Double = 0
     @Published var wheelAngle: Double = 0
 }
 
@@ -272,17 +274,63 @@ class PlayerViewModel: ObservableObject {
     private let trackingAddonReporter = TrackingAddonPlaybackReporter()
     let watchSessionRecorder = ActiveWatchSessionRecorder()
 
+    /// Resolves the Stremio tracking add-on playback item.
+    /// For series, always prefers a canonical episode ID (`<seriesId>:<season>:<episode>`)
+    /// constructed from `currentEpisodeVideo`, resolved episode numbers, or the filename;
+    /// returns `nil` rather than falling back to the bare series ID.
+    static func resolveTrackingAddonItem(
+        meta: NuvioMeta?,
+        currentEpisodeVideo: NuvioVideo?,
+        episodeNumbers: (season: Int, episode: Int)?,
+        filename: String?,
+        isTrackablePlayback: Bool,
+        isLiveStream: Bool
+    ) -> TrackingAddonPlaybackReporter.Item? {
+        guard isTrackablePlayback, !isLiveStream, let meta else { return nil }
+        let metaId = meta.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard meta.isSeries else {
+            return metaId.isEmpty ? nil : TrackingAddonPlaybackReporter.Item(type: meta.type, videoId: metaId)
+        }
+        let baseId = meta.streamId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let episode = currentEpisodeVideo {
+            let hasValidNumbers = episode.season > 0 || episode.episode > 0
+            let canonical = meta.canonicalEpisodeStreamId(for: episode).trimmingCharacters(in: .whitespacesAndNewlines)
+            if hasValidNumbers {
+                if !canonical.isEmpty, canonical != metaId, canonical != baseId {
+                    return TrackingAddonPlaybackReporter.Item(type: meta.type, videoId: canonical)
+                }
+                guard !baseId.isEmpty else { return nil }
+                let suffix = ":\(episode.season):\(episode.episode)"
+                let videoId = baseId.hasSuffix(suffix) ? baseId : "\(baseId)\(suffix)"
+                return TrackingAddonPlaybackReporter.Item(type: meta.type, videoId: videoId)
+            }
+            if !canonical.isEmpty, canonical != metaId, canonical != baseId, !canonical.hasSuffix(":0:0") {
+                return TrackingAddonPlaybackReporter.Item(type: meta.type, videoId: canonical)
+            }
+        }
+        let numbers = episodeNumbers ?? filename.flatMap { EpisodeTagResolver.episodeNumbers(in: $0) }
+        guard let numbers, numbers.season > 0 || numbers.episode > 0, !baseId.isEmpty else { return nil }
+        let suffix = ":\(numbers.season):\(numbers.episode)"
+        let videoId = baseId.hasSuffix(suffix) ? baseId : "\(baseId)\(suffix)"
+        return TrackingAddonPlaybackReporter.Item(type: meta.type, videoId: videoId)
+    }
+
     /// The item Stremio tracking add-ons receive events for: the episode's video
     /// id for series (e.g. `tt0898266:9:17`), the meta id for movies.
     private var trackingAddonItem: TrackingAddonPlaybackReporter.Item? {
-        guard isTrackablePlayback, !isLiveStream, let activeMeta else { return nil }
-        let videoId = activeMeta.isSeries ? (currentEpisodeVideo?.id ?? activeMeta.id) : activeMeta.id
-        return TrackingAddonPlaybackReporter.Item(type: activeMeta.type, videoId: videoId)
+        Self.resolveTrackingAddonItem(
+            meta: activeMeta,
+            currentEpisodeVideo: currentEpisodeVideo,
+            episodeNumbers: resolvedEpisodeNumbers,
+            filename: effectiveFilename,
+            isTrackablePlayback: isTrackablePlayback,
+            isLiveStream: isLiveStream
+        )
     }
 
     /// Stremio tracking add-ons get `start` while playing and `pause` while paused;
     /// `stop` goes out when the player closes, the video changes or it ends.
-    private func reportTrackingAddonState() {
+    private func reportTrackingAddonState(includePlexSync: Bool = true) {
         let action: TrackingAddonService.PlayerAction
         switch status {
         case .playing: action = .start
@@ -294,8 +342,10 @@ class PlayerViewModel: ObservableObject {
         default: return
         }
         let duration = time.duration > 0 ? time.duration : clock.duration
-        let plexState: PlexPlaybackSync.PlayerState = action == .start ? .playing : (action == .pause ? .paused : .stopped)
-        PlexPlaybackSync.shared.report(plexState, url: activeStreamURL, currentTime: time.current, duration: duration)
+        if includePlexSync {
+            let plexState: PlexPlaybackSync.PlayerState = action == .start ? .playing : (action == .pause ? .paused : .stopped)
+            PlexPlaybackSync.shared.report(plexState, url: activeStreamURL, currentTime: time.current, duration: duration)
+        }
         guard let item = trackingAddonItem else { return }
         trackingAddonReporter.report(action, item: item, currentTime: time.current, duration: duration)
     }
@@ -378,8 +428,16 @@ class PlayerViewModel: ObservableObject {
     /// The card shows a still from somewhere else than where the remote rests (a position it
     /// passed on the way), while the target's own still is on its way: the card dims it.
     @Published private(set) var scrubThumbnailIsStale = false
-    /// Accumulated D-pad skip preview (seconds). Zero when idle.
-    @Published var pendingSeekDelta: Double = 0
+    /// Accumulated D-pad skip preview (seconds). Zero when idle. A held seek changes it ten times
+    /// a second: the clock publishes the amount to the seek display, the player only its start and end.
+    var pendingSeekDelta: Double {
+        get { clock.pendingSeekDelta }
+        set {
+            guard newValue != clock.pendingSeekDelta else { return }
+            if newValue == 0 || clock.pendingSeekDelta == 0 { objectWillChange.send() }
+            clock.pendingSeekDelta = newValue
+        }
+    }
     /// True while holding down D-pad Left/Right for continuous fast-seeking with live preview.
     @Published var isHoldingSeek: Bool = false
     /// Speed multiplier badge (1x, 2x, 3x, 4x) active during hold-to-seek.
@@ -495,7 +553,10 @@ class PlayerViewModel: ObservableObject {
             && activeEngineKind == .aether
             && (watchPartyPlayerBridge == nil || aetherController?.canUseWatchPartySoftwarePiP == true)
     }
-    @Published var isPictureInPictureActive: Bool = false
+    @Published var isPictureInPictureActive: Bool = false {
+        // Picture in Picture plays over the Home screen, where the Top Shelf shows.
+        didSet { if isPictureInPictureActive { ContinueWatchingStore.writeOwedTopShelfFeed() } }
+    }
     @Published var isPictureInPicturePossible: Bool = false
     @Published private(set) var isSubtitleLoading: Bool = false
     @Published private(set) var rebufferProgress: PlaybackRebufferProgress? = nil
@@ -565,8 +626,21 @@ class PlayerViewModel: ObservableObject {
     private var nextEpisodeAutoPlayDeadline: Date?
     private var watchPartySuspendedAutoPlayWasCancelled: Bool?
     private var preResolvedNextEpisodeTask: Task<PreparedNextStream?, Never>?
+    var preResolvedOpeningPrefetchTask: Task<Void, Never>?
     private var preResolvedNextEpisodeId: String?
     private var preResolvedNextStream: PreparedNextStream?
+    private var preResolvedNextStreamResolvedAt: Date?
+    static let nextEpisodePreResolveLifetime: TimeInterval = 900
+
+    nonisolated static func isPreResolvedNextStreamFresh(
+        resolvedAt: Date?,
+        now: Date = Date(),
+        lifetime: TimeInterval = nextEpisodePreResolveLifetime
+    ) -> Bool {
+        guard let resolvedAt, lifetime.isFinite, lifetime > 0 else { return false }
+        let age = now.timeIntervalSince(resolvedAt)
+        return age >= 0 && age < lifetime
+    }
     @Published private(set) var animeFillerEpisodeIDs: Set<String> = []
     @Published private(set) var animeRecapEpisodeIDs: Set<String> = []
     private var animeFillerLoadedMetaID: String?
@@ -586,8 +660,11 @@ class PlayerViewModel: ObservableObject {
     private var stillWatchingTimerTask: Task<Void, Never>?
     /// Fallback when IntroDB has no ending marker: show the Next Episode card
     /// this many seconds before the end. When an ending skip exists, the card
-    /// arms at the same moment as Skip Ending instead.
-    private static let nextCardLeadSeconds: Double = 120
+    /// arms at the same moment as Skip Ending instead. Set in Settings → Up Next;
+    /// the default is two minutes.
+    private var nextCardLeadSeconds: Double {
+        NextEpisodeThreshold.leadSeconds(duration: time.duration, in: ProfileSettings.current)
+    }
     private static let nextEpisodeAutoHideSeconds = 10
     /// Same lead-in used by skip-segment detection so both cards arm together.
     private static let skipSegmentStartLead: Double = 0.35
@@ -685,9 +762,16 @@ class PlayerViewModel: ObservableObject {
     var activeHTTPHeaders: [String: String] = [:]
     private var activePlaybackOrigin: PlaybackOrigin = .main
     private(set) var activeBingeGroup: String?
-    private var activeAddonName: String?
+    private(set) var activeAddonName: String?
     private var activeProviderName: String?
-    private var activeFilename: String?
+    private(set) var activeFilename: String?
+    /// The playing file's name, for Settings → Streams → Show in player.
+    /// Nil for a trailer and when the source gave no file name.
+    var playerBadgeFilename: String? {
+        guard !isTrailerPlaybackSession else { return nil }
+        let name = activeFilename?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? nil : name
+    }
     private var activeCacheFileIdentity: PlaybackCacheFileIdentity?
     private(set) var activeVideoSize: Int64?
     private var activeVideoHash: String?
@@ -761,12 +845,21 @@ class PlayerViewModel: ObservableObject {
     /// aligned to the chapter they line up with). The IntroDB season template
     /// keeps learning from `skipIntervals` alone.
     private var effectiveSkipIntervals: [SkipInterval] {
-        OpeningSound.segments(without: wrongSkipIntervals) { isRefused in
+        guard skipSegmentsEnabled else { return [] }
+        return OpeningSound.segments(without: wrongSkipIntervals) { isRefused in
             func good(_ segments: [SkipInterval]) -> [SkipInterval] { segments.filter { !isRefused($0) } }
-            return OpeningSound.merged(sound: good(soundSkipIntervals), others: PlexSkipMarkers.merged(
-                plex: good(plexSkipIntervals),
-                others: PlaybackChapters.merged(introDB: good(skipIntervals), chapters: good(chapterSkipIntervals), chapterList: chapters)
-            ))
+            return OpeningSound.merged(
+                sound: good(soundSkipIntervals),
+                others: PlexSkipMarkers.merged(
+                    plex: good(plexSkipIntervals),
+                    others: PlaybackChapters.merged(
+                        introDB: AnimeSkipService.merging(introDB: good(skipIntervals), animeSkip: good(animeSkipIntervals)),
+                        chapters: good(chapterSkipIntervals),
+                        chapterList: chapters
+                    )
+                ),
+                chapterList: chapters
+            )
         }
     }
     /// What the viewer said doesn't fit this file (the player's Options).
@@ -779,6 +872,15 @@ class PlayerViewModel: ObservableObject {
         didSet { publishSkipSegments() }
     }
     private var plexSkipIntervalLoadTask: Task<Void, Never>?
+    /// Segments from anime-skip.com (Settings → Skip Segments → Anime Skip).
+    /// Empty unless it is on with a client ID and knows the episode.
+    private var animeSkipIntervals: [SkipInterval] = [] {
+        didSet { publishSkipSegments() }
+    }
+    private var animeSkipLoadTask: Task<Void, Never>?
+    /// Settings → Skip Segments → Skip Intro, read when an item starts. Off
+    /// looks nothing up and offers no segment from any source.
+    private var skipSegmentsEnabled = true
     /// The opening and the ending recognized by their sound, or measured on this file before.
     private var soundSkipIntervals: [SkipInterval] = [] {
         didSet { publishSkipSegments() }
@@ -796,6 +898,8 @@ class PlayerViewModel: ObservableObject {
     var sharedOpeningTask: Task<Void, Never>?
     /// Looks for the opening and the ending ahead, once for each file.
     var openingSampleTask: Task<Void, Never>?
+    /// Audio track the active look-ahead sampler and live listeners belong to.
+    var openingSoundAudioTrack: OpeningSoundAudioTrack?
     /// The same segments for the views: the opening and the ending colored on
     /// the timeline, their badges in the chapter list.
     @Published private(set) var skipSegments: [SkipInterval] = []
@@ -927,6 +1031,16 @@ class PlayerViewModel: ObservableObject {
     private var gcButtonAPressedStartTime: Date?
     private var gcButtonAPressX: Double?
     private var gcDidHandlePressAsSeek = false
+    /// Settings → Player Interface → Hold To Speed. The wait before a held
+    /// Select speeds playback up, and the check that ends it.
+    private var holdSpeedArmTask: Task<Void, Never>?
+    private var holdSpeedWatchTask: Task<Void, Never>?
+    /// True while a held Select is playing faster.
+    private var isHoldingSpeed = false
+    /// The chosen speed when the hold began, restored on release.
+    private var speedBeforeHold: PlaybackSpeed?
+    /// This press sped playback up, so its release must not toggle pause.
+    private var holdSpeedUsedThisPress = false
     private var gcHoldSeekTimer: Timer?
     private var controllerConnectObserver: NSObjectProtocol?
     private var peekTask: Task<Void, Never>?
@@ -972,7 +1086,21 @@ class PlayerViewModel: ObservableObject {
     ) async -> PreparedNextStream?)?
     private var reloadAttempts = 0
     @Published private(set) var isReloadingStream = false
-    private static let maxReloadAttempts = 3
+    /// Other sources tried after a failure. Settings → Stream Selection →
+    /// Sources to try on failure.
+    private var maxReloadAttempts: Int {
+        let stored = ProfileSettings.current.object(forKey: SettingsKey.sourceFallbackMaxSources) as? Int ?? 3
+        return min(max(stored, 1), 10)
+    }
+    /// Settings → Stream Selection → Fallback to next matching source on
+    /// failure. Off leaves a source that fails before anything has played on
+    /// its error screen. A title that was already playing and a live stream
+    /// still recover, as do an expired link and a damaged Usenet release,
+    /// which do not ask here.
+    private var allowsAutomaticFailover: Bool {
+        if lastStablePlaybackTime != nil || isLiveStream || activeMeta?.isSports == true { return true }
+        return ProfileSettings.current.object(forKey: SettingsKey.sourceFallbackOnFailure) as? Bool ?? true
+    }
 
     // MARK: Load watchdog + source failover
 
@@ -1012,7 +1140,11 @@ class PlayerViewModel: ObservableObject {
     private var loadWatchdogGeneration: UInt64?
     private var loadWatchdogGraceGranted = false
     /// A source that hasn't started within this long is treated as dead.
-    private let loadTimeoutSeconds: UInt64 = 30
+    /// Settings → Stream Selection → Time for a source to start.
+    private var loadTimeoutSeconds: UInt64 {
+        let stored = ProfileSettings.current.object(forKey: SettingsKey.sourceStartupTimeoutSeconds) as? Int ?? 30
+        return UInt64(min(max(stored, 5), 45))
+    }
     /// Test hook to override the watchdog window sleep duration without changing reported seconds.
     var loadWatchdogSleepNanosecondsOverride: UInt64?
     /// Upper bound on cumulative startup waiting while an active P2P torrent swarm makes progress.
@@ -1274,7 +1406,8 @@ class PlayerViewModel: ObservableObject {
             if !isEngineUnavailable,
                !isStandalonePlaybackSession,
                reloadCurrentStream != nil,
-               reloadAttempts < Self.maxReloadAttempts,
+               reloadAttempts < maxReloadAttempts,
+               allowsAutomaticFailover,
                !isFailingOver,
                !didShutdown {
                 if let url = activeStreamURL { failedStreamURLs.insert(url) }
@@ -1300,7 +1433,7 @@ class PlayerViewModel: ObservableObject {
     }
 
     var currentErrorDiagnostic: PlaybackErrorDiagnostic? {
-        if isFailingOver || isReloadingStream || isSwitchingSource || (!hasRenderedFirstFrame && reloadCurrentStream != nil && reloadAttempts < Self.maxReloadAttempts) {
+        if isFailingOver || isReloadingStream || isSwitchingSource || (!hasRenderedFirstFrame && reloadCurrentStream != nil && reloadAttempts < maxReloadAttempts && allowsAutomaticFailover) {
             return nil
         }
         if let startupError = playbackStartupError {
@@ -1439,12 +1572,22 @@ class PlayerViewModel: ObservableObject {
     }
 
     func retryCurrentPlayback() {
-        if playbackStartupError != nil {
-            retryPlaybackStartup()
+        if let startupError = playbackStartupError {
+            let isEngineUnavailable = startupError.contains("unavailable on this device") || startupError.contains("AetherEngine is unavailable")
+            if isEngineUnavailable || isStandalonePlaybackSession || reloadCurrentStream == nil {
+                retryPlaybackStartup()
+            } else {
+                playbackStartupError = nil
+                failedStreamURLs.removeAll()
+                reloadAttempts = 0
+                isFailingOver = false
+                attemptFailover(reason: startupError, toast: "Retrying stream...", excludeCurrentURL: false)
+            }
         } else if case .error(let message) = status {
+            failedStreamURLs.removeAll()
             reloadAttempts = 0
             isFailingOver = false
-            attemptFailover(reason: message, toast: "Retrying stream...")
+            attemptFailover(reason: message, toast: "Retrying stream...", excludeCurrentURL: false)
         }
     }
 
@@ -1460,6 +1603,7 @@ class PlayerViewModel: ObservableObject {
         openingFilmTask?.cancel()
         sharedOpeningTask?.cancel()
         openingSampleTask?.cancel()
+        preResolvedOpeningPrefetchTask?.cancel()
         scrubThumbnailTask?.cancel()
         preResolvedNextEpisodeTask?.cancel()
         preResolvedStreamWarmTask?.cancel()
@@ -1740,6 +1884,7 @@ class PlayerViewModel: ObservableObject {
             isAnime: activeMeta?.isAnime == true,
             isLiveStream: isLiveStream,
             isSports: isLiveStream && (activeMeta?.isSports ?? false),
+            isListenedTo: willHearOpenings,
             autoplay: watchPartyPlayerBridge == nil,
             playbackRate: playbackSpeed.rawValue,
             aspectMode: aspectMode,
@@ -1829,8 +1974,19 @@ class PlayerViewModel: ObservableObject {
         print("[Player] Engine policy: \(sessionCoordinator.lastPolicyReason)")
     }
 
+    /// The preferred audio language, then Settings → Audio → Secondary
+    /// Audio Language when one is set.
     private func preferredAudioLanguageCodes() -> [String] {
-        SubtitleLanguagePreferences.preferredAudioLanguage(meta: activeMeta).map { [$0] } ?? []
+        var languages = SubtitleLanguagePreferences.preferredAudioLanguage(meta: activeMeta).map { [$0] } ?? []
+        // The secondary language only backs up a preferred one. With none
+        // (Original or System with no known language) the file's default
+        // track plays, as before.
+        if !languages.isEmpty,
+           let secondary = SubtitleLanguagePreferences.secondaryAudioLanguage(meta: activeMeta),
+           !languages.contains(secondary) {
+            languages.append(secondary)
+        }
+        return languages
     }
 
     private func preferredSubtitleLanguageCodes() -> [String] {
@@ -2135,10 +2291,13 @@ class PlayerViewModel: ObservableObject {
             self.audioDelayMs = Self.initialAudioDelayMs()
             self.audioAmplificationDb = 0
         }
+        self.skipSegmentsEnabled = ProfileSettings.current.object(forKey: SettingsKey.skipIntroEnabled) as? Bool ?? true
         self.skipIntervals = []
         self.chapterSkipIntervals = []
         self.needsChapterSkipIntervals = true
         self.plexSkipIntervals = []
+        self.animeSkipLoadTask?.cancel()
+        self.animeSkipIntervals = []
         self.soundSkipIntervals = []
         self.wrongSkipIntervals = []
         self.didSeedIntroDBSeasonTemplate = false
@@ -2167,6 +2326,7 @@ class PlayerViewModel: ObservableObject {
         self.sceneSessionID = UUID()
         loadSkipIntervalsIfNeeded(meta: meta, isStandalonePlaybackSession: isStandalonePlaybackSession)
         loadPlexSkipIntervals(meta: meta)
+        loadAnimeSkipIntervals(meta: meta)
         enrichPlaybackMetadataIfNeeded(meta: meta, isStandalonePlaybackSession: isStandalonePlaybackSession)
     }
 
@@ -2205,6 +2365,9 @@ class PlayerViewModel: ObservableObject {
                     self.seriesEpisodes = videos
                     if self.currentEpisodeVideo == nil, let ep = episodeNumbers {
                         self.currentEpisodeVideo = videos.first { $0.season == ep.season && $0.episode == ep.episode }
+                        if self.currentEpisodeVideo != nil {
+                            self.reportTrackingAddonState(includePlexSync: false)
+                        }
                     }
                     if self.nextEpisode == nil, let current = self.currentEpisodeVideo {
                         self.nextEpisode = self.resolvedNextEpisode(after: current, in: videos)
@@ -2659,11 +2822,15 @@ class PlayerViewModel: ObservableObject {
         } else {
             resolvedCurrentEpisode = nil
         }
-        if currentEpisodeVideo?.id != resolvedCurrentEpisode?.id {
+        let previousEpisodeID = currentEpisodeVideo?.id
+        if previousEpisodeID != resolvedCurrentEpisode?.id {
             lastAdvancedEpisodeId = nil
             failedAutoAdvanceEpisodeId = nil
         }
         currentEpisodeVideo = resolvedCurrentEpisode
+        if previousEpisodeID != resolvedCurrentEpisode?.id, resolvedCurrentEpisode != nil {
+            reportTrackingAddonState(includePlexSync: false)
+        }
         reconcileContentWarningsForCurrentItem()
         autoPlayNextEnabled = autoPlayEnabled
         autoPlayNextCountdownSeconds = max(1, autoPlayCountdownSeconds)
@@ -3030,18 +3197,21 @@ class PlayerViewModel: ObservableObject {
     private var shouldPreResolveNextEpisodeStream: Bool {
         guard !postPlayState.isVisible,
               hasRenderedFirstFrame,
+              status == .playing,
               !isAdvanceInFlight,
               !isAdvancingEpisode,
               !isAwaitingStreamStart,
               time.duration >= 60,
               time.remaining > 0,
-              time.current / time.duration >= 0.5 else {
+              time.current / time.duration >= 0.5,
+              // Settings → Up Next → Preload Next Episode Sources.
+              ProfileSettings.current.object(forKey: SettingsKey.preloadNextEpisodeSources) as? Bool ?? true else {
             return false
         }
         if let ending = effectiveSkipIntervals.first(where: \.isEnding) {
             return time.current >= max(ending.startTime - Self.skipSegmentStartLead - Self.nextEpisodePreResolveLeadSeconds, 0)
         }
-        return time.remaining <= (Self.nextCardLeadSeconds + Self.nextEpisodePreResolveLeadSeconds)
+        return time.remaining <= (nextCardLeadSeconds + Self.nextEpisodePreResolveLeadSeconds)
     }
 
     /// Prefer IntroDB ending start so Next Episode and Skip Ending appear together.
@@ -3064,7 +3234,7 @@ class PlayerViewModel: ObservableObject {
         if let ending = effectiveSkipIntervals.first(where: \.isEnding) {
             return time.current >= max(ending.startTime - Self.skipSegmentStartLead, 0)
         }
-        return time.remaining <= Self.nextCardLeadSeconds
+        return time.remaining <= nextCardLeadSeconds
     }
 
     private func clearNextEpisodeCard() {
@@ -3102,6 +3272,8 @@ class PlayerViewModel: ObservableObject {
         let episodeId = next.id
         preResolvedNextEpisodeId = episodeId
         preResolvedNextStream = nil
+        preResolvedNextStreamResolvedAt = nil
+        prefetchOpenings(for: next)
         print("[NextEpisode] pre-resolve started for S\(next.season)E\(next.episode) (usenetAhead=\(preparesUsenetAhead))")
 
         preResolvedNextEpisodeTask = Task { @MainActor [weak self] in
@@ -3111,15 +3283,20 @@ class PlayerViewModel: ObservableObject {
                     self.preResolvedNextEpisodeTask = nil
                 }
             }
-            let prepared = preparesUsenetAhead
-                ? await UsenetPreparation.$isAhead.withValue(true) { await resolver(next, nil) }
-                : await resolver(next, nil)
+            // Marks this as the player's own advance for Settings → Up Next →
+            // Fallback when binge group fails.
+            let prepared = await NextEpisodeResolution.$isAutoAdvance.withValue(true) {
+                preparesUsenetAhead
+                    ? await UsenetPreparation.$isAhead.withValue(true) { await resolver(next, nil) }
+                    : await resolver(next, nil)
+            }
             guard !Task.isCancelled,
                   self.preResolvedNextEpisodeId == episodeId,
                   self.nextEpisode?.id == episodeId else {
                 return nil
             }
             self.preResolvedNextStream = prepared
+            self.preResolvedNextStreamResolvedAt = prepared != nil ? Date() : nil
             guard let prepared else {
                 print("[NextEpisode] pre-resolve returned nil for S\(next.season)E\(next.episode)")
                 return nil
@@ -3142,13 +3319,16 @@ class PlayerViewModel: ObservableObject {
                 }
                 self.preResolvedStreamWarmURL = warmURL
                 self.preResolvedStreamWarmToken = token
+                let hybridDiskCacheEnabled = (ProfileSettings.current.object(forKey: SettingsKey.hybridDiskCacheEnabled) as? Bool) ?? false
                 self.preResolvedStreamWarmTask = Task { [weak self] in
-                    _ = await PlaybackStreamCacheManager.shared.warmRangeProbeMemo(
-                        url: warmURL,
-                        headers: warmHeaders,
-                        profileID: profileID,
-                        token: token
-                    )
+                    if hybridDiskCacheEnabled {
+                        _ = await PlaybackStreamCacheManager.shared.warmRangeProbeMemo(
+                            url: warmURL,
+                            headers: warmHeaders,
+                            profileID: profileID,
+                            token: token
+                        )
+                    }
                     guard !Task.isCancelled else { return }
                     _ = await AetherEngine.prewarm(
                         url: warmURL,
@@ -3168,7 +3348,10 @@ class PlayerViewModel: ObservableObject {
         let preservePrewarm = preservedURL != nil && preResolvedStreamWarmURL == preservedURL
         preResolvedNextEpisodeTask?.cancel()
         preResolvedNextEpisodeTask = nil
+        preResolvedOpeningPrefetchTask?.cancel()
+        preResolvedOpeningPrefetchTask = nil
         preResolvedNextStream = nil
+        preResolvedNextStreamResolvedAt = nil
         preResolvedNextEpisodeId = nil
         if !preservePrewarm {
             preResolvedStreamWarmTask?.cancel()
@@ -3209,7 +3392,7 @@ class PlayerViewModel: ObservableObject {
     // MARK: - IntroDB skip segments
 
     private func loadSkipIntervalsIfNeeded(meta: NuvioMeta, isStandalonePlaybackSession: Bool) {
-        guard !isStandalonePlaybackSession else { return }
+        guard !isStandalonePlaybackSession, skipSegmentsEnabled else { return }
 
         let imdbId = meta.imdbId ?? (meta.id.hasPrefix("tt") ? meta.id : nil)
         let expectedMetaId = meta.id
@@ -3250,9 +3433,53 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
+    /// Settings → Skip Segments → Anime Skip. Runs beside playback and never
+    /// holds it up: anything that fails leaves no segments. Asked again once
+    /// the file's length is known, for an ending that has no marked end.
+    private func loadAnimeSkipIntervals(meta: NuvioMeta) {
+        animeSkipLoadTask?.cancel()
+        guard !isStandalonePlaybackSession, skipSegmentsEnabled, !isLiveStream,
+              AnimeSkipSettings.isActive(),
+              let numbers = activeEpisodeNumbers, numbers.episode > 0 else { return }
+        let clientID = AnimeSkipSettings.clientID()
+        let expectedMetaId = meta.id
+        let imdbId = meta.imdbId ?? (meta.id.hasPrefix("tt") ? meta.id : nil)
+        let tmdbId = meta.tmdbId
+        let ownAniListID = AniListMetaBuilder.aniListID(from: meta.id)
+        let duration = time.duration > 0 ? time.duration : nil
+        animeSkipLoadTask = Task { [weak self] in
+            // An AniList title is its own entry. Any other is looked up in
+            // the offline tables by its IMDb or TMDB id, season and episode.
+            let entry: (aniListID: Int, episode: Int)?
+            if let ownAniListID {
+                entry = (ownAniListID, numbers.episode)
+            } else {
+                await AniListOfflineMaps.shared.waitForFirstTables()
+                entry = await AniListOfflineMaps.shared.aniListEpisode(
+                    imdb: imdbId, tmdbTV: tmdbId, season: numbers.season, episode: numbers.episode
+                )
+            }
+            guard let entry, !Task.isCancelled else { return }
+            let intervals = await AnimeSkipService.shared.intervals(
+                aniListID: entry.aniListID, episode: entry.episode, duration: duration, clientID: clientID
+            )
+            await MainActor.run {
+                guard let self,
+                      !Task.isCancelled,
+                      self.activeMeta?.id == expectedMetaId,
+                      self.activeEpisodeNumbers?.season == numbers.season,
+                      self.activeEpisodeNumbers?.episode == numbers.episode,
+                      self.animeSkipIntervals != intervals else { return }
+                self.keepSkipChoices(for: intervals)
+                self.animeSkipIntervals = intervals
+                self.updateSkipIntervalState()
+            }
+        }
+    }
+
     private func loadPlexSkipIntervals(meta: NuvioMeta) {
         plexSkipIntervalLoadTask?.cancel()
-        guard !isStandalonePlaybackSession else { return }
+        guard !isStandalonePlaybackSession, skipSegmentsEnabled else { return }
         let streamURL = activeStreamURL
         let isMovie = !meta.isSeries && activeEpisodeNumbers == nil
         plexSkipIntervalLoadTask = Task { [weak self] in
@@ -3284,10 +3511,11 @@ class PlayerViewModel: ObservableObject {
 
     /// An opening or an ending was recognized by its sound (see `openingSoundTick`).
     func showFoundBySound(_ interval: SkipInterval) {
-        keepSkipChoices(for: [interval])
+        let resolved = OpeningSound.aligned(interval, to: chapters)
+        keepSkipChoices(for: [resolved])
         // Two episodes only tell their opening once it is over: no button for its last moments.
-        if time.current > interval.endTime - OpeningSound.shortestSkip {
-            dismissedSkipIntervalIds.insert(interval.id)
+        if time.current > resolved.endTime - OpeningSound.shortestSkip {
+            dismissedSkipIntervalIds.insert(resolved.id)
         }
         soundSkipIntervals = OpeningSound.adding(interval, to: soundSkipIntervals)
         updateSkipIntervalState()
@@ -3325,6 +3553,7 @@ class PlayerViewModel: ObservableObject {
         guard watchPartyPlayerBridge == nil,
               !isScrubbing,
               !isHoldingSeek,
+              !OpeningSound.isGuess(interval),
               !watchedIntervalIds.contains(interval.id) else {
             return false
         }
@@ -3348,12 +3577,14 @@ class PlayerViewModel: ObservableObject {
 
     private func updateSkipIntervalState() {
         if !didRefreshIntroDBForKnownDuration,
+           skipSegmentsEnabled,
            time.duration > 0,
            let meta = activeMeta {
             let numbers = activeEpisodeNumbers
             let isMovie = !meta.isSeries && numbers == nil
             if numbers != nil || isMovie {
                 didRefreshIntroDBForKnownDuration = true
+                loadAnimeSkipIntervals(meta: meta)
                 let imdbId = meta.imdbId ?? (meta.id.hasPrefix("tt") ? meta.id : nil)
                 let expectedMetaId = meta.id
                 let duration = time.duration
@@ -3602,6 +3833,8 @@ class PlayerViewModel: ObservableObject {
 
     var canShowPauseOverlay: Bool {
         status == .paused
+            // Settings → Player Interface → Pause Overlay.
+            && (ProfileSettings.current.object(forKey: SettingsKey.pauseOverlayEnabled) as? Bool ?? true)
             && !isAwaitingStreamStart
             && !isAdvancingEpisode
             && pendingAdvanceResolutionGeneration == nil
@@ -3664,7 +3897,15 @@ class PlayerViewModel: ObservableObject {
         // lingering playback phase or EOF events while resolving the next stream.
         engine.pausePlayback()
 
-        let preResolved = (preResolvedNextEpisodeId == next.id) ? preResolvedNextStream : nil
+        let hasMatchingPreResolved = preResolvedNextEpisodeId == next.id && preResolvedNextStream != nil
+        let isPreResolvedFresh = hasMatchingPreResolved
+            && Self.isPreResolvedNextStreamFresh(resolvedAt: preResolvedNextStreamResolvedAt)
+        if hasMatchingPreResolved && !isPreResolvedFresh {
+            print("[NextEpisode] discarding stale pre-resolved stream for S\(next.season)E\(next.episode)")
+            cancelPreResolvedNextEpisode()
+        }
+        let discardedStalePreResolve = hasMatchingPreResolved && !isPreResolvedFresh
+        let preResolved = isPreResolvedFresh ? preResolvedNextStream : nil
         let inFlightResolution = (preResolvedNextEpisodeId == next.id) ? preResolvedNextEpisodeTask : nil
 
         // Mark the finishing episode watched. With Trakt selected its scrobble
@@ -3700,7 +3941,11 @@ class PlayerViewModel: ObservableObject {
             } else if let inFlightResolution {
                 prepared = await inFlightResolution.value
             } else {
-                prepared = await resolver(next, startupToken)
+                prepared = await NextEpisodeResolution.$isAutoAdvance.withValue(true) {
+                    await NextEpisodeResolution.$forcesFreshDiscovery.withValue(discardedStalePreResolve) {
+                        await resolver(next, startupToken)
+                    }
+                }
             }
             guard !Task.isCancelled,
                   self.advanceGeneration == gen,
@@ -3736,7 +3981,9 @@ class PlayerViewModel: ObservableObject {
             if let spec = UsenetStreamSpec(url: ready.url) {
                 if let localURL = try? await UsenetEngineManager.shared.startStream(spec) {
                     ready.url = localURL
-                } else if let fresh = await resolver(next, startupToken) {
+                } else if let fresh = await NextEpisodeResolution.$isAutoAdvance.withValue(true, operation: {
+                    await resolver(next, startupToken)
+                }) {
                     ready = fresh
                 } else {
                     usenetLog.error("usenet: the next episode's stream got ready ahead didn't start")
@@ -4017,6 +4264,13 @@ class PlayerViewModel: ObservableObject {
                 self.status = .error("The stream did not start within \(elapsedTimeout) seconds.")
                 return
             }
+            guard self.allowsAutomaticFailover else {
+                // Fallback is off in Settings: stop here, keeping an error the
+                // engine already reported.
+                if case .error = self.status { return }
+                self.status = .error("The stream did not start within \(elapsedTimeout) seconds.")
+                return
+            }
             if let url = self.activeStreamURL {
                 self.failedStreamURLs.insert(url)
             }
@@ -4121,7 +4375,7 @@ class PlayerViewModel: ObservableObject {
     /// A stream died or never started. Remember the position, pick the next
     /// viable source (excluding failed URLs), and switch silently. The error
     /// overlay only appears when every candidate is exhausted.
-    private func attemptFailover(reason: String, toast: String?) {
+    private func attemptFailover(reason: String, toast: String?, excludeCurrentURL: Bool = true) {
         guard !isFailingOver, !didShutdown else { return }
         if Self.shouldSkipSourceFailoverForRenderedFrame(
             errorMessage: reason,
@@ -4144,7 +4398,7 @@ class PlayerViewModel: ObservableObject {
             status = .error(reason)
             return
         }
-        guard reloadAttempts < Self.maxReloadAttempts else {
+        guard reloadAttempts < maxReloadAttempts else {
             cancelLoadWatchdog()
             isReloadingStream = false
             isFailingOver = false
@@ -4159,13 +4413,20 @@ class PlayerViewModel: ObservableObject {
             LastPlaybackStreamStore.remove(metaId: meta.id, season: numbers?.season, episode: numbers?.episode)
         }
 
-        let decision = LiveStreamFailoverPolicy.decide(
-            isLive: isLiveStream,
-            currentURL: activeStreamURL,
-            retriedURLs: retriedLiveURLs,
-            failedURLs: failedStreamURLs,
-            errorMessage: reason
-        )
+        let decision = excludeCurrentURL
+            ? LiveStreamFailoverPolicy.decide(
+                isLive: isLiveStream,
+                currentURL: activeStreamURL,
+                retriedURLs: retriedLiveURLs,
+                failedURLs: failedStreamURLs,
+                errorMessage: reason
+            )
+            : LiveStreamFailoverPolicy.Decision(
+                retryCurrent: true,
+                exclusions: [],
+                retriedURLs: retriedLiveURLs,
+                failedURLs: failedStreamURLs
+            )
         retriedLiveURLs = decision.retriedURLs
         failedStreamURLs = decision.failedURLs
 
@@ -4230,7 +4491,7 @@ class PlayerViewModel: ObservableObject {
                 self.isReloadingStream = false
                 self.isSwitchingSource = false
                 self.isAwaitingStreamStart = false
-                self.reloadAttempts = Self.maxReloadAttempts
+                self.reloadAttempts = maxReloadAttempts
                 self.status = .error(reason)
                 return
             }
@@ -4747,7 +5008,8 @@ class PlayerViewModel: ObservableObject {
                 if !isEngineUnavailable,
                    !isStandalonePlaybackSession,
                    reloadCurrentStream != nil,
-                   reloadAttempts < Self.maxReloadAttempts,
+                   reloadAttempts < maxReloadAttempts,
+                   allowsAutomaticFailover,
                    !didShutdown {
                     if let url = activeStreamURL { failedStreamURLs.insert(url) }
                     if let meta = activeMeta {
@@ -4990,7 +5252,8 @@ class PlayerViewModel: ObservableObject {
            !skipRenderedStartupResyncError,
            !isFailingOver,
            !isReloadingStream {
-            if isStandalonePlaybackSession {
+            // A trailer, or Fallback off in Settings: show the error as it is.
+            if isStandalonePlaybackSession || !allowsAutomaticFailover {
                 status = .error(c.currentErrorMessage)
                 return
             }
@@ -5086,14 +5349,14 @@ class PlayerViewModel: ObservableObject {
             && !confirmedTrailerEnd
         let canFailoverDuringStartup = !isStandalonePlaybackSession
             && reloadCurrentStream != nil
-            && reloadAttempts < Self.maxReloadAttempts
+            && reloadAttempts < maxReloadAttempts
 
         let engineStatus: PlayerStatus
         if isFailingOver || isReloadingStream || isSwitchingSource {
             engineStatus = .buffering
         } else if !c.currentErrorMessage.isEmpty, !isRecoverableAetherLoading, !skipRenderedStartupResyncError {
             let isEngineUnavailable = c.currentErrorMessage.contains("unavailable on this device") || c.currentErrorMessage.contains("AetherEngine is unavailable")
-            if !isEngineUnavailable, reloadCurrentStream != nil, reloadAttempts < Self.maxReloadAttempts {
+            if !isEngineUnavailable, reloadCurrentStream != nil, reloadAttempts < maxReloadAttempts, allowsAutomaticFailover {
                 engineStatus = .buffering
             } else {
                 engineStatus = .error(c.currentErrorMessage)
@@ -5101,7 +5364,7 @@ class PlayerViewModel: ObservableObject {
         } else if isReplacementSlate && canInspectLoadedDuration {
             engineStatus = canFailoverDuringStartup ? .buffering : .error(Self.expiredStreamErrorMessage)
         } else if isPrematureStartupEnd {
-            engineStatus = canFailoverDuringStartup ? .buffering : .error(Self.prematureStartupEndErrorMessage)
+            engineStatus = canFailoverDuringStartup && allowsAutomaticFailover ? .buffering : .error(Self.prematureStartupEndErrorMessage)
         } else if c.isPlayerEnded || confirmedTrailerEnd {
             engineStatus = .ended
         } else if c.isPlayerLoading && !c.isPlayerPlaying && !c.hasFirstFrameReadyForDisplay {
@@ -5226,6 +5489,11 @@ class PlayerViewModel: ObservableObject {
            detectReplacementStream(c, loadedDuration: replacementCandidateDuration) { return }
 
         if isPrematureStartupEnd {
+            // Fallback off in Settings: show the error as it is.
+            if !allowsAutomaticFailover {
+                status = .error(Self.prematureStartupEndErrorMessage)
+                return
+            }
             if let url = activeStreamURL { failedStreamURLs.insert(url) }
             if !isStandalonePlaybackSession, let meta = activeMeta {
                 let numbers = resolvedEpisodeNumbers
@@ -5356,7 +5624,9 @@ class PlayerViewModel: ObservableObject {
         }
 
         let displayedRate = watchPartyPlayerBridge == nil ? c.currentSpeed : watchPartyControls?.canonicalRate
-        if let displayedRate, let latestSpeed = PlaybackSpeed(rawValue: displayedRate),
+        // Not during Hold To Speed: the engine then runs at the hold speed,
+        // and copying it here would make that the chosen speed.
+        if !isHoldingSpeed, let displayedRate, let latestSpeed = PlaybackSpeed(rawValue: displayedRate),
            latestSpeed.rawValue != playbackSpeed.rawValue {
             playbackSpeed = latestSpeed
         }
@@ -5390,8 +5660,11 @@ class PlayerViewModel: ObservableObject {
         // The next episode can have the very same chapters.
         if !PlaybackChapters.isSameList(chapters, latestChapters) || (needsChapterSkipIntervals && !c.isPlayerLoading) {
             needsChapterSkipIntervals = false
+            let newChapterSkips = PlaybackChapters.skipIntervals(from: latestChapters, isEpisode: activeEpisodeNumbers != nil)
+            let alignedSound = soundSkipIntervals.map { OpeningSound.aligned($0, to: latestChapters) }
+            keepSkipChoices(for: newChapterSkips + alignedSound)
             chapters = latestChapters
-            chapterSkipIntervals = PlaybackChapters.skipIntervals(from: latestChapters, isEpisode: activeEpisodeNumbers != nil)
+            chapterSkipIntervals = newChapterSkips
         }
         autoStartChapterThumbnailsIfReady()
 
@@ -5550,7 +5823,7 @@ class PlayerViewModel: ObservableObject {
     private func schedulePauseOverlay() {
         guard canSchedulePauseOverlay else {
             cancelPauseOverlaySchedule()
-            showPauseOverlay = false
+            if showPauseOverlay { showPauseOverlay = false }
             return
         }
         cancelPauseOverlaySchedule()
@@ -6019,6 +6292,7 @@ class PlayerViewModel: ObservableObject {
         controlsHideTimer?.invalidate()
         controlsHideTimer = nil
         stopRepeatingSkip()
+        endHoldToSpeed()
         cancelScrub()
         hidePeek()
         diskCachePollTask?.cancel()
@@ -6062,6 +6336,8 @@ class PlayerViewModel: ObservableObject {
         isLoadingExternalSubtitles = false
         skipIntervalLoadTask?.cancel()
         skipIntervalLoadTask = nil
+        animeSkipLoadTask?.cancel()
+        animeSkipLoadTask = nil
         liveZapTask?.cancel()
         liveZapTask = nil
         liveZapBannerHideTask?.cancel()
@@ -6448,12 +6724,13 @@ class PlayerViewModel: ObservableObject {
         let target = duration > 0
             ? min(max(seconds, 0), max(duration - 0.25, 0))
             : max(seconds, 0)
+        guard let milliseconds = Self.watchPartySeekMilliseconds(target) else { return }
         let prevCurrent = time.current
         trackingAddonReporter.seeked(trackingAddonItem, to: target, duration: duration)
         PlexPlaybackSync.shared.seeked(url: activeStreamURL, to: target, duration: duration)
         seekWatchdogLog("[SeekWatchdog][PlayerVM] 👆 User seek to \(String(format: "%.3f", seconds))s (target: \(String(format: "%.3f", target))s, current: \(String(format: "%.3f", time.current))s, duration: \(String(format: "%.3f", duration))s, exact: \(exact))")
         screensaverDebugLog("[ScreensaverDebug][PlayerVM] seek(to: \(seconds), exact: \(exact)) called: target=\(target), prevCurrent=\(time.current), duration=\(duration)")
-        engine.seekToMs(Int64(target * 1000), exact: exact)
+        engine.seekToMs(milliseconds, exact: exact)
         recordCommittedSeek(to: target, previous: prevCurrent, duration: duration)
     }
 
@@ -6681,9 +6958,8 @@ class PlayerViewModel: ObservableObject {
         seekRepeatTimer = timer
     }
 
-    private func advanceHoldSeek() {
+    func advanceHoldSeek(now: Date = Date()) {
         guard isHoldingSeek, hasStartedPlayback, !isScrubbing, !showSettingsPanel, !showScenePanel, !isSceneDetailVisible else { return }
-        let now = Date()
         let holdDuration = now.timeIntervalSince(seekHoldStartDate ?? now)
 
         let multiplier: Int
@@ -6708,16 +6984,14 @@ class PlayerViewModel: ObservableObject {
 
         let ratePerSecond = Double(seekStepSeconds) * speedFactor
         let tickDelta = seekHoldDirection * (ratePerSecond * Self.seekRepeatInterval)
-        pendingSeekDelta += tickDelta
 
         let duration = playbackDuration
         let position = playbackPosition
+        var targetPosition = position + pendingSeekDelta + tickDelta
         if duration > 0 {
-            let target = min(max(position + pendingSeekDelta, 0), duration - 1)
-            pendingSeekDelta = target - position
+            targetPosition = min(max(targetPosition, 0), duration - 1)
         }
-
-        let targetPosition = position + pendingSeekDelta
+        pendingSeekDelta = targetPosition - position
         requestScrubThumbnail(at: targetPosition)
 
         if showPauseOverlay {
@@ -6952,7 +7226,7 @@ class PlayerViewModel: ObservableObject {
               selectedBackend == .aether || selectedBackend == .mpv,
               sessionCoordinator.activeBackend == selectedBackend,
               selectedProvider.supportsScrubThumbnails else {
-            scrubThumbnail = nil
+            if scrubThumbnail != nil { scrubThumbnail = nil }
             scrubThumbnailTargetSeconds = nil
             return
         }
@@ -7780,11 +8054,14 @@ class PlayerViewModel: ObservableObject {
                 }
                 RunLoop.main.add(timer, forMode: .common)
                 gcHoldSeekTimer = timer
+            } else {
+                armHoldToSpeed()
             }
         } else {
             gcButtonAPressed = false
             gcHoldSeekTimer?.invalidate()
             gcHoldSeekTimer = nil
+            releaseHoldToSpeed()
 
             if isHoldingSeek, !isGestureCaptureActive {
                 stopRepeatingSkip()
@@ -7811,6 +8088,111 @@ class PlayerViewModel: ObservableObject {
                     self.gcDidHandlePressAsSeek = false
                 }
             }
+        }
+    }
+
+    // MARK: Hold To Speed
+
+    /// Whether a held Select may speed playback up: the video is playing
+    /// with nothing else on screen. Not in a Watch Party, where the room
+    /// sets the speed, and not on a live stream.
+    private var canHoldToSpeed: Bool {
+        PlayerGestureCaptureStatus.keepsCapture(status)
+            && hasStartedPlayback
+            && !didShutdown
+            && !isLiveStream
+            && watchPartyPlayerBridge == nil
+            && !isScrubbing
+            && !isHoldingSeek
+            && !showControls
+            && !showPauseOverlay
+            && !showSettingsPanel
+            && !showScenePanel
+            && !isSceneDetailVisible
+            && sidePanel == nil
+            && !postPlayState.isVisible
+            && !showNextEpisodeCard
+            && !showSkipSegmentCard
+            && currentErrorDiagnostic == nil
+            && UIApplication.shared.applicationState == .active
+    }
+
+    /// Select went down. If it is still down after the wait, playback
+    /// speeds up. A short press is over before that and does what it did.
+    private func armHoldToSpeed() {
+        holdSpeedArmTask?.cancel()
+        holdSpeedArmTask = nil
+        guard HoldToSpeed.isEnabled(in: ProfileSettings.current), status == .playing, canHoldToSpeed else { return }
+        // A long press of Select bound in the Gestures tab keeps its action.
+        if isGestureCaptureActive,
+           PlayerGestureSettings.activeBindings().action(for: .click(.select, .long)) != nil {
+            return
+        }
+        holdSpeedArmTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: HoldToSpeed.holdDelayNanoseconds)
+            guard let self, !Task.isCancelled else { return }
+            self.beginHoldToSpeed()
+        }
+    }
+
+    private func beginHoldToSpeed() {
+        guard !isHoldingSpeed, gcButtonAPressed, status == .playing, canHoldToSpeed else { return }
+        isHoldingSpeed = true
+        speedBeforeHold = playbackSpeed
+        holdSpeedUsedThisPress = true
+        // The release of this press is not a click.
+        gcDidHandlePressAsSeek = true
+        hidePeek()
+        var speed = HoldToSpeed.speed(in: ProfileSettings.current)
+        // AetherEngine plays video no faster than its own limit (2x).
+        if activeEngineKind == .aether, let limit = aetherController?.engine.maxSupportedRate, limit > 0 {
+            speed = min(speed, limit)
+        }
+        // The engine alone is changed: the chosen speed stays the one shown
+        // in the player and the one a reload starts with.
+        engine.setSpeed(speed)
+        showPlayerToast("Speed \(String(format: "%g", speed))x", durationSeconds: 600)
+        // Ends it when Select is released, and also when anything takes the
+        // screen or playback stops while it is still held.
+        holdSpeedWatchTask?.cancel()
+        holdSpeedWatchTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard let self, !Task.isCancelled else { return }
+                if !self.gcButtonAPressed || !self.canHoldToSpeed {
+                    self.endHoldToSpeed()
+                    return
+                }
+            }
+        }
+    }
+
+    /// Back to the speed chosen in the player. Safe to call at any time.
+    private func endHoldToSpeed() {
+        holdSpeedArmTask?.cancel()
+        holdSpeedArmTask = nil
+        holdSpeedWatchTask?.cancel()
+        holdSpeedWatchTask = nil
+        guard isHoldingSpeed else { return }
+        isHoldingSpeed = false
+        // The speed from before the hold, not whatever is current now.
+        if let speedBeforeHold { playbackSpeed = speedBeforeHold }
+        speedBeforeHold = nil
+        guard !didShutdown else { return }
+        engine.setSpeed(playbackSpeed.rawValue)
+        showPlayerToast("Speed \(playbackSpeed.label)")
+    }
+
+    /// Select came up.
+    private func releaseHoldToSpeed() {
+        endHoldToSpeed()
+        guard holdSpeedUsedThisPress else { return }
+        holdSpeedUsedThisPress = false
+        // The click that follows the release is dropped, as after a hold seek.
+        gcDidHandlePressAsSeek = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            self.gcDidHandlePressAsSeek = false
         }
     }
 
@@ -8512,7 +8894,7 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
-    func finishSubtitleAutoSync(_ subtitle: NuvioSubtitle, run: SubtitleAutoSyncRun, announce: Bool) {
+    func finishSubtitleAutoSync(_ subtitle: NuvioSubtitle, run: SubtitleAutoSyncRun, announce: Bool, deferUntilGap: Bool = true) {
         subtitleAutoSyncTasks[subtitle.url] = nil
         subtitleAutoSyncReports[subtitle.url] = run.report
         switch run.outcome {
@@ -8544,7 +8926,7 @@ class PlayerViewModel: ObservableObject {
                 }
             }
             let hasActiveCue = !(currentActiveSubtitleText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            if isExternalSubtitleSelected(subtitle), status == .playing, hasActiveCue {
+            if deferUntilGap, isExternalSubtitleSelected(subtitle), status == .playing, hasActiveCue {
                 let generation = sessionCoordinator.loadGeneration
                 Task { @MainActor [weak self] in
                     let deadline = Date().addingTimeInterval(2.5)
@@ -8899,18 +9281,24 @@ class PlayerViewModel: ObservableObject {
 
     private func applyAudioPreferenceIfNeeded() {
         guard !didApplyAudioPreference, !didApplySavedAudioSelection, pendingTrackSelection?.audio == nil else { return }
-        guard let preferred = SubtitleLanguagePreferences.preferredAudioLanguage(meta: activeMeta) else {
+        let languages = preferredAudioLanguageCodes()
+        guard !languages.isEmpty else {
             didApplyAudioPreference = true
             return
         }
-        guard let matchingTrack = audioTracks
-            .enumerated()
-            .compactMap({ offset, track -> (offset: Int, rank: Int, track: AudioTrack)? in
-                guard let rank = Self.audioTrackMatchRank(track, matches: preferred) else { return nil }
-                return (offset, rank, track)
-            })
-            .min(by: { ($0.rank, $0.offset) < ($1.rank, $1.offset) })?
-            .track else { return }
+        // The first language with a track wins: the preferred one, then the
+        // secondary one. Within a language, the best-ranked track wins.
+        let match = languages.lazy.compactMap { language in
+            self.audioTracks
+                .enumerated()
+                .compactMap({ offset, track -> (offset: Int, rank: Int, track: AudioTrack)? in
+                    guard let rank = Self.audioTrackMatchRank(track, matches: language) else { return nil }
+                    return (offset, rank, track)
+                })
+                .min(by: { ($0.rank, $0.offset) < ($1.rank, $1.offset) })?
+                .track
+        }.first
+        guard let matchingTrack = match else { return }
         didApplyAudioPreference = true
         let wasDifferent = audioTracks.first(where: { $0.isSelected })?.id != matchingTrack.id
         selectAudio(matchingTrack, persist: false)
@@ -10099,6 +10487,19 @@ class PlayerViewModel: ObservableObject {
                 allowsMismatch: !(activeMeta?.isAnime ?? false)
             )
         }
+        let isInErrorState: Bool = {
+            if playbackStartupError != nil { return true }
+            if case .error = status { return true }
+            return false
+        }()
+        if force && isInErrorState {
+            StreamsRepository.shared.invalidateForFreshReload(
+                type: type,
+                videoId: contentId,
+                season: episodeTarget?.season,
+                episode: episodeTarget?.episode
+            )
+        }
         let updates = fetchPlaybackSources(contentId, type, episodeTarget)
         sourcesFetchTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -10143,7 +10544,12 @@ class PlayerViewModel: ObservableObject {
             showPlayerToast("Can't switch sources right now")
             return
         }
-        if isCurrentSource(stream) {
+        let isInErrorState: Bool = {
+            if playbackStartupError != nil { return true }
+            if case .error = status { return true }
+            return false
+        }()
+        if isCurrentSource(stream) && !isInErrorState {
             closeSidePanel()
             return
         }
@@ -10413,7 +10819,9 @@ class PlayerViewModel: ObservableObject {
     
     private(set) lazy var sceneViewModel: SceneViewModel = {
         let vm = SceneViewModel(coordinator: sceneCoordinator)
-        vm.objectWillChange
+        // The player reads only the open item and the tab; the panel observes the rest itself.
+        vm.$selectedDetailItem.removeDuplicates().dropFirst().map { _ in }
+            .merge(with: vm.$selectedTab.removeDuplicates().dropFirst().map { _ in })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.objectWillChange.send()
@@ -11138,6 +11546,7 @@ class PlayerViewModel: ObservableObject {
         }
         if isQuietHeartbeat {
             ProgressAnnouncements.endHolding()
+            if isPictureInPictureActive { ContinueWatchingStore.writeOwedTopShelfFeed() }
             // What Nuvio Sync did on the Continue Watching notification it no longer gets.
             if shouldSaveNuvioSyncProgress {
                 NuvioSyncManager.current?.schedulePush(
