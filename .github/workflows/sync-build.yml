@@ -336,8 +336,8 @@ jobs:
 
           patch("ViewModels/PlayerViewModel.swift", [
               (
-                  "    private var activeAddonName: String?\n    private var activeProviderName: String?\n",
-                  "    private var activeAddonName: String?\n    private var activeProviderName: String?\n    private var sourceLabelStream: String?\n    private var sourceLabelAddon: String?\n    @Published private(set) var sourceMeasuredLine: String?\n",
+                  "    private(set) var activeAddonName: String?\n    private var activeProviderName: String?\n",
+                  "    private(set) var activeAddonName: String?\n    private var activeProviderName: String?\n    private var sourceLabelStream: String?\n    private var sourceLabelAddon: String?\n    @Published private(set) var sourceMeasuredLine: String?\n",
               ),
               (
                   "        activeVideoSize = videoSize\n",
